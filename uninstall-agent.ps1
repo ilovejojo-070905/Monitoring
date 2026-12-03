@@ -53,6 +53,25 @@ if (-not $Force) {
 }
 
 Write-Step '[1/3] 실행 중인 프로세스 종료'
+# 로그인 없이 실행되는 예약 작업('InfraSight Agent', 2026-12 에이전트부터)이 있으면
+# 먼저 지운다 -- 그 작업으로 뜬 에이전트는 다른 로그온 세션이라 일반 권한으로는
+# 못 끄고, 작업이 남아 있으면 1분 안에 다시 뜬다. 관리자 권한(UAC)이 필요하다.
+if (Get-ScheduledTask -TaskName 'InfraSight Agent' -ErrorAction SilentlyContinue) {
+    Write-Warn2 '자동 시작 예약 작업을 지우기 위해 관리자 권한을 요청합니다 (UAC 창에서 "예")...'
+    $cmd = "try { Stop-ScheduledTask -TaskName 'InfraSight Agent' -ErrorAction SilentlyContinue } catch {}; " +
+           "Get-Process InfraSightAgent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " +
+           "Unregister-ScheduledTask -TaskName 'InfraSight Agent' -Confirm:`$false"
+    try {
+        Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $cmd)
+    } catch {
+        Write-Warn2 "관리자 권한을 받지 못했습니다: $_"
+    }
+    if (Get-ScheduledTask -TaskName 'InfraSight Agent' -ErrorAction SilentlyContinue) {
+        Write-Warn2 "예약 작업이 남아 있습니다 -- 작업 스케줄러에서 'InfraSight Agent'를 직접 삭제해주세요."
+    } else {
+        Write-Ok '자동 시작 예약 작업 삭제됨'
+    }
+}
 $procs = Get-Process -Name 'InfraSightAgent' -ErrorAction SilentlyContinue
 if ($procs) {
     $procs | Stop-Process -Force -ErrorAction SilentlyContinue

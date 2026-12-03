@@ -3160,17 +3160,45 @@ def backup_database(backup_dir, keep_days=BACKUP_RETENTION_DAYS):
         raise
     finally:
         src.close()
-    cutoff = time.time() - keep_days * 86400
+    prune_backups(backup_dir, keep_days)
+    return dest_path
+
+
+# 백업 폴더 전체 용량 상한(사용자 요청 2026-12-03 "몇 달 후에도 접속 가능한지"
+# 확인 중 추가): 30일 보관만으로는 DB 크기(현장 약 220MB) x (매일 1개 + 패치마다
+# 1개)라 늘 7~8GB, 패치를 많이 한 달엔 이 PC처럼 19GB까지 찼다 -- 디스크가 작은
+# 현장 PC에선 디스크를 채워 InfraSight 자체가 멈출 수 있다. 최신 것부터 세어
+# 상한을 넘는 오래된 백업은 지우되, 최신 BACKUP_MIN_KEEP개는 용량과 무관하게 남긴다.
+BACKUP_MAX_TOTAL_BYTES = 10 * 1024 ** 3
+BACKUP_MIN_KEEP = 3
+
+
+def prune_backups(backup_dir, keep_days=BACKUP_RETENTION_DAYS, max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+                  min_keep=BACKUP_MIN_KEEP):
+    """keep_days보다 오래된 백업과, 최신부터 합산해 max_total_bytes를 넘는 백업을
+    지운다(최신 min_keep개는 항상 남김). 지운 파일 이름 목록을 돌려준다."""
+    files = []
     for f in os.listdir(backup_dir):
         if not (f.startswith('infrasight_') and f.endswith('.db')):
             continue
         path = os.path.join(backup_dir, f)
         try:
-            if os.path.getmtime(path) < cutoff:
-                os.remove(path)
+            files.append((os.path.getmtime(path), os.path.getsize(path), f, path))
         except OSError:
             pass
-    return dest_path
+    files.sort(reverse=True)  # 최신 먼저
+    cutoff = time.time() - keep_days * 86400
+    removed = []
+    total = 0
+    for i, (mtime, size, name, path) in enumerate(files):
+        total += size
+        if i >= min_keep and (mtime < cutoff or total > max_total_bytes):
+            try:
+                os.remove(path)
+                removed.append(name)
+            except OSError:
+                pass
+    return removed
 
 
 def list_backups(backup_dir):

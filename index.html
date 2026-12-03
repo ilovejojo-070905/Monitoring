@@ -3883,7 +3883,7 @@ function renderRegisterSkeleton(){
       <div class="card">
         <div class="card-head"><h3>등록 안내</h3></div>
         <div style="display:flex;flex-direction:column;gap:10px;font-size:12px;color:var(--text-dim)">
-          <p>· <b>Agent</b>는 해당 PC에 프로그램을 받아 한 번만 실행하면 CPU·메모리·디스크·네트워크·프로세스를 실측 전송합니다. Windows는 InfraSightAgent.exe(로그인 시 자동 실행), Linux는 agent.py를 python3로 실행(재부팅 시 자동 실행은 crontab)합니다 -- 아래 "OS" 선택에 따라 등록 후 맞는 안내가 표시됩니다.</p>
+          <p>· <b>Agent</b>는 해당 PC에 프로그램을 받아 한 번만 실행하면 CPU·메모리·디스크·네트워크·프로세스를 실측 전송합니다. Windows는 InfraSightAgent.exe(설치 때 관리자 권한을 허용하면 재부팅 후 로그인하지 않아도 자동 실행, 거절하면 로그인 시 자동 실행), Linux는 agent.py를 python3로 실행(재부팅 시 자동 실행은 crontab)합니다 -- 아래 "OS" 선택에 따라 등록 후 맞는 안내가 표시됩니다.</p>
           <p>· <b>Ping</b>은 별도 설치 없이 IP 도달성과 응답시간만 확인합니다 (공유기·NAS·DB서버 등에 적합).</p>
           <p>· <b>SNMP</b>는 스위치·라우터·UPS·NAS 등 SNMP 에이전트가 켜진 장비에서 장치 정보·지연시간을 확인하고, 지원 시 인터페이스 트래픽·CPU·배터리까지 실측합니다. 장비의 SNMP 설정에서 Community 문자열을 미리 확인하세요.</p>
           <p>· 등록된 장비는 서버에 저장되어 다른 브라우저에서 접속해도 동일하게 표시됩니다.</p>

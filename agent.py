@@ -153,6 +153,26 @@ def _find_agent_processes():
     return found
 
 
+def another_agent_running():
+    """나보다 먼저 시작한(또는 시작 시각을 알 수 없는 -- 다른 로그온 세션)
+    다른 에이전트 프로세스가 있으면 True. 나를 띄운 부모 프로세스는 제외."""
+    try:
+        me = psutil.Process()
+        my_start = me.create_time()
+        parent = os.getppid()
+    except Exception:
+        return False
+    for p in _find_agent_processes():
+        if p.pid == parent:
+            continue
+        try:
+            if p.create_time() <= my_start:
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def _stop_other_running_instances():
     """A stale copy already running from a previous install (old token)
     holds the target exe file locked on Windows, which silently breaks the
@@ -340,10 +360,137 @@ def startup_vbs_path():
     return os.path.join(startup_folder(), 'InfraSightAgent.vbs')
 
 
-def install_startup():
+# ---------------------------------------------------------------------------
+# Windows: 로그인 없이 부팅 시 자동 시작 (예약 작업, S4U)
+# 사용자 요청(2026-12-03, "모니터링 사이트 설치 후 재부팅/몇 달 뒤에도 되는지"
+# 확인 중 발견): 시작프로그램 폴더 방식은 "그 사용자가 로그인할 때"만 실행돼서,
+# 모니터링 대상 서버가 Windows 업데이트 등으로 재부팅된 뒤 아무도 로그인하지
+# 않으면 에이전트가 안 떠 그 서버가 "응답 없음"으로 보였다. 모니터링 서버 쪽
+# (ops\register-task.ps1)과 같은 방식으로, 예약 작업을 S4U("사용자의 로그온
+# 여부에 관계없이 실행", 암호 저장 안 함) + 부팅 시/로그온 시/1분마다 재확인으로
+# 등록한다. 등록에는 관리자 권한이 필요해서 설치(원클릭 설치 파일 실행) 때만
+# UAC로 한 번 묻고, 거절하면 예전 시작프로그램 방식으로 그대로 동작한다.
+# 작업 동작이 에이전트 exe 자체라 MultipleInstances=IgnoreNew로 같은 작업이 두
+# 번 뜨지 않고, 이미 다른 경로로 떠 있으면 main()의 중복 실행 방지가 막는다.
+STARTUP_TASK_NAME = 'InfraSight Agent'
+
+_REGISTER_TASK_PS1 = r'''
+param([string]$Exe, [string]$User, [string]$Name)
+$ErrorActionPreference = 'Stop'
+try { Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue } catch {}
+# 예전 설치본(같은 경로의 exe)이 다른 로그온 세션에서 돌고 있으면 일반 권한으로는
+# 못 끄고 파일도 잠겨 있어 새 exe로 교체가 안 된다 -- 관리자 권한인 여기서 정리.
+Get-Process InfraSightAgent -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and ($_.Path -eq $Exe) } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+$action = New-ScheduledTaskAction -Execute $Exe -WorkingDirectory (Split-Path $Exe)
+# 1분마다 재확인은 2분 뒤부터 -- 지금 바로 돌면 설치 직후(새 exe로 교체하기 전)에
+# 예전 exe가 먼저 떠서 파일이 잠겨 교체가 실패할 수 있다.
+$triggers = @(
+    New-ScheduledTaskTrigger -AtStartup
+    New-ScheduledTaskTrigger -AtLogOn -User $User
+    New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Hidden
+$principal = New-ScheduledTaskPrincipal -UserId $User -LogonType S4U -RunLevel Limited
+Register-ScheduledTask -TaskName $Name -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
+exit 0
+'''
+
+_UNREGISTER_TASK_PS1 = r'''
+param([string]$Name, [string]$Exe)
+try { Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue } catch {}
+Get-Process InfraSightAgent -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and ($_.Path -eq $Exe) } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+try { Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop } catch { exit 1 }
+exit 0
+'''
+
+
+def installed_exe_path():
+    """원클릭 설치가 자신을 복사해 두는 고정 위치(relocate_and_relaunch_if_needed와 같음)."""
+    return os.path.join(_agent_install_dir(), 'InfraSightAgent.exe')
+
+
+def startup_task_is_s4u(expected_exe=None):
+    """'InfraSight Agent' 예약 작업이 로그인 없이 실행(S4U)으로 등록돼 있고, (주면)
+    그 exe를 실행하는지. 조회만 하므로 관리자 권한 불필요. 실패하면 False."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        r = subprocess.run(['schtasks', '/Query', '/TN', STARTUP_TASK_NAME, '/XML'],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            return False
+        raw = r.stdout
+        xml = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        if '<LogonType>S4U</LogonType>' not in xml:
+            return False
+        if expected_exe and os.path.normcase(expected_exe) not in os.path.normcase(xml):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _run_elevated_ps1(script_text, args):
+    """script_text를 임시 .ps1로 써서 관리자 권한(UAC)으로 실행하고 끝날 때까지
+    기다린다. UAC를 거절하거나 실패하면 False. 창은 숨김."""
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(), f'infrasight-agent-task-{os.getpid()}.ps1')
+    try:
+        with open(path, 'w', encoding='utf-8-sig') as f:
+            f.write(script_text)
+        inner = ' '.join(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', f'"{path}"'] +
+                         [f'-{k} "{v}"' for k, v in args.items()])
+        outer = (f"$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden "
+                 f"-ArgumentList '{inner.replace(chr(39), chr(39) * 2)}'; exit $p.ExitCode")
+        r = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', outer],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def _remove_startup_folder_entries():
+    for p in (startup_vbs_path(), startup_bat_path()):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+def install_startup(allow_elevate=False):
     if not IS_WINDOWS:
         install_startup_linux()
         return
+    # 예약 작업(S4U) 방식 -- 설치된 exe(frozen)일 때만. allow_elevate는 사람이
+    # 설치 파일을 직접 실행한 경우에만 True: 평소 시작(부팅/로그인)마다 UAC를
+    # 띄우면 안 되고, 로그인 없이 실행된 세션에서는 UAC 창을 띄울 화면도 없다.
+    if getattr(sys, 'frozen', False):
+        exe = installed_exe_path()
+        if allow_elevate:
+            print('[agent] 재부팅 후 로그인하지 않아도 에이전트가 시작되도록 관리자 권한을 요청합니다 '
+                  '(UAC 창에서 "예" -- "아니오"면 로그인 시 시작으로 설치됩니다)...')
+            if _run_elevated_ps1(_REGISTER_TASK_PS1, {'Exe': exe, 'User': os.environ.get('USERNAME', ''),
+                                                      'Name': STARTUP_TASK_NAME}) and startup_task_is_s4u(exe):
+                _remove_startup_folder_entries()
+                print(f"[agent] 자동 시작 등록 완료: PC가 켜지면 로그인하지 않아도 시작됩니다 (예약 작업 '{STARTUP_TASK_NAME}')")
+                return
+            print('[agent] 관리자 권한을 받지 못해 로그인 시 자동 시작으로 등록합니다.')
+        elif startup_task_is_s4u(exe):
+            # 이미 로그인 없이 실행되는 예약 작업이 있으면 시작프로그램 항목은 중복이라 둘 필요 없음.
+            _remove_startup_folder_entries()
+            return
+    # 예약 작업을 못 쓰는 경우의 예전 방식 -- 시작프로그램 폴더(관리자 권한 불필요).
     # Uses the per-user Startup folder rather than Task Scheduler: it needs no
     # admin rights and works under locked-down / managed Windows accounts too.
     #
@@ -380,6 +527,20 @@ def uninstall_startup():
     if not IS_WINDOWS:
         uninstall_startup_linux()
         return
+    # 로그인 없이 실행되는 예약 작업이 있으면 그것도 지운다(관리자 권한 필요 -- UAC).
+    # 이 작업으로 떠 있는 에이전트는 다른 로그온 세션이라 일반 권한으로는 못 끄므로
+    # 같은 관리자 단계에서 같이 종료한다.
+    try:
+        exists = subprocess.run(['schtasks', '/Query', '/TN', STARTUP_TASK_NAME], capture_output=True,
+                                creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
+    except Exception:
+        exists = False
+    if exists:
+        print(f"[agent] 예약 작업 '{STARTUP_TASK_NAME}'을 지우기 위해 관리자 권한을 요청합니다 (UAC 창에서 \"예\")...")
+        if _run_elevated_ps1(_UNREGISTER_TASK_PS1, {'Name': STARTUP_TASK_NAME, 'Exe': installed_exe_path()}):
+            print('[agent] 예약 작업 삭제 완료')
+        else:
+            print(f"[agent] 예약 작업을 지우지 못했습니다 -- 작업 스케줄러에서 '{STARTUP_TASK_NAME}'을 직접 삭제해주세요.")
     try:
         removed = False
         for p in (startup_vbs_path(), startup_bat_path()):
@@ -959,7 +1120,7 @@ def main():
     # 위에서 다 정해진 뒤이므로 여기서 먼저 호출해도 안전하다.
     startup_registered = False
     if is_fresh_embedded and server and token:
-        install_startup()
+        install_startup(allow_elevate=True)
         startup_registered = True
 
     if is_fresh_embedded and relocate_and_relaunch_if_needed(server, token):
@@ -982,7 +1143,7 @@ def main():
     # is_fresh_embedded 쪽은 위에서 이미 처리됐으니(재배치 성공/실패 어느
     # 쪽이든) 여기서 또 부르면 중복 호출 -- not is_fresh_embedded로 막는다.
     if args.install_startup and not is_fresh_embedded:
-        install_startup()
+        install_startup(allow_elevate=True)
         startup_registered = True
 
     # 재발 방지(2026-11-12, 192.168.30.15 사례): --install-startup도
@@ -1009,6 +1170,14 @@ def main():
     # for whatever relocate_and_relaunch_if_needed() above could not do.
     if not from_prompt:
         hide_console_window()
+    # 중복 실행 방지(2026-12-03): 로그인 없이 실행되는 예약 작업(부팅 시/1분마다
+    # 재확인)과 설치 직후 띄운 프로세스, 또는 예전 시작프로그램 항목이 겹쳐도
+    # 에이전트는 하나만 돈다 -- 나보다 먼저 떠 있는 에이전트가 있으면 조용히
+    # 물러난다(예약 작업은 1분 뒤 다시 확인하므로 남은 쪽이 죽어도 곧 다시 뜸).
+    # 나를 띄운 부모(설치 파일)는 곧 끝나므로 제외.
+    if another_agent_running():
+        print('[agent] 이미 실행 중인 에이전트가 있어 종료합니다.')
+        return
     run(server, token, args.interval)
 
 

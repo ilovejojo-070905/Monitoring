@@ -285,7 +285,15 @@ function Sync-Certificate {
     if (-not $ip) { return $false }
     $names = Get-CertNames
     $hostName = $env:COMPUTERNAME
-    if ((Test-Path $CertFile) -and ($names -contains $ip) -and (-not $hostName -or ($names -contains $hostName))) { return $false }
+    # 만료 30일 전이면 IP가 그대로여도 재발급(사용자 요청 "몇 달 후 접속해도
+    # 되는지" 확인 중 추가 -- mkcert 인증서는 약 2년 3개월이라 예전엔 만료되면
+    # collector\cert_check.py 경고만 나오고 접속이 막혔다). 로컬 CA 자체는 10년.
+    $expiresSoon = $false
+    try {
+        $na = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CertFile)).NotAfter
+        $expiresSoon = $na -lt (Get-Date).AddDays(30)
+    } catch {}
+    if ((Test-Path $CertFile) -and -not $expiresSoon -and ($names -contains $ip) -and (-not $hostName -or ($names -contains $hostName))) { return $false }
     if (-not $MkcertExe) {
         Write-Log 'WARN' "인증서에 현재 IP($ip)가 없지만 mkcert를 찾지 못해 재발급하지 못했습니다."
         return $false
@@ -310,7 +318,7 @@ function Sync-Certificate {
         Move-Item -Force $newKey $KeyFile
         Move-Item -Force $newCrt $CertFile
         $old = if ($names.Count) { $names -join ', ' } else { '(없음)' }
-        Write-Log 'INFO' "HTTPS 인증서 재발급 완료: $($sans -join ', ') (이전: $old)"
+        Write-Log 'INFO' "HTTPS 인증서 재발급 완료$(if ($expiresSoon) { ' (만료 30일 전 자동 갱신)' }): $($sans -join ', ') (이전: $old)"
         return $true
     } catch {
         Remove-Item $newCrt, $newKey -ErrorAction SilentlyContinue
@@ -476,7 +484,7 @@ try {
                 $certRetryAt = $null
                 # Caddy는 인증서 파일을 시작할 때만 읽으므로 재시작해야 반영된다.
                 if (Test-Alive $caddy) { Stop-Process -Id $caddy.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
-                Register-Restart 'caddy' 'LAN IP 변경으로 HTTPS 인증서 재발급'
+                Register-Restart 'caddy' 'HTTPS 인증서 재발급(LAN IP/PC 이름 변경 또는 만료 임박)'
                 $caddy = Start-Caddy
             }
         }

@@ -51,10 +51,10 @@ def check_certificate():
     if days_left <= 0:
         storage.add_incident('crit', 'InfraSight', 'SYSTEM',
                               f"HTTPS 인증서가 만료되었습니다 ({not_after.strftime('%Y-%m-%d')}). "
-                              f"install.ps1의 [5/10] 단계를 다시 실행해 재발급해주세요.")
+                              f"보통 만료 30일 전에 자동으로 재발급되므로, logs\\supervisor.log의 '인증서 재발급' 기록을 확인해주세요.")
     elif days_left <= CERT_CRIT_DAYS:
         storage.add_incident('crit', 'InfraSight', 'SYSTEM',
-                              f"HTTPS 인증서가 {days_left:.0f}일 후 만료됩니다 ({not_after.strftime('%Y-%m-%d')}). 곧 재발급이 필요합니다.")
+                              f"HTTPS 인증서가 {days_left:.0f}일 후 만료됩니다 ({not_after.strftime('%Y-%m-%d')}). 30일 전부터 자동 재발급을 시도하는데 아직 안 된 상태입니다 -- logs\\supervisor.log를 확인해주세요.")
     elif days_left <= CERT_WARN_DAYS:
         storage.add_incident('warn', 'InfraSight', 'SYSTEM',
                               f"HTTPS 인증서가 {days_left:.0f}일 후 만료됩니다 ({not_after.strftime('%Y-%m-%d')}).")

@@ -750,6 +750,60 @@ def test_config_backup_check_history():
         storage.delete_config_backups_for_device(dev)
 
 
+def test_prune_backups():
+    """B1~B4: 백업 정리 -- 30일 지난 것 삭제, 최신부터 합산 용량 상한 초과분 삭제,
+    최신 min_keep개는 용량/날짜와 무관하게 보존, 다른 파일은 건드리지 않음."""
+    print('\n[test_prune_backups]')
+    import tempfile
+    d = tempfile.mkdtemp(prefix='isbk-')
+    try:
+        now = time.time()
+        def mk(name, size, age_days):
+            p = os.path.join(d, name)
+            with open(p, 'wb') as f:
+                f.write(b'x' * size)
+            os.utime(p, (now - age_days * 86400, now - age_days * 86400))
+        for i in range(6):  # 하루 간격, 각 100바이트
+            mk(f'infrasight_2026-01-0{i + 1}_030000.db', 100, i)
+        mk('infrasight_old_030000.db', 100, 40)   # 40일 전
+        mk('notes.txt', 5000, 40)                  # 백업 아님
+        removed = storage.prune_backups(d, keep_days=30, max_total_bytes=350, min_keep=3)
+        left = sorted(os.listdir(d))
+        check('B1 older than keep_days removed', 'infrasight_old_030000.db' in removed)
+        check('B2 over the size cap: only newest that fit are kept (3 x 100 <= 350)',
+              [f for f in left if f.endswith('.db')] == ['infrasight_2026-01-01_030000.db', 'infrasight_2026-01-02_030000.db', 'infrasight_2026-01-03_030000.db'], left)
+        check('B3 non-backup files untouched', 'notes.txt' in left)
+        removed2 = storage.prune_backups(d, keep_days=30, max_total_bytes=1, min_keep=3)
+        check('B4 newest min_keep always kept even if over the cap', removed2 == [] and len([f for f in os.listdir(d) if f.endswith('.db')]) == 3, removed2)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_agent_startup_task_check():
+    """A1~A3: 에이전트가 예약 작업이 '로그인 없이 실행(S4U)'인지 판단 -- schtasks /XML
+    출력(UTF-16) 파싱. Windows 전용 코드라 subprocess.run만 바꿔 끼워 검사."""
+    print('\n[test_agent_startup_task_check]')
+    import agent as ag
+    if not ag.IS_WINDOWS:
+        return
+    xml = ('<?xml version="1.0" encoding="UTF-16"?><Task><Principals><Principal><UserId>GUNHEE</UserId>'
+           '<LogonType>{lt}</LogonType></Principal></Principals><Actions><Exec><Command>C:\\Users\\GUNHEE\\AppData\\Local\\InfraSightAgent\\InfraSightAgent.exe</Command></Exec></Actions></Task>')
+    class R:
+        def __init__(self, rc, out): self.returncode, self.stdout = rc, out
+    orig = ag.subprocess.run
+    exe = 'C:\\Users\\GUNHEE\\AppData\\Local\\InfraSightAgent\\InfraSightAgent.exe'
+    try:
+        ag.subprocess.run = lambda *a, **k: R(0, b'\xff\xfe' + xml.format(lt='S4U').encode('utf-16-le'))
+        check('A1 S4U task pointing at the installed exe -> True', ag.startup_task_is_s4u(exe) is True)
+        check('A2 S4U task but a different exe -> False', ag.startup_task_is_s4u('D:\\other\\InfraSightAgent.exe') is False)
+        ag.subprocess.run = lambda *a, **k: R(0, b'\xff\xfe' + xml.format(lt='InteractiveToken').encode('utf-16-le'))
+        check('A3 interactive-only task -> False', ag.startup_task_is_s4u(exe) is False)
+        ag.subprocess.run = lambda *a, **k: R(1, b'')
+        check('A4 no task -> False', ag.startup_task_is_s4u(exe) is False)
+    finally:
+        ag.subprocess.run = orig
+
+
 def test_prevent_idle_sleep():
     """P1: server.prevent_idle_sleep()이 Windows에서 실제로 절전 방지 요청을
     걸고(True), 이 테스트 스레드에 건 요청은 ES_CONTINUOUS만 다시 걸어 해제."""
@@ -2466,7 +2520,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,
