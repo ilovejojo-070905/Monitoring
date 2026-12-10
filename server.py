@@ -39,6 +39,7 @@ from collector.snmp_collector import SNMP_AVAILABLE
 from collector import snmp_collector
 from collector import snmp_profiles
 from collector import pc_locator
+from collector import pc_agents
 from collector import discovery
 from collector import flow_listener
 from collector import syslog_listener
@@ -3089,6 +3090,122 @@ def api_device_mac_table(device_id):
     for e in entries:
         e['ip'] = ip_map.get(e['mac'])
     return jsonify({'entries': entries})
+
+
+# ------------------------------------------------------- PC 에이전트 (2단계) --
+# collector/pc_agents.py 참고. 공용 등록 키 하나로 500대를 설치: 관리자가
+# /download/pc-agent/<키> 로 받은 InfraSightAgent.exe(서버 주소+등록 키 내장)를
+# 각 PC에서 실행하면, PC가 /api/pc-agent/enroll로 스스로 등록하고 자기 토큰을
+# 받아 이후 /api/pc-agent/report로 1분마다 보고한다(로그인 세션 없음 --
+# 기존 /api/agent/report와 같은 방식, 토큰/등록 키로만 인증).
+def _pc_key_ok(key):
+    real = storage.get_pc_enroll_key(create=False)
+    return bool(real and key and secrets.compare_digest(str(key), real))
+
+
+@app.get('/download/pc-agent/<key>')
+def download_pc_agent(key):
+    if _public_rate_limited(request.remote_addr):
+        return jsonify({'error': 'too many requests'}), 429
+    if not _pc_key_ok(key):
+        return jsonify({'error': 'invalid key'}), 404
+    exe_path = _agent_exe_path()
+    if not os.path.exists(exe_path):
+        return jsonify({'error': '에이전트 실행 파일이 서버에 없습니다. 패치(Patch.exe)를 적용해주세요.'}), 500
+    payload = json.dumps({'server': f"http://{storage.get_lan_ip()}:{PORT}", 'enroll': key, 'mode': 'pc'}).encode('utf-8')
+    with open(exe_path, 'rb') as f:
+        exe_bytes = f.read()
+    resp = Response(exe_bytes + _AGENT_CONFIG_MARKER + payload, mimetype='application/octet-stream')
+    resp.headers['Content-Disposition'] = 'attachment; filename="InfraSightPCAgent.exe"'
+    return resp
+
+
+@app.post('/api/pc-agent/enroll')
+def api_pc_agent_enroll():
+    if _public_rate_limited(request.remote_addr):
+        return jsonify({'error': 'too many requests'}), 429
+    body = request.get_json(silent=True) or {}
+    if not _pc_key_ok(body.get('key')):
+        storage.write_audit(None, 'PC_AGENT_ENROLL_REJECTED', target=str(body.get('hostname') or '')[:100],
+                            details='invalid enroll key', source_ip=request.remote_addr)
+        return jsonify({'error': 'invalid enroll key'}), 403
+    hostname = str(body.get('hostname') or '').strip()[:100]
+    if not hostname:
+        return jsonify({'error': 'hostname required'}), 400
+    token = secrets.token_urlsafe(24)
+    pc_id = storage.enroll_pc_agent(str(body.get('machineId') or '')[:100] or None, hostname,
+                                    pc_locator.normalize_mac(str(body.get('mac') or '')), str(body.get('os') or '')[:100], token)
+    storage.write_audit(None, 'PC_AGENT_ENROLL', target=pc_id, details=hostname, source_ip=request.remote_addr)
+    return jsonify({'token': token, 'pcId': pc_id})
+
+
+@app.post('/api/pc-agent/report')
+def api_pc_agent_report():
+    body = request.get_json(silent=True) or {}
+    pc_row = storage.find_pc_by_token(body.get('token'))
+    if not pc_row:
+        return jsonify({'error': 'unknown token'}), 404
+    ts = body.get('ts')
+    if ts is not None:
+        try:
+            if abs(int(time.time() * 1000) - int(ts)) > AGENT_REPORT_MAX_CLOCK_SKEW_MS:
+                return jsonify({'error': 'stale_report'}), 400
+        except (TypeError, ValueError):
+            return jsonify({'error': 'bad ts'}), 400
+    body.pop('token', None)
+    return jsonify(pc_agents.ingest_report(pc_row, body, request.remote_addr))
+
+
+@app.get('/api/pc-agents')
+@require_role('VIEWER')
+def api_pc_agents_list():
+    items = pc_agents.list_summaries()
+    return jsonify({'items': items, 'online': sum(1 for i in items if i['online']), 'total': len(items)})
+
+
+@app.get('/api/pc-agents/setup')
+@require_role('ADMIN')
+def api_pc_agents_setup():
+    key = storage.get_pc_enroll_key()
+    return jsonify({'installerUrl': f"http://{storage.get_lan_ip()}:{PORT}/download/pc-agent/{key}",
+                    'installerPath': f'/download/pc-agent/{key}'})
+
+
+@app.post('/api/pc-agents/rotate-key')
+@require_role('ADMIN')
+def api_pc_agents_rotate_key():
+    storage.rotate_pc_enroll_key()
+    audit('PC_AGENT_ENROLL_KEY_ROTATE')
+    return api_pc_agents_setup()
+
+
+@app.get('/api/pc-agents/<pc_id>')
+@require_role('VIEWER')
+def api_pc_agent_detail(pc_id):
+    row = storage.load_pc_agent(pc_id)
+    if not row:
+        return jsonify({'error': 'not found'}), 404
+    return jsonify(pc_agents.pc_detail(row))
+
+
+@app.post('/api/pc-agents/<pc_id>/check')
+@require_role('OPERATOR')
+def api_pc_agent_request_check(pc_id):
+    if not storage.load_pc_agent(pc_id):
+        return jsonify({'error': 'not found'}), 404
+    pc_agents.request_check(pc_id)
+    audit('PC_AGENT_CHECK_REQUEST', target=pc_id)
+    return jsonify({'ok': True, 'message': 'PC가 다음 보고(최대 1분) 때 전체 점검을 실행합니다.'})
+
+
+@app.delete('/api/pc-agents/<pc_id>')
+@require_role('ADMIN')
+def api_pc_agent_delete(pc_id):
+    if not storage.load_pc_agent(pc_id):
+        return jsonify({'error': 'not found'}), 404
+    storage.delete_pc_agent(pc_id)
+    audit('PC_AGENT_DELETE', target=pc_id)
+    return jsonify({'ok': True})
 
 
 @app.get('/api/pc-locate')

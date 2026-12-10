@@ -818,6 +818,63 @@ def test_pc_locator():
         st.LIVE.clear(); st.LIVE.update(saved_live)
 
 
+def test_pc_agents():
+    """Q1~Q12: PC 에이전트(2단계) -- 등록 키/등록/재등록, 1분 보고와 5분 이력, 느려진
+    순간 이벤트, "지금 점검" 요청->실행->해제, PC 판정 규칙, PC 찾기 결론(verdict)."""
+    print('\n[test_pc_agents]')
+    from collector import pc_agents as pa
+    from collector import pc_locator as pl
+    conn = storage.get_db()
+    old_key = conn.execute("SELECT value FROM settings WHERE key='pc_enroll_key'").fetchone()
+    conn.close()
+    client = server.app.test_client()
+    pc_id = None
+    try:
+        key = storage.get_pc_enroll_key()
+        r = client.post('/api/pc-agent/enroll', json={'key': 'wrong', 'hostname': 'UT-PC'})
+        check('Q1 enroll with a wrong key is refused (403)', r.status_code == 403)
+        r = client.post('/api/pc-agent/enroll', json={'key': key, 'hostname': 'UT-PC', 'mac': 'AA-BB-CC-00-11-22', 'machineId': 'ut-machine-1', 'os': 'Windows 11'})
+        j = r.get_json(); pc_id, tok = j.get('pcId'), j.get('token')
+        check('Q2 enroll with the right key returns a token and pc id', r.status_code == 200 and tok and pc_id)
+        r2 = client.post('/api/pc-agent/enroll', json={'key': key, 'hostname': 'UT-PC', 'mac': 'aa:bb:cc:00:11:22', 'machineId': 'ut-machine-1'}).get_json()
+        check('Q3 re-install on the same machine keeps the same pc id with a new token', r2['pcId'] == pc_id and r2['token'] != tok)
+        tok = r2['token']
+        check('Q4 old token no longer works', client.post('/api/pc-agent/report', json={'token': j['token']}).status_code == 404)
+        rep = {'token': tok, 'ts': int(time.time() * 1000), 'hostname': 'UT-PC', 'user': 'kim', 'os': 'Windows 11', 'agentVersion': '1.3.1',
+               'cpu': {'avg': 96, 'max': 100}, 'mem': {'pct': 50}, 'disk': {'busyAvg': 5, 'sysFreePct': 40},
+               'net': {'ip': '10.77.0.5', 'mac': 'aa:bb:cc:00:11:22', 'linkMbps': 1000, 'wifi': None},
+               'lat': {'gwMs': 1, 'gwLoss': 0, 'inetOk': True},
+               'events': [{'type': 'cpu', 'ts': int(time.time() * 1000), 'summary': 'CPU 90% 이상 30초', 'detail': {'topCpu': [{'name': 'MsMpEng.exe', 'cpu': 71}]}}]}
+        resp = client.post('/api/pc-agent/report', json=rep).get_json()
+        check('Q5 report accepted, no check requested yet', resp.get('ok') and resp.get('runCheck') is False)
+        s = next(x for x in pa.list_summaries() if x['id'] == pc_id)
+        check('Q6 list shows the PC online with its reported IP/CPU', s['online'] and s['ip'] == '10.77.0.5' and s['cpu'] == 96 and s['events24h'] == 1, s)
+        check('Q7 first report writes a history row', len(storage.load_pc_history(pc_id, 0)) == 1)
+        pa.request_check(pc_id)
+        rep['ts'] = int(time.time() * 1000); rep.pop('events')
+        check('Q8 after "지금 점검" the next report response asks for a check', client.post('/api/pc-agent/report', json=rep).get_json()['runCheck'] is True)
+        rep['check'] = {'dns': {'ok': True, 'ms': 650, 'servers': ['10.0.0.1']}, 'proxy': {'enabled': False}}
+        client.post('/api/pc-agent/report', json=rep)
+        d = pa.pc_detail(storage.load_pc_agent(pc_id))
+        titles = ' / '.join(f['title'] for f in d['findings'])
+        check('Q9 check result stored and pending flag cleared', d['lastCheck'] and d['checkPending'] is False)
+        check('Q10 findings: high CPU names the top process from the slow-moment event, slow DNS from the check',
+              'CPU 사용률이 96%' in titles and 'DNS 이름 조회가 650ms' in titles and 'MsMpEng.exe' in ' '.join(f['detail'] for f in d['findings']), titles)
+        stale = pa.assess_pc({'cpu': {'avg': 5}, 'net': {'wifi': {'signalPct': 25, 'ssid': 'Office'}}}, int(time.time() * 1000) - 3600 * 1000)
+        check('Q11 stale report + weak Wi-Fi flagged', [f['level'] for f in stale][:2] == ['warn', 'warn'] and any('무선 신호' in f['title'] for f in stale), stale)
+        v = pl.overall_verdict([{'level': 'ok', 'title': 'n'}], [{'level': 'warn', 'title': 'PC CPU 사용률이 96%로 높습니다'}], True)
+        check('Q12 verdict points at the PC when only the PC side has problems', v['area'] == 'pc' and 'CPU' in v['text'])
+    finally:
+        if pc_id:
+            storage.delete_pc_agent(pc_id)
+        conn = storage.get_db()
+        if old_key:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('pc_enroll_key',?)", (old_key['value'],))
+        else:
+            conn.execute("DELETE FROM settings WHERE key='pc_enroll_key'")
+        conn.commit(); conn.close()
+
+
 def test_arp_storage():
     """R1~R2: ARP 표 저장/교체와 MAC->IP 맵(포트맵 IP 표시용)."""
     print('\n[test_arp_storage]')
@@ -2603,7 +2660,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,

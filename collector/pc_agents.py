@@ -1,0 +1,248 @@
+"""PC 에이전트 수신/판정 (PC 찾기 2단계, 2026-12-10).
+
+사용자 요청: "사용자 PC 상태 때문에 문제가 발생할 수 있잖아 -- 이것까지 확인".
+1단계(collector/pc_locator.py)가 네트워크 구간을 보고, 여기서는 PC 자신이 보내는
+상태(CPU/메모리/디스크/무선/게이트웨이·DNS·인터넷 응답, 느려진 순간 기록, 전체
+점검 결과)를 받아 저장하고 판정한다.
+
+500대 규모 설계:
+- 1분 보고는 메모리(_LATEST)에만 둔다(초당 약 8건을 매번 DB에 쓰면 수집기와 잠금 경쟁).
+- PC마다 5분에 한 번 이력 한 줄 + 최신 상태를 DB에 반영(서버 재시작 후에도 마지막 상태가 남게).
+- 느려진 순간 기록/점검 결과는 받는 즉시 DB에.
+"""
+import json
+import threading
+import time
+
+import storage
+
+ONLINE_WINDOW_SEC = 180          # 이 안에 보고가 있으면 "온라인"
+HISTORY_EVERY_SEC = 300
+CHECK_REQUEST_TTL_SEC = 600      # "지금 점검" 요청이 이 시간 안에 실행 안 되면 버림
+REPORT_INTERVAL_SEC = 60
+
+_LOCK = threading.Lock()
+_LATEST = {}          # pc_id -> {'report': dict, 'ts': ms, 'ip': str}
+_LAST_HISTORY = {}    # pc_id -> ms
+_CHECK_REQ = {}       # pc_id -> ms (요청 시각)
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def history_row(report):
+    cpu, mem, disk, net, lat = (report.get(k) or {} for k in ('cpu', 'mem', 'disk', 'net', 'lat'))
+    wifi = (net.get('wifi') or {}) if isinstance(net, dict) else {}
+    return {'cpu_avg': _num(cpu.get('avg')), 'cpu_max': _num(cpu.get('max')), 'mem_pct': _num(mem.get('pct')),
+            'disk_busy': _num(disk.get('busyAvg')), 'gw_ms': _num(lat.get('gwMs')), 'gw_loss': _num(lat.get('gwLoss')),
+            'srv_ms': _num(lat.get('srvMs')), 'inet_ms': _num(lat.get('inetMs')), 'wifi_signal': _num(wifi.get('signalPct'))}
+
+
+def ingest_report(pc_row, report, remote_ip, now_ms=None):
+    """에이전트 1분 보고 처리 -> 응답 dict({runCheck, intervalSec})."""
+    now_ms = now_ms or int(time.time() * 1000)
+    pc_id = pc_row['id']
+    net = report.get('net') or {}
+    ip = net.get('ip') or remote_ip
+    events = report.get('events') or []
+    check = report.get('check')
+    with _LOCK:
+        _LATEST[pc_id] = {'report': report, 'ts': now_ms, 'ip': ip}
+        hist_due = now_ms - _LAST_HISTORY.get(pc_id, 0) >= HISTORY_EVERY_SEC * 1000
+        if hist_due:
+            _LAST_HISTORY[pc_id] = now_ms
+        if check:
+            _CHECK_REQ.pop(pc_id, None)
+        req = _CHECK_REQ.get(pc_id)
+        run_check = bool(req and now_ms - req <= CHECK_REQUEST_TTL_SEC * 1000)
+        if req and not run_check:
+            _CHECK_REQ.pop(pc_id, None)
+    if hist_due:
+        storage.insert_pc_history(pc_id, now_ms, history_row(report))
+        storage.save_pc_snapshot(pc_id, report.get('hostname') or pc_row.get('hostname'), net.get('mac') or pc_row.get('mac'),
+                                 ip, report.get('os'), report.get('user'), report.get('agentVersion'), now_ms,
+                                 json.dumps(report, ensure_ascii=False)[:20000])
+    for ev in events[:20]:
+        if not isinstance(ev, dict):
+            continue
+        storage.insert_pc_event(pc_id, int(_num(ev.get('ts')) or now_ms), str(ev.get('type') or 'event')[:30],
+                                str(ev.get('summary') or '')[:300], json.dumps(ev.get('detail') or {}, ensure_ascii=False)[:20000])
+    if isinstance(check, dict):
+        cj = json.dumps(check, ensure_ascii=False)[:60000]
+        storage.save_pc_check(pc_id, now_ms, cj)
+        storage.insert_pc_event(pc_id, now_ms, 'check', '전체 점검 실행', cj)
+    return {'ok': True, 'runCheck': run_check, 'intervalSec': REPORT_INTERVAL_SEC}
+
+
+def request_check(pc_id, now_ms=None):
+    with _LOCK:
+        _CHECK_REQ[pc_id] = now_ms or int(time.time() * 1000)
+
+
+def check_pending(pc_id, now_ms=None):
+    now_ms = now_ms or int(time.time() * 1000)
+    req = _CHECK_REQ.get(pc_id)
+    return bool(req and now_ms - req <= CHECK_REQUEST_TTL_SEC * 1000)
+
+
+def latest(pc_row):
+    """(report dict, ts ms, ip) -- 메모리에 있으면 그것, 없으면 DB의 마지막 스냅샷."""
+    with _LOCK:
+        m = _LATEST.get(pc_row['id'])
+    if m:
+        return m['report'], m['ts'], m['ip']
+    try:
+        rep = json.loads(pc_row.get('last_report') or 'null')
+    except Exception:
+        rep = None
+    return rep, pc_row.get('last_seen'), pc_row.get('ip')
+
+
+def summary(pc_row, events24h=0, now_ms=None):
+    now_ms = now_ms or int(time.time() * 1000)
+    rep, ts, ip = latest(pc_row)
+    rep = rep or {}
+    cpu, mem, disk, net, lat = (rep.get(k) or {} for k in ('cpu', 'mem', 'disk', 'net', 'lat'))
+    wifi = net.get('wifi') or None
+    return {
+        'id': pc_row['id'], 'hostname': rep.get('hostname') or pc_row.get('hostname'),
+        'user': rep.get('user') or pc_row.get('username'), 'ip': ip, 'mac': net.get('mac') or pc_row.get('mac'),
+        'os': rep.get('os') or pc_row.get('os'), 'agentVersion': rep.get('agentVersion') or pc_row.get('agent_version'),
+        'lastSeen': ts, 'online': bool(ts and now_ms - ts <= ONLINE_WINDOW_SEC * 1000),
+        'cpu': _num(cpu.get('avg')), 'mem': _num(mem.get('pct')), 'diskFreePct': _num(disk.get('sysFreePct')),
+        'diskBusy': _num(disk.get('busyAvg')), 'linkMbps': _num(net.get('linkMbps')),
+        'wifiSignal': _num((wifi or {}).get('signalPct')), 'wireless': bool(wifi),
+        'gwMs': _num(lat.get('gwMs')), 'gwLoss': _num(lat.get('gwLoss')),
+        'uptimeSec': _num(rep.get('uptimeSec')), 'events24h': events24h, 'lastCheckAt': pc_row.get('last_check_at'),
+    }
+
+
+def list_summaries(now_ms=None):
+    now_ms = now_ms or int(time.time() * 1000)
+    counts = storage.count_pc_events_since(now_ms - 86400000)
+    return [summary(r, counts.get(r['id'], 0), now_ms) for r in storage.list_pc_agents()]
+
+
+def find_pc(ip=None, mac=None, hostname=None):
+    """IP/MAC/이름으로 등록된 PC 찾기 (메모리 최신 IP 우선)."""
+    rows = storage.list_pc_agents()
+    with _LOCK:
+        mem_ip = {k: v['ip'] for k, v in _LATEST.items()}
+    for r in rows:
+        if ip and (mem_ip.get(r['id']) or r.get('ip')) == ip:
+            return r
+    for r in rows:
+        if mac and (r.get('mac') or '').lower() == mac.lower():
+            return r
+    for r in rows:
+        if hostname and (r.get('hostname') or '').lower() == hostname.lower():
+            return r
+    return None
+
+
+# --------------------------------------------------------------- 판정 --
+CPU_WARN = 90
+MEM_WARN = 90
+DISK_BUSY_WARN = 90
+DISK_FREE_WARN_PCT = 10
+WIFI_WEAK_PCT = 40
+GW_SLOW_MS = 50
+DNS_SLOW_MS = 300
+UPTIME_LONG_DAYS = 30
+
+
+def _top_text(procs, key, unit):
+    return ', '.join(f"{p.get('name')}({p.get(key):.0f}{unit})" for p in (procs or [])[:3] if _num(p.get(key)) is not None)
+
+
+def assess_pc(report, ts, check=None, recent_events=None, now_ms=None):
+    """PC 쪽 판정 -> [{level, title, detail, source:'pc'}]."""
+    now_ms = now_ms or int(time.time() * 1000)
+    out = []
+    add = lambda level, title, detail='': out.append({'level': level, 'title': title, 'detail': detail, 'source': 'pc'})
+    if not report:
+        add('info', 'PC 에이전트 보고가 아직 없습니다', '설치 직후라면 1분 안에 들어옵니다.')
+        return out
+    age = (now_ms - ts) / 1000 if ts else None
+    if age is not None and age > ONLINE_WINDOW_SEC:
+        mins = int(age // 60)
+        add('warn', f'PC 에이전트 보고가 {mins}분 전에 멈췄습니다' if mins < 1440 else f'PC 에이전트 보고가 {mins // 1440}일 전에 멈췄습니다',
+            'PC가 꺼져 있거나 네트워크가 끊겼거나 에이전트가 중지된 상태입니다. 아래 값은 마지막 보고 기준입니다.')
+    cpu, mem, disk, net, lat = (report.get(k) or {} for k in ('cpu', 'mem', 'disk', 'net', 'lat'))
+    events = recent_events or []
+    last_cpu_ev = next((e for e in events if e.get('type') == 'cpu'), None)
+    top_cpu = (last_cpu_ev or {}).get('detail', {}).get('topCpu') if last_cpu_ev else None
+    if (_num(cpu.get('avg')) or 0) >= CPU_WARN:
+        add('warn', f"PC CPU 사용률이 {cpu['avg']:.0f}%로 높습니다",
+            ('많이 쓰는 프로그램: ' + _top_text(top_cpu, 'cpu', '%')) if top_cpu else '백신 검사, Windows 업데이트, 무거운 프로그램이 원인인 경우가 많습니다.')
+    if (_num(mem.get('pct')) or 0) >= MEM_WARN:
+        add('warn', f"PC 메모리 사용률이 {mem['pct']:.0f}%입니다",
+            '메모리가 부족하면 디스크를 대신 쓰면서 전체가 느려집니다. 브라우저 탭/프로그램을 정리하거나 메모리 증설을 검토하세요.')
+    if (_num(disk.get('busyAvg')) or 0) >= DISK_BUSY_WARN:
+        add('warn', f"디스크가 계속 바쁩니다 (사용 시간 {disk['busyAvg']:.0f}%)",
+            '백신 검사·업데이트·대용량 복사 중이거나, 디스크가 노후했을 수 있습니다(HDD라면 SSD 교체 효과가 큼).')
+    free = _num(disk.get('sysFreePct'))
+    if free is not None and free < DISK_FREE_WARN_PCT:
+        add('warn', f'시스템 드라이브(C:) 남은 공간이 {free:.0f}%뿐입니다', '공간이 부족하면 Windows 전체가 느려지고 업데이트가 실패합니다.')
+    wifi = net.get('wifi') or None
+    if wifi and _num(wifi.get('signalPct')) is not None and wifi['signalPct'] < WIFI_WEAK_PCT:
+        add('warn', f"무선 신호가 약합니다 ({wifi['signalPct']:.0f}%)",
+            f"AP와 거리가 멀거나 장애물/간섭이 있습니다. SSID: {wifi.get('ssid') or '-'}. 가능하면 유선 연결을 권장합니다.")
+    link = _num(net.get('linkMbps'))
+    if not wifi and link and link <= 100:
+        add('warn', f'PC 랜카드가 {link:.0f}Mbps로 연결돼 있습니다', 'PC 쪽 케이블·랜카드 또는 벽면 단자 문제일 수 있습니다.')
+    loss = _num(lat.get('gwLoss'))
+    gw = _num(lat.get('gwMs'))
+    if loss:
+        add('warn', f'게이트웨이까지 패킷 손실 {loss:.0f}%', 'PC와 게이트웨이 사이 구간(무선/케이블/스위치)에서 끊김이 있습니다.')
+    elif gw is not None and gw > GW_SLOW_MS:
+        add('warn', f'게이트웨이 응답이 {gw:.0f}ms로 느립니다', '같은 사무실 안 구간은 보통 5ms 이하입니다. 무선 혼잡이나 PC 부하를 의심하세요.')
+    if lat.get('inetOk') is False:
+        add('info', '인터넷 테스트 주소에 연결하지 못했습니다', '인터넷이 끊겼거나, 회사 방화벽이 외부 테스트 주소(1.1.1.1:443)를 막는 정책일 수 있습니다.')
+    up = _num(report.get('uptimeSec'))
+    if up and up > UPTIME_LONG_DAYS * 86400:
+        add('info', f'PC를 {int(up // 86400)}일째 재부팅하지 않았습니다', '오래 켜 두면 메모리 누수·업데이트 대기로 느려질 수 있습니다. 재부팅을 권장합니다.')
+    if isinstance(check, dict):
+        dns = check.get('dns') or {}
+        if dns.get('ok') is False:
+            add('crit', 'DNS 이름 조회가 실패합니다', f"DNS 서버: {', '.join(dns.get('servers') or []) or '-'} -- 사이트 이름으로 접속이 안 되는 원인입니다.")
+        elif _num(dns.get('ms')) and dns['ms'] > DNS_SLOW_MS:
+            add('warn', f"DNS 이름 조회가 {dns['ms']:.0f}ms로 느립니다", '웹 페이지가 처음 열릴 때마다 늦어집니다. DNS 서버 상태를 확인하세요.')
+        if check.get('proxy', {}).get('enabled'):
+            add('info', f"프록시를 사용 중입니다 ({check['proxy'].get('server') or '자동 구성'})", '프록시 서버가 느리거나 막히면 인터넷만 느려집니다.')
+        errs = check.get('systemErrors') or {}
+        if errs.get('count'):
+            add('info', f"최근 24시간 Windows 시스템 오류 {errs['count']}건", '주요 원본: ' + ', '.join(f"{k}({v})" for k, v in list((errs.get('bySource') or {}).items())[:4]))
+    if not [x for x in out if x['level'] in ('crit', 'warn')]:
+        add('ok', 'PC 상태는 정상입니다', 'CPU·메모리·디스크·무선·게이트웨이 응답 모두 기준 이내입니다.')
+    order = {'crit': 0, 'warn': 1, 'info': 2, 'ok': 3}
+    out.sort(key=lambda f: order[f['level']])
+    return out
+
+
+def pc_detail(pc_row, now_ms=None, history_hours=24):
+    """PC 찾기/상세 API용 묶음: 요약, 최신 보고, 판정, 최근 이벤트, 이력, 마지막 점검."""
+    now_ms = now_ms or int(time.time() * 1000)
+    rep, ts, ip = latest(pc_row)
+    events = []
+    for e in storage.load_pc_events(pc_row['id'], now_ms - 86400000, limit=30):
+        try:
+            e['detail'] = json.loads(e.get('detail') or '{}')
+        except Exception:
+            e['detail'] = {}
+        events.append(e)
+    try:
+        check = json.loads(pc_row.get('last_check') or 'null')
+    except Exception:
+        check = None
+    non_check = [e for e in events if e['type'] != 'check']
+    return {
+        'summary': summary(pc_row, len(non_check), now_ms),
+        'report': rep,
+        'findings': assess_pc(rep, ts, check if (pc_row.get('last_check_at') or 0) > now_ms - 3600000 else None, non_check, now_ms),
+        'events': non_check[:20],
+        'history': storage.load_pc_history(pc_row['id'], now_ms - history_hours * 3600000),
+        'lastCheck': check, 'lastCheckAt': pc_row.get('last_check_at'),
+        'checkPending': check_pending(pc_row['id'], now_ms),
+    }

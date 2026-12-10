@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import storage
-from collector import state
+from collector import pc_agents, state
 
 # 이 포트에서 학습된 MAC이 이보다 많으면 PC 한 대가 바로 꽂힌 포트가 아니라
 # 업링크/허브/무선AP/비관리 스위치를 거친 포트로 본다.
@@ -292,9 +292,14 @@ def locate(query, do_ping=True):
     elif kind == 'mac':
         mac = value
     else:
-        ip = resolve_name(value)
         res['hostname'] = value
-        if not ip:
+        # 2단계: PC 에이전트가 설치된 PC면 DNS가 안 돼도 에이전트가 알려준 IP/MAC으로 찾는다.
+        pc_by_name = pc_agents.find_pc(hostname=value)
+        ip = resolve_name(value)
+        if not ip and pc_by_name:
+            _, _, ip = pc_agents.latest(pc_by_name)
+            mac = pc_by_name.get('mac')
+        if not ip and not mac:
             res['error'] = f'"{value}" 이름을 IP로 바꾸지 못했습니다(DNS/NetBIOS 조회 실패). IP나 MAC으로 검색해 보세요.'
             return res
     if ip and do_ping:
@@ -302,6 +307,7 @@ def locate(query, do_ping=True):
         res['ping'] = {'ok': ok, 'ms': ms}
     if ip:
         res['ip'] = ip
+    if ip and not mac:
         arp = storage.find_arp_by_ip(ip)
         res['arpSeen'] = [{'deviceName': a['device_name'], 'mac': a['mac'], 'ifName': a.get('if_name'), 'lastSeen': a['last_seen']} for a in arp]
         if arp:
@@ -315,6 +321,11 @@ def locate(query, do_ping=True):
         res['arpSeen'] = [{'deviceName': a['device_name'], 'ip': a['ip'], 'ifName': a.get('if_name'), 'lastSeen': a['last_seen']} for a in arp]
         if arp:
             res['ip'] = arp[0]['ip']
+    if not mac and ip:
+        # ARP로 못 찾아도 PC 에이전트가 설치된 PC면 에이전트가 알려준 MAC으로 스위치 위치를 찾는다.
+        pc_guess = pc_agents.find_pc(ip=ip)
+        if pc_guess and pc_guess.get('mac'):
+            mac, res['macSource'] = pc_guess['mac'], 'PC 에이전트 보고'
     res['mac'] = mac
     if res['ip'] and not res['hostname']:
         res['hostname'] = reverse_name(res['ip'])
@@ -349,5 +360,36 @@ def locate(query, do_ping=True):
     res['access'] = access
     res['behindUnmanaged'] = behind
     age = (time.time() - best['last_seen'] / 1000) if best and best.get('last_seen') else None
-    res['findings'] = assess(access, sw_ent, uplinks, behind, bool(mac), bool(best), age)
+    net_findings = assess(access, sw_ent, uplinks, behind, bool(mac), bool(best), age)
+    for f in net_findings:
+        f['source'] = 'net'
+
+    # 2단계: PC 에이전트 상태 합치기
+    pc_row = pc_agents.find_pc(ip=res['ip'], mac=mac, hostname=res['hostname'])
+    res['pc'] = pc_agents.pc_detail(pc_row) if pc_row else None
+    pc_findings = res['pc']['findings'] if res['pc'] else []
+    if res['pc'] and not res['ip']:
+        res['ip'] = res['pc']['summary'].get('ip')
+    if res['pc']:
+        # 네트워크 "정상" 문구의 "2단계에서 표시 예정" 안내는 PC 정보가 있으면 빼고 다시 씀
+        for f in net_findings:
+            if f['level'] == 'ok':
+                f['detail'] = '연결 포트·스위치·상위 연결 모두 기준 이내입니다.'
+    res['findings'] = net_findings + pc_findings
+    res['verdict'] = overall_verdict(net_findings, pc_findings, has_pc=bool(res['pc']))
     return res
+
+
+def overall_verdict(net_findings, pc_findings, has_pc):
+    """한 줄 결론: 어느 구간이 원인으로 보이는지."""
+    bad = lambda fs: [f for f in fs if f['level'] in ('crit', 'warn')]
+    n, p = bad(net_findings), bad(pc_findings)
+    if n and p:
+        return {'area': 'both', 'text': '네트워크 구간과 PC 자체 모두에서 문제가 보입니다 -- 아래 항목을 차례로 확인하세요.'}
+    if n:
+        return {'area': 'net', 'text': '원인 추정: 네트워크 구간 (' + n[0]['title'] + ')'}
+    if p:
+        return {'area': 'pc', 'text': '원인 추정: PC 자체 (' + p[0]['title'] + ')'}
+    if not has_pc:
+        return {'area': 'unknown', 'text': '네트워크 구간에는 문제가 보이지 않습니다. PC 상태를 보려면 이 PC에 PC 에이전트를 설치하세요.'}
+    return {'area': 'none', 'text': 'PC와 네트워크 구간 모두 정상 범위입니다 -- 사용 중인 서버나 인터넷(외부 사이트) 쪽을 확인하세요.'}

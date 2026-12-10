@@ -184,6 +184,7 @@ def _run_retention_job():
         storage.run_flow_retention()
         storage.run_discovery_retention()
         storage.run_api_token_usage_retention()
+        storage.prune_pc_data()
         health.record_tick_success('scheduler')
     except Exception as e:
         health.record_tick_error('scheduler', f"retention: {e}")

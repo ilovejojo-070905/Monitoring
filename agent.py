@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 import psutil
@@ -330,6 +331,13 @@ def load_config():
 
 
 def save_config(cfg):
+    # PC 모드(2단계): 모드와 등록 키를 같이 남겨, 재시작/재배치된 복사본도 PC 모드로
+    # 돌고 같은 키로 다시 등록하지 않게 한다.
+    if AGENT_MODE:
+        cfg = dict(cfg, mode=AGENT_MODE)
+        emb = read_embedded_config() or {}
+        if emb.get('enroll'):
+            cfg['enroll'] = emb['enroll']
     try:
         with open(config_path(), 'w', encoding='utf-8') as f:
             json.dump(cfg, f)
@@ -1057,6 +1065,466 @@ def run(server, token, interval):
         time.sleep(interval)
 
 
+# ===========================================================================
+# PC 모드 (PC 찾기 2단계, 2026-12-10)
+# 사용자 요청: "사용자 PC 상태 때문에 문제가 발생할 수 있잖아, 이것까지 확인".
+# 같은 InfraSightAgent.exe가 설정의 mode='pc'면 서버용(3초마다 전체 지표) 대신
+# 가벼운 PC 모드로 돈다 -- 500대 규모라:
+#   - 5초마다 CPU/메모리/디스크만 로컬에서 재고, 1분마다 요약(평균/최대)을 한 번 보고
+#   - 게이트웨이 ping / 서버 TCP 연결 / 인터넷 TCP 연결 시간, 무선 신호, 랜 속도도 1분마다
+#   - "느려진 순간 자동 기록": CPU·메모리·디스크가 30초 넘게 90% 이상이거나 게이트웨이
+#     응답이 연속으로 나쁘면 그 순간의 상위 프로세스를 이벤트로 남김(종류별 10분에 1번)
+#   - 전체 점검: 사이트의 "지금 점검" 또는 바탕화면 "InfraSight 네트워크 점검" 바로가기
+#     (DNS 조회 시간, ping 4회, 프록시, 최근 Windows 오류, 상위 프로세스 등)
+# 수집하지 않는 것: 화면, 파일 내용, 방문 사이트, 창 제목 -- 프로세스는 이름만.
+# 등록: 서버가 내려준 설치 파일에 공용 등록 키(enroll)가 들어 있어, 처음 실행 때
+# /api/pc-agent/enroll로 스스로 등록하고 이 PC 전용 토큰을 받는다.
+AGENT_MODE = None   # 'pc' 이면 PC 모드
+PC_REPORT_INTERVAL = 60
+PC_SAMPLE_SEC = 5
+PC_SPIKE_SAMPLES = 6        # 6 x 5초 = 30초
+PC_SPIKE_PCT = 90
+PC_EVENT_COOLDOWN_SEC = 600
+PC_GW_BAD_MS = 100
+INTERNET_TEST = ('1.1.1.1', 443)
+_OUT_ENC = 'oem' if IS_WINDOWS else 'utf-8'
+
+
+def _run_text(args, timeout=10):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, encoding=_OUT_ENC, errors='replace', timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0)
+        return r.stdout or ''
+    except Exception:
+        return ''
+
+
+def _http_post_json(url, payload, timeout=10):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'),
+                                 headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
+    try:
+        return json.loads(body.decode('utf-8') or '{}')
+    except Exception:
+        return {}
+
+
+def machine_id():
+    try:
+        if IS_WINDOWS:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Cryptography', 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                return str(winreg.QueryValueEx(k, 'MachineGuid')[0])
+        with open('/etc/machine-id') as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def default_route():
+    """(게이트웨이, 이 PC의 IP) -- 기본 경로 중 metric이 가장 낮은 것."""
+    gw = local_ip = None
+    if IS_WINDOWS:
+        import re
+        best = None
+        for m in re.finditer(r'^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)',
+                             _run_text(['route', 'print', '-4', '0.0.0.0']), re.M):
+            if best is None or int(m.group(3)) < best[2]:
+                best = (m.group(1), m.group(2), int(m.group(3)))
+        if best:
+            gw, local_ip = best[0], best[1]
+    else:
+        out = _run_text(['ip', 'route', 'show', 'default']).split()
+        if 'via' in out:
+            gw = out[out.index('via') + 1]
+    if not local_ip:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(('8.8.8.8', 80))
+            local_ip = s.getsockname()[0]
+        except Exception:
+            pass
+        finally:
+            s.close()
+    return gw, local_ip
+
+
+def active_nic(local_ip):
+    """이 IP를 가진 랜카드 -> {name, mac, linkMbps}."""
+    import socket
+    try:
+        for name, addrs in psutil.net_if_addrs().items():
+            if any(a.family == socket.AF_INET and a.address == local_ip for a in addrs):
+                mac = next((a.address for a in addrs if a.family == psutil.AF_LINK), None)
+                st = psutil.net_if_stats().get(name)
+                return {'name': name, 'mac': (mac or '').replace('-', ':').lower() or None,
+                        'linkMbps': (st.speed or None) if st else None}
+    except Exception:
+        pass
+    return {'name': None, 'mac': None, 'linkMbps': None}
+
+
+def wifi_info():
+    """Windows 무선 연결 정보(netsh, 한글/영문 출력 모두). 무선이 아니면 None."""
+    if not IS_WINDOWS:
+        return None
+    import re
+    out = _run_text(['netsh', 'wlan', 'show', 'interfaces'], timeout=6)
+    sig = re.search(r'(?:Signal|신호)\s*:\s*(\d+)\s*%', out)
+    if not sig:
+        return None
+    ssid = re.search(r'^\s*SSID\s*:\s*(.*)$', out, re.M)
+    rx = re.search(r'(?:Receive rate|수신 속도)\s*\(Mbps\)\s*:\s*([\d.]+)', out)
+    tx = re.search(r'(?:Transmit rate|전송 속도)\s*\(Mbps\)\s*:\s*([\d.]+)', out)
+    return {'ssid': ssid.group(1).strip() if ssid else None, 'signalPct': int(sig.group(1)),
+            'rxRateMbps': float(rx.group(1)) if rx else None, 'txRateMbps': float(tx.group(1)) if tx else None}
+
+
+def ping_stats(host, count=1, timeout_ms=1000):
+    """-> (평균 ms 또는 None, 손실 %)."""
+    import re
+    if not host:
+        return None, None
+    args = ['ping', '-n', str(count), '-w', str(timeout_ms), host] if IS_WINDOWS else ['ping', '-c', str(count), '-W', str(max(1, timeout_ms // 1000)), host]
+    out = _run_text(args, timeout=count * (timeout_ms / 1000 + 1) + 3)
+    times = [float(x) for x in re.findall(r'(?:time|시간)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms', out, re.I)]
+    ok = len(times)
+    loss = round((count - ok) / count * 100) if count else None
+    return (round(sum(times) / ok, 1) if ok else None), loss
+
+
+def tcp_ms(host, port, timeout=2.0):
+    import socket
+    t0 = time.time()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return round((time.time() - t0) * 1000, 1)
+    except Exception:
+        return None
+
+
+def top_processes(n=5):
+    """1초 동안의 프로세스별 CPU(전체 대비 %)와 메모리(MB) 상위 n개 -- 이름만 수집."""
+    procs = []
+    for p in psutil.process_iter(['name', 'memory_info']):
+        try:
+            p.cpu_percent(None)
+            procs.append(p)
+        except Exception:
+            pass
+    time.sleep(1)
+    ncpu = psutil.cpu_count() or 1
+    rows = []
+    for p in procs:
+        try:
+            name = p.info.get('name') or '?'
+            if name in ('System Idle Process', 'Idle'):
+                continue
+            rows.append({'name': name, 'cpu': round(p.cpu_percent(None) / ncpu, 1),
+                         'memMB': round((p.info['memory_info'].rss if p.info.get('memory_info') else 0) / 1048576)})
+        except Exception:
+            pass
+    return {'topCpu': sorted(rows, key=lambda r: -r['cpu'])[:n], 'topMem': sorted(rows, key=lambda r: -r['memMB'])[:n],
+            'processCount': len(rows)}
+
+
+def _system_drive_free():
+    try:
+        root = (os.environ.get('SystemDrive', 'C:') + '\\') if IS_WINDOWS else '/'
+        u = psutil.disk_usage(root)
+        return round(100 - u.percent, 1), round(u.free / 1073741824, 1)
+    except Exception:
+        return None, None
+
+
+def _logged_in_user():
+    try:
+        users = psutil.users()
+        if users:
+            return users[0].name
+    except Exception:
+        pass
+    return os.environ.get('USERNAME') or os.environ.get('USER')
+
+
+class PcMonitor:
+    def __init__(self, server, token):
+        self.server = server.rstrip('/')
+        self.token = token
+        self.samples = []          # [(t, cpu, mem, disk_busy)]
+        self.events = []
+        self.last_event_at = {}
+        self.gw = None
+        self.local_ip = None
+        self.route_at = 0
+        self.gw_bad = 0
+        self.last_disk = None
+        self.last_net = None
+        try:
+            self.srv_host = urllib.parse.urlparse(self.server).hostname
+            self.srv_port = urllib.parse.urlparse(self.server).port or 80
+        except Exception:
+            self.srv_host, self.srv_port = None, None
+
+    def _disk_busy(self):
+        try:
+            c = psutil.disk_io_counters()
+            now = time.time()
+            busy = None
+            if c and self.last_disk and hasattr(c, 'read_time'):
+                dt_ms = (now - self.last_disk[0]) * 1000
+                d = (c.read_time + c.write_time) - (self.last_disk[1].read_time + self.last_disk[1].write_time)
+                busy = max(0.0, min(100.0, d / dt_ms * 100)) if dt_ms > 0 else None
+            self.last_disk = (now, c)
+            return busy
+        except Exception:
+            return None
+
+    def sample(self):
+        cpu = psutil.cpu_percent(None)
+        mem = psutil.virtual_memory().percent
+        disk = self._disk_busy()
+        now = time.time()
+        self.samples.append((now, cpu, mem, disk))
+        self.samples = [s for s in self.samples if now - s[0] <= 120]
+        recent = self.samples[-PC_SPIKE_SAMPLES:]
+        if len(recent) == PC_SPIKE_SAMPLES:
+            for kind, idx, label in (('cpu', 1, 'CPU'), ('mem', 2, '메모리'), ('disk', 3, '디스크 사용 시간')):
+                vals = [s[idx] for s in recent]
+                if all(v is not None and v >= PC_SPIKE_PCT for v in vals):
+                    self._event(kind, f'{label} {min(vals):.0f}% 이상이 30초 넘게 지속',
+                                {'cpu': cpu, 'mem': mem, 'diskBusy': disk})
+
+    def _event(self, kind, summary, extra):
+        now = time.time()
+        if now - self.last_event_at.get(kind, 0) < PC_EVENT_COOLDOWN_SEC:
+            return
+        self.last_event_at[kind] = now
+        detail = dict(extra)
+        try:
+            detail.update(top_processes())
+        except Exception:
+            pass
+        self.events.append({'type': kind, 'ts': int(now * 1000), 'summary': summary, 'detail': detail})
+
+    def build_report(self):
+        now = time.time()
+        if now - self.route_at > 300 or not self.gw:
+            self.gw, self.local_ip = default_route()
+            self.route_at = now
+        win = [s for s in self.samples if now - s[0] <= PC_REPORT_INTERVAL + 2]
+        cpus = [s[1] for s in win]
+        disks = [s[3] for s in win if s[3] is not None]
+        vm = psutil.virtual_memory()
+        nic = active_nic(self.local_ip)
+        wifi = wifi_info()
+        gw_ms, gw_loss = ping_stats(self.gw, count=1)
+        srv_ms = tcp_ms(self.srv_host, self.srv_port) if self.srv_host else None
+        inet_ms = tcp_ms(*INTERNET_TEST)
+        if gw_loss or (gw_ms is not None and gw_ms > PC_GW_BAD_MS):
+            self.gw_bad += 1
+            if self.gw_bad >= 2:
+                self._event('network', f'게이트웨이 응답 이상 (손실 {gw_loss}% / {gw_ms}ms) 2분 연속',
+                            {'gateway': self.gw, 'gwMs': gw_ms, 'gwLoss': gw_loss, 'wifi': wifi})
+        else:
+            self.gw_bad = 0
+        rx = tx = None
+        try:
+            c = psutil.net_io_counters()
+            if self.last_net:
+                dt = now - self.last_net[0]
+                rx = round((c.bytes_recv - self.last_net[1].bytes_recv) * 8 / dt / 1e6, 2)
+                tx = round((c.bytes_sent - self.last_net[1].bytes_sent) * 8 / dt / 1e6, 2)
+            self.last_net = (now, c)
+        except Exception:
+            pass
+        free_pct, free_gb = _system_drive_free()
+        rep = {
+            'ts': int(now * 1000), 'agentVersion': AGENT_VERSION, 'hostname': platform.node(),
+            'user': _logged_in_user(), 'os': f'{platform.system()} {platform.release()}',
+            'uptimeSec': int(now - psutil.boot_time()),
+            'cpu': {'avg': round(sum(cpus) / len(cpus), 1) if cpus else psutil.cpu_percent(None),
+                    'max': round(max(cpus), 1) if cpus else None},
+            'mem': {'pct': vm.percent, 'usedMB': round(vm.used / 1048576), 'totalMB': round(vm.total / 1048576)},
+            'disk': {'busyAvg': round(sum(disks) / len(disks), 1) if disks else None,
+                     'busyMax': round(max(disks), 1) if disks else None, 'sysFreePct': free_pct, 'sysFreeGB': free_gb},
+            'net': {'adapter': nic['name'], 'ip': self.local_ip, 'mac': nic['mac'], 'gateway': self.gw,
+                    'linkMbps': nic['linkMbps'], 'rxMbps': rx, 'txMbps': tx, 'wifi': wifi},
+            'lat': {'gwMs': gw_ms, 'gwLoss': gw_loss, 'srvMs': srv_ms, 'inetMs': inet_ms, 'inetOk': inet_ms is not None},
+        }
+        if self.events:
+            rep['events'], self.events = self.events[:20], self.events[20:]
+        return rep
+
+    def send(self, rep):
+        rep = dict(rep, token=self.token)
+        return _http_post_json(self.server + '/api/pc-agent/report', rep, timeout=15)
+
+
+def run_full_check(server):
+    """전체 점검 -- 1분 보고 항목 + DNS, ping 4회, 프록시, 최근 Windows 오류, 상위 프로세스."""
+    import random
+    import re
+    import socket
+    t_start = time.time()
+    gw, local_ip = default_route()
+    res = {'ts': int(t_start * 1000), 'gateway': gw, 'ip': local_ip, 'nic': active_nic(local_ip), 'wifi': wifi_info()}
+    res['gwPing'] = dict(zip(('ms', 'loss'), ping_stats(gw, count=4)))
+    res['internetPing'] = dict(zip(('ms', 'loss'), ping_stats('8.8.8.8', count=2)))
+    try:
+        host = urllib.parse.urlparse(server).hostname
+        res['serverTcpMs'] = tcp_ms(host, urllib.parse.urlparse(server).port or 80)
+    except Exception:
+        res['serverTcpMs'] = None
+    res['internetTcpMs'] = tcp_ms(*INTERNET_TEST)
+    servers = []
+    if IS_WINDOWS:
+        out = _run_text(['powershell', '-NoProfile', '-Command',
+                         '(Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses) -join ","'], timeout=15)
+        servers = [s for s in out.strip().split(',') if s]
+    else:
+        try:
+            servers = [l.split()[1] for l in open('/etc/resolv.conf') if l.startswith('nameserver')]
+        except Exception:
+            pass
+    dns = {'servers': list(dict.fromkeys(servers))[:4]}
+    t0 = time.time()
+    try:
+        socket.getaddrinfo('www.google.com', 443)
+        dns['ok'] = True
+    except Exception:
+        dns['ok'] = False
+    dns['positiveMs'] = round((time.time() - t0) * 1000)
+    t0 = time.time()
+    try:  # 캐시에 없는 이름 -> DNS 서버까지 실제 왕복 시간
+        socket.getaddrinfo(f'isx{random.randint(10 ** 7, 10 ** 8)}.example.com', 443)
+    except Exception:
+        pass
+    dns['ms'] = round((time.time() - t0) * 1000)
+    res['dns'] = dns
+    if IS_WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Internet Settings') as k:
+                def _v(name):
+                    try:
+                        return winreg.QueryValueEx(k, name)[0]
+                    except Exception:
+                        return None
+                res['proxy'] = {'enabled': bool(_v('ProxyEnable')), 'server': _v('ProxyServer'), 'autoConfig': _v('AutoConfigURL')}
+        except Exception:
+            res['proxy'] = {}
+        xml = _run_text(['wevtutil', 'qe', 'System', '/q:*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]',
+                         '/f:xml', '/c:200', '/rd:true'], timeout=20)
+        srcs = re.findall(r"<Provider Name='([^']+)'", xml) + re.findall(r'<Provider Name="([^"]+)"', xml)
+        by = {}
+        for s in srcs:
+            by[s] = by.get(s, 0) + 1
+        res['systemErrors'] = {'count': len(srcs), 'bySource': dict(sorted(by.items(), key=lambda kv: -kv[1])[:8])}
+    try:
+        res['processes'] = top_processes(8)
+    except Exception:
+        res['processes'] = {}
+    disks = []
+    for part in psutil.disk_partitions(all=False):
+        try:
+            if 'cdrom' in (part.opts or '') or not part.fstype:
+                continue
+            u = psutil.disk_usage(part.mountpoint)
+            disks.append({'mount': part.mountpoint, 'freePct': round(100 - u.percent, 1), 'freeGB': round(u.free / 1073741824, 1)})
+        except Exception:
+            pass
+    res['disks'] = disks
+    res['cpu'] = psutil.cpu_percent(interval=1)
+    res['mem'] = psutil.virtual_memory().percent
+    res['uptimeSec'] = int(time.time() - psutil.boot_time())
+    res['user'] = _logged_in_user()
+    res['durationSec'] = round(time.time() - t_start, 1)
+    return res
+
+
+def print_check_summary(c):
+    def f(v, unit=''):
+        return '-' if v is None else f'{v}{unit}'
+    print('\n================ InfraSight 네트워크 점검 결과 ================')
+    print(f" 이 PC IP       : {f(c.get('ip'))}   게이트웨이: {f(c.get('gateway'))}")
+    w = c.get('wifi')
+    nic = c.get('nic') or {}
+    print(f" 연결           : {'무선 ' + str(w.get('ssid')) + ' 신호 ' + f(w.get('signalPct'), '%') if w else '유선 ' + f(nic.get('linkMbps'), 'Mbps')}")
+    g = c.get('gwPing') or {}
+    print(f" 게이트웨이 ping: {f(g.get('ms'), 'ms')} (손실 {f(g.get('loss'), '%')})")
+    d = c.get('dns') or {}
+    print(f" DNS            : {'정상' if d.get('ok') else '실패'} / 조회 {f(d.get('ms'), 'ms')} / 서버 {', '.join(d.get('servers') or []) or '-'}")
+    print(f" 인터넷         : {'연결됨' if c.get('internetTcpMs') is not None else '연결 안 됨(또는 회사 정책으로 차단)'}")
+    print(f" InfraSight 서버: {f(c.get('serverTcpMs'), 'ms')}")
+    print(f" CPU / 메모리   : {f(c.get('cpu'), '%')} / {f(c.get('mem'), '%')}")
+    top = (c.get('processes') or {}).get('topCpu') or []
+    if top:
+        print(' CPU 많이 쓰는 프로그램: ' + ', '.join(f"{p['name']}({p['cpu']}%)" for p in top[:3]))
+    for dk in c.get('disks') or []:
+        print(f" 디스크 {dk['mount']}: 남은 공간 {dk['freePct']}% ({dk['freeGB']}GB)")
+    print('==============================================================')
+
+
+def run_pc(server, token):
+    print(f'InfraSight PC agent -> {server} (1분마다 요약 보고)')
+    mon = PcMonitor(server, token)
+    psutil.cpu_percent(None)
+    mon._disk_busy()
+    next_report = time.time() + 5   # 시작 직후 첫 보고(서버에 바로 나타나게)
+    global _LAST_ERROR
+    while True:
+        try:
+            mon.sample()
+        except Exception as e:
+            _LAST_ERROR = str(e)[:300]
+        if time.time() >= next_report:
+            next_report = time.time() + PC_REPORT_INTERVAL
+            try:
+                resp = mon.send(mon.build_report())
+                if resp.get('runCheck'):
+                    chk = run_full_check(server)
+                    rep = mon.build_report()
+                    rep['check'] = chk
+                    mon.send(rep)
+            except Exception as e:
+                print('[agent] PC report failed:', e)
+                _LAST_ERROR = str(e)[:300]
+        time.sleep(PC_SAMPLE_SEC)
+
+
+def pc_enroll(server, key):
+    """공용 등록 키로 이 PC를 등록하고 전용 토큰을 받는다."""
+    gw, local_ip = default_route()
+    nic = active_nic(local_ip)
+    r = _http_post_json(server.rstrip('/') + '/api/pc-agent/enroll',
+                        {'key': key, 'machineId': machine_id(), 'hostname': platform.node(), 'mac': nic['mac'],
+                         'os': f'{platform.system()} {platform.release()}'}, timeout=15)
+    if not r.get('token'):
+        raise RuntimeError(r.get('error') or 'enroll failed')
+    return r['token']
+
+
+def create_check_shortcut():
+    """바탕화면에 "InfraSight 네트워크 점검" 바로가기(설치된 exe --check)."""
+    if not (IS_WINDOWS and getattr(sys, 'frozen', False)):
+        return
+    exe = installed_exe_path()
+    ps = ("$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'InfraSight 네트워크 점검.lnk')); "
+          f"$s.TargetPath='{exe}'; $s.Arguments='--check'; $s.WorkingDirectory='{os.path.dirname(exe)}'; $s.Description='느릴 때 눌러서 점검'; $s.Save()")
+    _run_text(['powershell', '-NoProfile', '-Command', ps], timeout=20)
+
+
+def remove_check_shortcut():
+    if not IS_WINDOWS:
+        return
+    _run_text(['powershell', '-NoProfile', '-Command',
+               "Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'InfraSight 네트워크 점검.lnk') -ErrorAction SilentlyContinue"], timeout=15)
+
+
 def main():
     ap = argparse.ArgumentParser(description='InfraSight monitoring agent')
     ap.add_argument('--server', help='InfraSight server base URL, e.g. http://192.168.0.10:5057')
@@ -1066,9 +1534,11 @@ def main():
     ap.add_argument('--uninstall-startup', action='store_true', help='자동 실행 등록 해제')
     ap.add_argument('--uninstall', action='store_true', help='에이전트 완전 제거 (자동 시작 해제 + 실행 중인 프로세스 종료 + 설치 폴더 삭제)')
     ap.add_argument('--setup-only', action='store_true', help='설정 저장(+자동시작 등록)만 하고 즉시 종료 (모니터링 루프 실행 안 함)')
+    ap.add_argument('--check', action='store_true', help='(PC 모드) 지금 네트워크/PC 점검을 실행하고 결과를 보여준 뒤 서버에 보냄')
     args = ap.parse_args()
 
     if args.uninstall:
+        remove_check_shortcut()
         uninstall_agent()
         return
 
@@ -1084,6 +1554,52 @@ def main():
     # present -- that only happens with the one-click installer, which is
     # already fully self-contained.
     embedded_cfg = read_embedded_config() or read_sidecar_config()
+
+    # PC 모드(2단계): 설치 파일에 공용 등록 키(enroll)가 들어 있으면, 아직 이 키로
+    # 등록하지 않은 경우 처음 한 번 스스로 등록해 이 PC 전용 토큰을 받는다. 그 뒤로는
+    # 일반 원클릭 설치와 똑같이 "새 토큰이 내장된 설치"로 처리된다.
+    global AGENT_MODE
+    AGENT_MODE = existing_cfg.get('mode') or (embedded_cfg or {}).get('mode')
+    if embedded_cfg and embedded_cfg.get('mode') == 'pc' and embedded_cfg.get('enroll'):
+        AGENT_MODE = 'pc'
+        if not existing_cfg.get('token') or existing_cfg.get('enroll') != embedded_cfg['enroll']:
+            try:
+                tok = pc_enroll(embedded_cfg['server'], embedded_cfg['enroll'])
+                embedded_cfg = dict(embedded_cfg, token=tok)
+                print('[agent] PC 등록 완료')
+            except Exception as e:
+                # 서버 주소/토큰을 직접 묻는 서버용 입력 화면으로 넘어가면 헷갈리므로 여기서 끝낸다.
+                print('[agent] PC 등록에 실패했습니다 -- InfraSight 서버에 연결되는지(방화벽 5057 포트), '
+                      '설치 파일이 최신인지(관리자가 등록 키를 바꿨다면 새로 받아야 함) 확인해주세요.')
+                print('        원인:', e)
+                try:
+                    input('\nEnter 키를 누르면 창이 닫힙니다...')
+                except Exception:
+                    pass
+                sys.exit(1)
+        else:
+            embedded_cfg = dict(embedded_cfg, token=existing_cfg.get('token'))
+
+    if args.check:
+        if AGENT_MODE != 'pc' or not existing_cfg.get('token'):
+            print('[agent] PC 에이전트가 설치·등록된 PC에서만 점검할 수 있습니다.')
+        else:
+            print('점검 중입니다... (30초 정도 걸립니다)')
+            chk = run_full_check(existing_cfg['server'])
+            print_check_summary(chk)
+            try:
+                mon = PcMonitor(existing_cfg['server'], existing_cfg['token'])
+                rep = mon.build_report()
+                rep['check'] = chk
+                mon.send(rep)
+                print('\n결과를 관리자에게 보냈습니다.')
+            except Exception as e:
+                print('\n결과를 서버로 보내지 못했습니다:', e)
+        try:
+            input('\nEnter 키를 누르면 창이 닫힙니다...')
+        except Exception:
+            pass
+        return
     # A *different* embedded token than whatever's already saved means this
     # exe was just downloaded for a fresh (re)registration -- re-installing
     # on a machine that already has an old config.json from a previous
@@ -1120,8 +1636,12 @@ def main():
     # 위에서 다 정해진 뒤이므로 여기서 먼저 호출해도 안전하다.
     startup_registered = False
     if is_fresh_embedded and server and token:
+        if AGENT_MODE == 'pc':
+            save_config({'server': server, 'token': token})
         install_startup(allow_elevate=True)
         startup_registered = True
+        if AGENT_MODE == 'pc':
+            create_check_shortcut()
 
     if is_fresh_embedded and relocate_and_relaunch_if_needed(server, token):
         return  # the relocated copy takes over from here; this process is done
@@ -1178,7 +1698,10 @@ def main():
     if another_agent_running():
         print('[agent] 이미 실행 중인 에이전트가 있어 종료합니다.')
         return
-    run(server, token, args.interval)
+    if AGENT_MODE == 'pc':
+        run_pc(server, token)
+    else:
+        run(server, token, args.interval)
 
 
 if __name__ == '__main__':

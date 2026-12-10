@@ -725,6 +725,44 @@ def init_db():
         PRIMARY KEY (device_id, ip)
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_arp_table_mac ON arp_table(mac)')
+    # PC 에이전트 (PC 찾기 2단계, 2026-12-10) -- 사용자 PC 상태(CPU/메모리/디스크/
+    # 무선/게이트웨이·DNS·인터넷 응답)를 PC 찾기 판정에 합친다. 500대 규모라
+    # 서버/DB 장비 표(devices)와 분리: 등록은 PC가 설치 시 공용 등록 키로 스스로
+    # 하고(enroll), 1분마다 요약 보고는 메모리에만 두고 5분마다 한 줄씩 기록.
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_agents(
+        id TEXT PRIMARY KEY,
+        machine_id TEXT,
+        hostname TEXT,
+        mac TEXT,
+        ip TEXT,
+        os TEXT,
+        username TEXT,
+        agent_version TEXT,
+        token_hash TEXT UNIQUE,
+        enrolled_at INTEGER,
+        last_seen INTEGER,
+        last_report TEXT,
+        last_check TEXT,
+        last_check_at INTEGER
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_agents_ip ON pc_agents(ip)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_agents_mac ON pc_agents(mac)')
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_history(
+        pc_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        cpu_avg REAL, cpu_max REAL, mem_pct REAL, disk_busy REAL,
+        gw_ms REAL, gw_loss REAL, srv_ms REAL, inet_ms REAL, wifi_signal REAL,
+        PRIMARY KEY (pc_id, ts)
+    )''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pc_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        summary TEXT,
+        detail TEXT
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_events_pc_ts ON pc_events(pc_id, ts)')
     # 3-4: 외부 공개 상태 페이지. `label`/`description` are the ONLY text an
     # admin writes for public consumption -- device_id is resolved
     # server-side to compute live status, but is NEVER itself serialized
@@ -3517,6 +3555,164 @@ def list_macs_on_port(device_id, if_index, limit=50):
         (device_id, if_index, limit)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+# ------------------------------------------------------------ PC 에이전트 --
+PC_HISTORY_KEEP_DAYS = 3
+PC_EVENTS_KEEP_DAYS = 14
+PC_EVENTS_MAX_PER_PC = 300
+
+
+def get_pc_enroll_key(create=True):
+    """PC 에이전트 공용 등록 키 -- 설치 파일 다운로드 주소와 PC의 자동 등록에
+    쓴다(장비별 토큰 대신 하나의 키로 500대를 설치할 수 있게). 키를 아는 사람은
+    PC를 등록할 수 있으므로 관리자가 언제든 새로 만들 수 있다(rotate)."""
+    import secrets
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key='pc_enroll_key'").fetchone()
+        if row and row['value']:
+            return row['value']
+        if not create:
+            return None
+        key = secrets.token_urlsafe(18)
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('pc_enroll_key',?)", (key,))
+        conn.commit()
+        return key
+    finally:
+        conn.close()
+
+
+def rotate_pc_enroll_key():
+    conn = get_db()
+    conn.execute("DELETE FROM settings WHERE key='pc_enroll_key'")
+    conn.commit()
+    conn.close()
+    return get_pc_enroll_key()
+
+
+def enroll_pc_agent(machine_id, hostname, mac, os_name, token):
+    """같은 PC(machine_id, 없으면 hostname+mac)가 다시 설치하면 기존 기록을 이어
+    쓰고 토큰만 새로 발급. -> pc_id"""
+    import uuid
+    now = int(time.time() * 1000)
+    conn = get_db()
+    try:
+        row = None
+        if machine_id:
+            row = conn.execute('SELECT id FROM pc_agents WHERE machine_id=?', (machine_id,)).fetchone()
+        if not row and hostname and mac:
+            row = conn.execute('SELECT id FROM pc_agents WHERE lower(hostname)=lower(?) AND mac=?', (hostname, mac)).fetchone()
+        if row:
+            pc_id = row['id']
+            conn.execute('UPDATE pc_agents SET machine_id=?, hostname=?, mac=?, os=?, token_hash=?, enrolled_at=? WHERE id=?',
+                         (machine_id, hostname, mac, os_name, hash_token(token), now, pc_id))
+        else:
+            pc_id = 'pc-' + uuid.uuid4().hex[:12]
+            conn.execute('INSERT INTO pc_agents(id,machine_id,hostname,mac,os,token_hash,enrolled_at) VALUES (?,?,?,?,?,?,?)',
+                         (pc_id, machine_id, hostname, mac, os_name, hash_token(token), now))
+        conn.commit()
+        return pc_id
+    finally:
+        conn.close()
+
+
+def find_pc_by_token(token):
+    conn = get_db()
+    row = conn.execute('SELECT * FROM pc_agents WHERE token_hash=?', (hash_token(token or ''),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_pc_snapshot(pc_id, hostname, mac, ip, os_name, username, agent_version, last_seen, report_json):
+    conn = get_db()
+    conn.execute('UPDATE pc_agents SET hostname=?, mac=?, ip=?, os=?, username=?, agent_version=?, last_seen=?, last_report=? WHERE id=?',
+                 (hostname, mac, ip, os_name, username, agent_version, last_seen, report_json, pc_id))
+    conn.commit()
+    conn.close()
+
+
+def save_pc_check(pc_id, ts, check_json):
+    conn = get_db()
+    conn.execute('UPDATE pc_agents SET last_check=?, last_check_at=? WHERE id=?', (check_json, ts, pc_id))
+    conn.commit()
+    conn.close()
+
+
+def insert_pc_history(pc_id, ts, row):
+    conn = get_db()
+    conn.execute('INSERT OR REPLACE INTO pc_history(pc_id,ts,cpu_avg,cpu_max,mem_pct,disk_busy,gw_ms,gw_loss,srv_ms,inet_ms,wifi_signal) '
+                 'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                 (pc_id, ts, row.get('cpu_avg'), row.get('cpu_max'), row.get('mem_pct'), row.get('disk_busy'), row.get('gw_ms'),
+                  row.get('gw_loss'), row.get('srv_ms'), row.get('inet_ms'), row.get('wifi_signal')))
+    conn.commit()
+    conn.close()
+
+
+def insert_pc_event(pc_id, ts, type_, summary, detail_json):
+    conn = get_db()
+    conn.execute('INSERT INTO pc_events(pc_id,ts,type,summary,detail) VALUES (?,?,?,?,?)', (pc_id, ts, type_, summary, detail_json))
+    conn.commit()
+    conn.close()
+
+
+def list_pc_agents():
+    conn = get_db()
+    rows = conn.execute('SELECT id,machine_id,hostname,mac,ip,os,username,agent_version,enrolled_at,last_seen,last_report,last_check_at '
+                        'FROM pc_agents ORDER BY lower(hostname)').fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def load_pc_agent(pc_id):
+    conn = get_db()
+    row = conn.execute('SELECT * FROM pc_agents WHERE id=?', (pc_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def delete_pc_agent(pc_id):
+    conn = get_db()
+    for sql in ('DELETE FROM pc_history WHERE pc_id=?', 'DELETE FROM pc_events WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
+        conn.execute(sql, (pc_id,))
+    conn.commit()
+    conn.close()
+
+
+def load_pc_history(pc_id, since_ms):
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM pc_history WHERE pc_id=? AND ts>=? ORDER BY ts', (pc_id, since_ms)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def load_pc_events(pc_id, since_ms, limit=50):
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM pc_events WHERE pc_id=? AND ts>=? ORDER BY ts DESC LIMIT ?', (pc_id, since_ms, limit)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def count_pc_events_since(since_ms):
+    conn = get_db()
+    rows = conn.execute("SELECT pc_id, COUNT(*) AS n FROM pc_events WHERE ts>=? AND type!='check' GROUP BY pc_id", (since_ms,)).fetchall()
+    conn.close()
+    return {r['pc_id']: r['n'] for r in rows}
+
+
+def prune_pc_data(now_ms=None):
+    """PC 이력 3일, 이벤트 14일(+PC당 최근 300개)만 남긴다 -- 500대 x 5분 = 하루
+    14.4만 행이라 무한히 쌓이면 DB가 커진다. 일일 보존 작업에서 호출."""
+    now_ms = now_ms or int(time.time() * 1000)
+    conn = get_db()
+    try:
+        conn.execute('DELETE FROM pc_history WHERE ts<?', (now_ms - PC_HISTORY_KEEP_DAYS * 86400000,))
+        conn.execute('DELETE FROM pc_events WHERE ts<?', (now_ms - PC_EVENTS_KEEP_DAYS * 86400000,))
+        conn.execute('DELETE FROM pc_events WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER '
+                     '(PARTITION BY pc_id ORDER BY ts DESC) AS rn FROM pc_events) WHERE rn>?)', (PC_EVENTS_MAX_PER_PC,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def load_mac_ip_map():
