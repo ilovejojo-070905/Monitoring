@@ -864,6 +864,8 @@ def test_pc_agents():
         check('Q11 stale report + weak Wi-Fi flagged', [f['level'] for f in stale][:2] == ['warn', 'warn'] and any('무선 신호' in f['title'] for f in stale), stale)
         v = pl.overall_verdict([{'level': 'ok', 'title': 'n'}], [{'level': 'warn', 'title': 'PC CPU 사용률이 96%로 높습니다'}], True)
         check('Q12 verdict points at the PC when only the PC side has problems', v['area'] == 'pc' and 'CPU' in v['text'])
+        v2 = pl.overall_verdict([{'level': 'warn', 'title': '연결 위치가 14일 전 기록입니다', 'dataIssue': True}], [{'level': 'ok', 'title': 'PC 상태는 정상입니다'}], True)
+        check('Q13 stale switch data alone is "cannot judge", not blamed on the network', v2['area'] == 'unknown' and '판정하지 못했습니다' in v2['text'], v2)
     finally:
         if pc_id:
             storage.delete_pc_agent(pc_id)

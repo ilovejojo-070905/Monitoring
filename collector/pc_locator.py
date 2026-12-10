@@ -206,16 +206,18 @@ def choose_access_location(locations, uplink_check=None):
 def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, found_location, location_age_sec=None):
     """판정 -> [{level: crit|warn|info|ok, title, detail}] (심각한 것 먼저)."""
     findings = []
-    add = lambda level, title, detail='': findings.append({'level': level, 'title': title, 'detail': detail})
+    def add(level, title, detail='', data_issue=False):
+        # data_issue: 장애가 아니라 "판단할 데이터가 없음/오래됨" -- 결론(원인 추정)에서는 뺀다.
+        findings.append({'level': level, 'title': title, 'detail': detail, 'dataIssue': data_issue})
     if not found_mac:
         add('warn', 'IP에 해당하는 MAC 주소를 찾지 못했습니다',
             '게이트웨이(L3 스위치/라우터)가 SNMP로 등록돼 있어야 IP로 찾을 수 있습니다. 또는 PC가 꺼져 있거나 '
-            '한동안 통신이 없었을 수 있습니다. MAC 주소를 알면 MAC으로 검색해 보세요.')
+            '한동안 통신이 없었을 수 있습니다. MAC 주소를 알면 MAC으로 검색해 보세요.', data_issue=True)
         return findings
     if not found_location:
         add('warn', '등록된 스위치의 MAC 테이블에서 이 PC를 찾지 못했습니다',
             'PC가 꺼져 있거나 5분 이상 통신이 없었을 수 있고, 등록되지 않은 스위치나 무선(AP)에 연결됐을 수도 '
-            '있습니다. MAC 테이블은 5분마다 갱신됩니다.')
+            '있습니다. MAC 테이블은 5분마다 갱신됩니다.', data_issue=True)
         return findings
     sw = switch_entity or {}
     # 위치 정보 신선도 -- MAC 테이블은 5분마다 갱신되므로 그보다 한참 오래됐으면
@@ -225,7 +227,7 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
     if stale:
         add('warn', f'연결 위치가 {_age_text(location_age_sec)} 전 기록입니다',
             '그 뒤로 스위치에서 이 PC가 보이지 않았습니다. PC가 꺼져 있거나 다른 곳으로 옮겨졌을 수 있고, '
-            '스위치 수집이 멈춰 있을 수도 있습니다(스위치 상태 확인).')
+            '스위치 수집이 멈춰 있을 수도 있습니다(스위치 상태 확인).', data_issue=True)
     if sw and (sw.get('reachable') is False or sw.get('status') == 'crit'):
         add('crit', f"PC가 연결된 스위치({sw.get('name')})가 응답하지 않습니다", '스위치 자체 장애 또는 관리망 문제입니다.')
     p = access_port or {}
@@ -268,7 +270,7 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
                 '스위치 간 케이블/광모듈 문제를 의심하세요.')
     if not p.get('known'):
         add('info', '연결 포트의 현재 상태를 받지 못해 네트워크 구간을 판정할 수 없습니다',
-            '스위치가 SNMP로 응답하고 있는지, 수집이 막 시작된 상태인지 확인해주세요.')
+            '스위치가 SNMP로 응답하고 있는지, 수집이 막 시작된 상태인지 확인해주세요.', data_issue=True)
     elif not [f for f in findings if f['level'] in ('crit', 'warn')]:
         add('ok', '네트워크 구간(연결 포트 · 스위치 · 상위 연결)에서는 문제가 보이지 않습니다',
             'PC 자체(CPU·메모리·디스크·백신 검사 등), 사용 중인 서버, 인터넷 쪽을 확인해 보세요. '
@@ -382,14 +384,17 @@ def locate(query, do_ping=True):
 
 def overall_verdict(net_findings, pc_findings, has_pc):
     """한 줄 결론: 어느 구간이 원인으로 보이는지."""
-    bad = lambda fs: [f for f in fs if f['level'] in ('crit', 'warn')]
+    bad = lambda fs: [f for f in fs if f['level'] in ('crit', 'warn') and not f.get('dataIssue')]
     n, p = bad(net_findings), bad(pc_findings)
+    net_unknown = any(f.get('dataIssue') for f in net_findings)
     if n and p:
         return {'area': 'both', 'text': '네트워크 구간과 PC 자체 모두에서 문제가 보입니다 -- 아래 항목을 차례로 확인하세요.'}
     if n:
         return {'area': 'net', 'text': '원인 추정: 네트워크 구간 (' + n[0]['title'] + ')'}
     if p:
-        return {'area': 'pc', 'text': '원인 추정: PC 자체 (' + p[0]['title'] + ')'}
+        return {'area': 'pc', 'text': '원인 추정: PC 자체 (' + p[0]['title'] + ')' + (' -- 네트워크 구간은 스위치 데이터가 없어 판정하지 못했습니다' if net_unknown else '')}
+    if net_unknown:
+        return {'area': 'unknown', 'text': ('PC 상태는 정상입니다. ' if has_pc else '') + '네트워크 구간은 스위치 데이터가 없거나 오래돼 판정하지 못했습니다 (아래 항목 참고).'}
     if not has_pc:
         return {'area': 'unknown', 'text': '네트워크 구간에는 문제가 보이지 않습니다. PC 상태를 보려면 이 PC에 PC 에이전트를 설치하세요.'}
     return {'area': 'none', 'text': 'PC와 네트워크 구간 모두 정상 범위입니다 -- 사용 중인 서버나 인터넷(외부 사이트) 쪽을 확인하세요.'}
