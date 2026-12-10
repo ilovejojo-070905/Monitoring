@@ -750,6 +750,85 @@ def test_config_backup_check_history():
         storage.delete_config_backups_for_device(dev)
 
 
+def test_pc_locator():
+    """L1~L14: PC 찾기 1단계 -- 입력 판별/MAC 정규화, ARP 파싱, 실제 접속 포트 고르기,
+    판정 규칙, 그리고 storage/LIVE를 가짜로 바꿔 locate() 전체 흐름."""
+    print('\n[test_pc_locator]')
+    from collector import pc_locator as pl
+    from collector import state as st
+    check('L1 MAC forms normalize', {pl.normalize_mac(x) for x in ('AA-BB-CC-DD-EE-FF', 'aabb.ccdd.eeff', 'aa:bb:cc:dd:ee:ff', 'AABBCCDDEEFF')} == {'aa:bb:cc:dd:ee:ff'})
+    check('L2 query kinds', (pl.classify_query('192.168.30.45')[0], pl.classify_query('aa-bb-cc-dd-ee-ff')[0], pl.classify_query('PC-SALES-01')[0], pl.classify_query(' ')[0]) == ('ip', 'mac', 'name', 'empty'))
+    media = {'5.192.168.30.45': bytes.fromhex('aabbccddeeff'), '5.192.168.30.46': bytes.fromhex('000000000000'), '5.192.168.30.47': bytes.fromhex('112233445566'), '5.10.0.0.9.9': b'x'}
+    ents = sc._arp_entries_from_media(media, {'5.192.168.30.47': 2}, {'5': 'Vlan1'})
+    check('L3 ipNetToMedia: valid row parsed, all-zero MAC / invalid(2) / bad index skipped',
+          ents == [{'ip': '192.168.30.45', 'mac': 'aa:bb:cc:dd:ee:ff', 'ifIndex': '5', 'ifName': 'Vlan1'}], ents)
+    phys = {'7.1.4.10.1.2.3': bytes.fromhex('a1b2c3d4e5f6'), '7.2.16.254.128.0.0': bytes.fromhex('a1b2c3d4e5f6')}
+    check('L4 ipNetToPhysical: only IPv4 rows', sc._arp_entries_from_physical(phys, {}) == [{'ip': '10.1.2.3', 'mac': 'a1:b2:c3:d4:e5:f6', 'ifIndex': '7', 'ifName': ''}])
+    up = {'device_id': 'core', 'if_index': '49', 'port_mac_count': 380, 'last_seen': 2}
+    acc = {'device_id': 'sw2', 'if_index': '12', 'port_mac_count': 1, 'last_seen': 1}
+    best, behind = pl.choose_access_location([up, acc], lambda l: l['device_id'] == 'core')
+    check('L5 access port = non-uplink with fewest MACs', best is acc and behind is False)
+    best2, behind2 = pl.choose_access_location([dict(up), dict(acc, port_mac_count=9)], lambda l: True)
+    check('L6 all candidates are uplinks -> fewest MACs, flagged behind unmanaged device', best2['port_mac_count'] == 9 and behind2 is True)
+    good = {'known': True, 'status': 'up', 'adminStatus': 'up', 'speedMbps': 1000, 'errRecent': 0, 'utilInPct': 3, 'utilOutPct': 2}
+    f_ok = pl.assess(good, {'name': 'sw2', 'reachable': True, 'status': 'ok', 'cpu': 10}, [], False, True, True)
+    check('L7 healthy path -> single ok finding pointing at the PC side', [x['level'] for x in f_ok] == ['ok'])
+    f_bad = pl.assess(dict(good, speedMbps=100, errRecent=37), {'name': 'sw2', 'reachable': True}, [], False, True, True)
+    check('L8 100Mbps link + recent errors -> two warnings', [x['level'] for x in f_bad] == ['warn', 'warn'] and '100Mbps' in f_bad[0]['title'], f_bad)
+    f_down = pl.assess(dict(good, adminStatus='down'), {'name': 'sw2'}, [], False, True, True)
+    check('L9 admin-down port -> crit first', f_down[0]['level'] == 'crit' and 'shutdown' in f_down[0]['title'])
+    f_up = pl.assess(good, {'name': 'sw2'}, [{'neighborName': 'core', 'port': dict(good, ifName='Gi1/0/49', utilInPct=93)}], False, True, True)
+    check('L10 congested uplink -> warning about upstream', any('상위 연결' in x['title'] and x['level'] == 'warn' for x in f_up), f_up)
+    check('L11 MAC not found -> warning, nothing else', [x['level'] for x in pl.assess(None, None, [], False, False, False)] == ['warn'])
+
+    # locate() 전체 흐름 -- storage/LIVE/ping/DNS를 가짜로
+    saved = {n: getattr(storage, n) for n in ('find_arp_by_ip', 'find_mac_locations', 'list_macs_on_port', 'load_device_links')}
+    saved_pl = {n: getattr(pl, n) for n in ('ping', 'reverse_name')}
+    saved_live = dict(st.LIVE)
+    try:
+        storage.find_arp_by_ip = lambda ip: [{'device_name': 'core', 'mac': 'aa:bb:cc:dd:ee:ff', 'if_name': 'Vlan1', 'last_seen': 5}] if ip == '192.168.30.45' else []
+        storage.find_mac_locations = lambda mac: [
+            {'device_id': 'core', 'device_name': 'core', 'if_index': '49', 'if_name': 'Gi1/0/49', 'vlan_id': 1, 'port_mac_count': 300, 'last_seen': 9},
+            {'device_id': 'sw2', 'device_name': 'sw2', 'if_index': '12', 'if_name': 'Gi1/0/12', 'vlan_id': 1, 'port_mac_count': 1, 'last_seen': 8}]
+        storage.list_macs_on_port = lambda d, i, limit=20: [{'mac': 'aa:bb:cc:dd:ee:ff', 'vlan_id': 1, 'last_seen': 8}]
+        # sw2 -> core LLDP: sw2가 본 로컬 포트 번호 50, core가 본 sw2 쪽 포트 이름 'Gi1/0/50'
+        storage.load_device_links = lambda: [{'link_type': 'lldp', 'from_device_id': 'sw2', 'to_device_id': 'core', 'local_port': '50', 'remote_port': 'Gi1/0/49'},
+                                             {'link_type': 'lldp', 'from_device_id': 'core', 'to_device_id': 'sw2', 'local_port': '49', 'remote_port': 'Gi1/0/50'}]
+        pl.ping = lambda ip, timeout_ms=800: (True, 2)
+        pl.reverse_name = lambda ip: 'PC-SALES-01'
+        st.LIVE['sw2'] = {'name': 'sw2', 'ip': '192.168.30.240', 'reachable': True, 'status': 'ok', 'cpu': 12, 'interfaces': [
+            {'idx': '12', 'name': 'Gi1/0/12', 'status': 'up', 'adminStatus': 'up', 'speedMbps': 100, 'errRecent': 0, 'utilInPct': 1, 'utilOutPct': 1, 'inMbps': 1, 'outMbps': 1},
+            {'idx': '50', 'name': 'Gi1/0/50', 'status': 'up', 'adminStatus': 'up', 'speedMbps': 1000, 'errRecent': 0, 'utilInPct': 91, 'utilOutPct': 20, 'inMbps': 910, 'outMbps': 200}]}
+        st.LIVE['core'] = {'name': 'core', 'interfaces': [{'idx': '49', 'name': 'Gi1/0/49', 'status': 'up', 'adminStatus': 'up', 'speedMbps': 1000}]}
+        r = pl.locate('192.168.30.45')
+        check('L12 locate: IP -> MAC via core ARP, access port = sw2 Gi1/0/12 (not core uplink)',
+              r['mac'] == 'aa:bb:cc:dd:ee:ff' and r['switch']['id'] == 'sw2' and r['access']['ifName'] == 'Gi1/0/12' and r['hostname'] == 'PC-SALES-01', r.get('access'))
+        check('L13 locate: uplink to core found via LLDP local port number', r['uplinks'] and r['uplinks'][0]['port']['ifName'] == 'Gi1/0/50', r['uplinks'])
+        titles = ' / '.join(x['title'] for x in r['findings'])
+        check('L14 locate: findings flag 100Mbps link and congested uplink', '100Mbps' in titles and '상위 연결' in titles, titles)
+    finally:
+        for n, f in saved.items():
+            setattr(storage, n, f)
+        for n, f in saved_pl.items():
+            setattr(pl, n, f)
+        st.LIVE.clear(); st.LIVE.update(saved_live)
+
+
+def test_arp_storage():
+    """R1~R2: ARP 표 저장/교체와 MAC->IP 맵(포트맵 IP 표시용)."""
+    print('\n[test_arp_storage]')
+    dev = 'unittest_arp_dev'
+    try:
+        storage.replace_arp_table(dev, [{'ip': '10.9.9.1', 'mac': 'de:ad:be:ef:00:01', 'ifIndex': '1', 'ifName': 'Vlan9'},
+                                        {'ip': '10.9.9.2', 'mac': 'de:ad:be:ef:00:02'}])
+        check('R1 mac->ip map includes stored ARP rows', storage.load_mac_ip_map().get('de:ad:be:ef:00:02') == '10.9.9.2')
+        storage.replace_arp_table(dev, [{'ip': '10.9.9.3', 'mac': 'de:ad:be:ef:00:03'}])
+        m = storage.load_mac_ip_map()
+        check('R2 whole-set replace drops rows not in the new walk', 'de:ad:be:ef:00:01' not in m and m.get('de:ad:be:ef:00:03') == '10.9.9.3')
+    finally:
+        conn = storage.get_db(); conn.execute('DELETE FROM arp_table WHERE device_id=?', (dev,)); conn.commit(); conn.close()
+
+
 def test_prune_backups():
     """B1~B4: 백업 정리 -- 30일 지난 것 삭제, 최신부터 합산 용량 상한 초과분 삭제,
     최신 min_keep개는 용량/날짜와 무관하게 보존, 다른 파일은 건드리지 않음."""
@@ -2520,7 +2599,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,

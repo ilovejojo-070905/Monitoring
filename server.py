@@ -38,6 +38,7 @@ from collector import agent_collector, ping_collector
 from collector.snmp_collector import SNMP_AVAILABLE
 from collector import snmp_collector
 from collector import snmp_profiles
+from collector import pc_locator
 from collector import discovery
 from collector import flow_listener
 from collector import syslog_listener
@@ -3081,7 +3082,27 @@ def api_device_mac_table(device_id):
     device_row = storage.load_device(device_id)
     if not device_row:
         return jsonify({'error': 'device not found'}), 404
-    return jsonify({'entries': storage.load_mac_table(device_id)})
+    # PC 찾기(2026-12-10)와 같이 추가: 수집한 ARP(모든 장비 합침)로 각 MAC의 IP를
+    # 붙여서, 포트맵 상세의 "학습된 MAC 주소" 옆에 IP도 보이게 한다.
+    entries = storage.load_mac_table(device_id)
+    ip_map = storage.load_mac_ip_map()
+    for e in entries:
+        e['ip'] = ip_map.get(e['mac'])
+    return jsonify({'entries': entries})
+
+
+@app.get('/api/pc-locate')
+@require_role('VIEWER')
+def api_pc_locate():
+    """PC 찾기 1단계 (collector/pc_locator.py 참고): IP / PC 이름 / MAC으로
+    연결된 스위치·포트와 그 포트·상위 구간 상태, 판정을 돌려준다. 읽기 전용
+    (서버에서 대상 IP로 ping 1회, DNS 조회만 함)."""
+    q = (request.args.get('q') or '').strip()[:100]
+    try:
+        return jsonify(pc_locator.locate(q))
+    except Exception as e:
+        app_logger.exception('pc-locate failed for %s', safe_log_value(q))
+        return jsonify({'query': q, 'error': f'조회 중 오류가 발생했습니다: {type(e).__name__}'}), 500
 
 
 # ------------------------------------------------------------------- 4-3 --

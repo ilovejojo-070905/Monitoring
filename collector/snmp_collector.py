@@ -548,6 +548,11 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
                     engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
             except Exception:
                 pass
+            try:
+                result['arpTable'] = await _collect_arp_table(
+                    engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
+            except Exception:
+                pass
     elif category in ('server', 'db'):
         profile_srv = snmp_profiles.resolve_profile(vendor_profile, result['sysDescr'])
         cpu_oid = profile_srv['cpu_oid'] or snmp_profiles.OID_HR_PROCESSOR_LOAD
@@ -893,6 +898,68 @@ def _cisco_fru_env(fan_raw, power_raw):
     return fan_state, supply_state
 
 
+# ARP(IP <-> MAC) -- PC 찾기(2026-12-10)용. 예전 표준 ipNetToMediaTable(IPv4
+# 전용, 인덱스 ifIndex.a.b.c.d)을 먼저, 응답이 없으면 새 표준 ipNetToPhysicalTable
+# (인덱스 ifIndex.addrType.len.주소바이트)에서 IPv4(addrType 1, len 4)만 읽는다.
+# 2026-11-16 운영 장비 실측: Cisco/HPE 5500/Arbua/주니퍼 모두 ipNetToMediaTable 응답.
+OID_ARP_MEDIA_PHYS = '1.3.6.1.2.1.4.22.1.2'
+OID_ARP_MEDIA_TYPE = '1.3.6.1.2.1.4.22.1.4'
+OID_ARP_PHYSICAL_PHYS = '1.3.6.1.2.1.4.35.1.4'
+ARP_TYPE_INVALID = '2'
+
+
+def _mac_from_octets(value):
+    """SNMP OctetString(6바이트) -> 'aa:bb:cc:dd:ee:ff'. 길이가 다르거나 전부 0이면 None."""
+    try:
+        raw = value.asOctets() if hasattr(value, 'asOctets') else bytes(value)
+    except Exception:
+        return None
+    if len(raw) != 6 or not any(raw):
+        return None
+    return ':'.join(f'{b:02x}' for b in raw)
+
+
+def _arp_entries_from_media(phys, types, if_descr):
+    entries = []
+    for suffix, v in phys.items():
+        parts = suffix.split('.')
+        if len(parts) != 5:
+            continue
+        if str(types.get(suffix, '')) == ARP_TYPE_INVALID:
+            continue
+        mac = _mac_from_octets(v)
+        if not mac:
+            continue
+        if_index = parts[0]
+        entries.append({'ip': '.'.join(parts[1:]), 'mac': mac, 'ifIndex': if_index,
+                        'ifName': str(if_descr.get(if_index) or '')})
+    return entries
+
+
+def _arp_entries_from_physical(phys, if_descr):
+    entries = []
+    for suffix, v in phys.items():
+        parts = suffix.split('.')
+        if len(parts) != 7 or parts[1] != '1' or parts[2] != '4':
+            continue
+        mac = _mac_from_octets(v)
+        if not mac:
+            continue
+        if_index = parts[0]
+        entries.append({'ip': '.'.join(parts[3:]), 'mac': mac, 'ifIndex': if_index,
+                        'ifName': str(if_descr.get(if_index) or '')})
+    return entries
+
+
+async def _collect_arp_table(engine, ip, auth_data, port, if_descr, timeout):
+    phys = await _snmp_walk(engine, ip, auth_data, port, OID_ARP_MEDIA_PHYS, timeout=timeout, max_rows=1024)
+    if phys:
+        types = await _snmp_walk(engine, ip, auth_data, port, OID_ARP_MEDIA_TYPE, timeout=timeout, max_rows=1024)
+        return _arp_entries_from_media(phys, types, if_descr)
+    phys2 = await _snmp_walk(engine, ip, auth_data, port, OID_ARP_PHYSICAL_PHYS, timeout=timeout, max_rows=1024)
+    return _arp_entries_from_physical(phys2, if_descr)
+
+
 def _mac_from_oid_suffix(suffix):
     """dot1dTpFdbTable's index IS the MAC address, one decimal octet per OID
     component ('0.1.2.3.4.5' -> 00:01:02:03:04:05) -- no separate "address"
@@ -1044,6 +1111,13 @@ def sample_snmp(entity, device_row):
     if 'macTable' in result:
         try:
             storage.replace_mac_table(device_id, result['macTable'])
+        except Exception:
+            pass
+    # 빈 결과는 반영하지 않는다 -- 응답 지연으로 walk가 비어 돌아온 경우 멀쩡한
+    # ARP를 통째로 지우게 되고, ARP가 정말 0개인 L3 장비는 사실상 없다.
+    if result.get('arpTable'):
+        try:
+            storage.replace_arp_table(device_id, result['arpTable'])
         except Exception:
             pass
 

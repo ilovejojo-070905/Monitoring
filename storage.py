@@ -708,6 +708,23 @@ def init_db():
         last_seen INTEGER NOT NULL,
         PRIMARY KEY (device_id, mac)
     )''')
+    # MAC으로 "어느 스위치 어느 포트"를 찾는 PC 찾기(2026-12-10)용 -- 장비별
+    # 조회만 있던 테이블이라 MAC 기준 인덱스가 없었음.
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_mac_table_mac ON mac_table(mac)')
+    # ARP(IP <-> MAC) -- 사용자 요청("일반 사용자 PC가 네트워크가 느려지고 안
+    # 되는 원인을 찾을 수 있게", 1단계): 스위치 MAC 테이블은 MAC만 알아서, 사용자가
+    # 아는 PC의 IP로 찾으려면 L3 장비(게이트웨이/코어)의 ARP가 필요하다. MAC
+    # 테이블과 같은 "매번 전체 교체" 패턴, 같은 느린 주기(LLDP_INTERVAL_SEC)로 수집.
+    conn.execute('''CREATE TABLE IF NOT EXISTS arp_table(
+        device_id TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        mac TEXT NOT NULL,
+        if_index TEXT,
+        if_name TEXT,
+        last_seen INTEGER NOT NULL,
+        PRIMARY KEY (device_id, ip)
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_arp_table_mac ON arp_table(mac)')
     # 3-4: 외부 공개 상태 페이지. `label`/`description` are the ONLY text an
     # admin writes for public consumption -- device_id is resolved
     # server-side to compute live status, but is NEVER itself serialized
@@ -3442,6 +3459,73 @@ def load_mac_table(device_id):
     rows = conn.execute('SELECT * FROM mac_table WHERE device_id=? ORDER BY vlan_id, mac', (device_id,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def replace_arp_table(device_id, entries):
+    """이 장비의 ARP 표를 이번 walk 결과로 통째로 교체(mac_table과 같은 이유 --
+    장비가 내려놓은 항목은 다음 walk에 안 보일 뿐이라 별도 aging 불필요).
+    entries: [{ip, mac, ifIndex, ifName}]. 같은 IP가 두 번 오면 마지막 것."""
+    conn = get_db()
+    now = int(time.time() * 1000)
+    try:
+        conn.execute('DELETE FROM arp_table WHERE device_id=?', (device_id,))
+        conn.executemany(
+            'INSERT OR REPLACE INTO arp_table(device_id,ip,mac,if_index,if_name,last_seen) VALUES (?,?,?,?,?,?)',
+            [(device_id, e['ip'], e['mac'], e.get('ifIndex'), e.get('ifName'), now) for e in entries])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def find_arp_by_ip(ip):
+    """등록된(지금 있는) 장비들의 ARP 중 이 IP 항목 -- 최근 것 먼저."""
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT a.*, d.name AS device_name FROM arp_table a JOIN devices d ON d.id=a.device_id '
+        'WHERE a.ip=? ORDER BY a.last_seen DESC', (ip,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def find_arp_by_mac(mac):
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT a.*, d.name AS device_name FROM arp_table a JOIN devices d ON d.id=a.device_id '
+        'WHERE a.mac=? ORDER BY a.last_seen DESC', (mac,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def find_mac_locations(mac):
+    """이 MAC을 학습한 모든 스위치 포트 + 그 포트에서 학습된 MAC 개수(port_mac_count).
+    접속(액세스) 포트는 보통 1~몇 개, 업링크는 하위 PC 전부라 많다 -- PC 찾기가
+    여러 스위치 중 실제로 PC가 꽂힌 포트를 고르는 핵심 근거. 삭제된 장비의 옛
+    행은 제외(장비 삭제 시 mac_table은 따로 지우지 않음)."""
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT m.*, d.name AS device_name, '
+        '(SELECT COUNT(*) FROM mac_table m2 WHERE m2.device_id=m.device_id AND m2.if_index IS m.if_index) AS port_mac_count '
+        'FROM mac_table m JOIN devices d ON d.id=m.device_id WHERE m.mac=? ORDER BY m.last_seen DESC', (mac,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def list_macs_on_port(device_id, if_index, limit=50):
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT mac, vlan_id, last_seen FROM mac_table WHERE device_id=? AND if_index IS ? ORDER BY mac LIMIT ?',
+        (device_id, if_index, limit)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def load_mac_ip_map():
+    """MAC -> 가장 최근 IP (모든 장비의 ARP 합침) -- 포트맵의 학습된 MAC 옆에 IP를
+    붙여 보여주는 데 쓴다."""
+    conn = get_db()
+    rows = conn.execute('SELECT mac, ip, last_seen FROM arp_table ORDER BY last_seen').fetchall()
+    conn.close()
+    return {r['mac']: r['ip'] for r in rows}
 
 
 # --------------------------------------------------------------- Phase 4 --

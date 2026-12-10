@@ -617,6 +617,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="10" width="18" height="5" rx="1.5"/><path d="M7 15v3M17 15v3M7 10V6h10v4"/></svg>
       네트워크 (NMS) <span class="count" id="nav-count-net">-</span>
     </button>
+    <button class="nav-item" data-view="pcfinder">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="4" width="14" height="10" rx="1.5"/><path d="M7 18h6M10 14v4"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/></svg>
+      PC 찾기 (사용자 PC 진단)
+    </button>
     <button class="nav-item" data-view="facility">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M6 3v18M18 3v18M6 8h4M14 16h4M6 8a2 2 0 0 1 2-2M18 16a2 2 0 0 1-2 2"/></svg>
       전산실 설비 (FMS) <span class="count" id="nav-count-fac">-</span>
@@ -707,6 +711,9 @@
 
     <!-- ============ NETWORK ============ -->
     <section class="view" data-view="network" id="view-network"></section>
+
+    <!-- ============ PC FINDER (사용자 PC 네트워크 진단, 1단계) ============ -->
+    <section class="view" data-view="pcfinder" id="view-pcfinder"></section>
 
     <!-- ============ FLOW ANALYSIS (NetFlow/sFlow, 4-3) ============ -->
     <section class="view" data-view="flowanalysis" id="view-flowanalysis"></section>
@@ -3158,6 +3165,130 @@ function fmtBytes(n){
   while(n >= 1024 && i < units.length-1){ n /= 1024; i++; }
   return (i===0 ? fmt0(n) : fmt1(n)) + ' ' + units[i];
 }
+/* ================= PC 찾기 (사용자 PC 네트워크 진단, 1단계) =================
+   사용자 요청(2026-12-10): 일반 사용자 PC가 느리거나 안 될 때 원인을 찾게.
+   IP / PC 이름 / MAC 하나로 연결된 스위치·포트를 찾고 그 포트와 상위 구간의
+   상태, 판정을 보여준다(백엔드 /api/pc-locate, collector/pc_locator.py).
+   폴링 재렌더(render)는 결과를 건드리지 않는다 -- 조회는 검색할 때만(서버에서
+   ping/DNS를 하므로 매초 다시 부르면 안 됨). */
+let PCF_LAST = null, PCF_INFLIGHT = false;
+function renderPcFinderSkeleton(){
+  $('#view-pcfinder').innerHTML = `
+    <div class="card">
+      <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
+        <div><h3>PC 찾기</h3><span class="sub">IP · PC 이름 · MAC 주소로 연결된 스위치/포트를 찾고 네트워크 구간에 문제가 있는지 확인합니다 (PC에 설치 불필요)</span></div>
+      </div>
+      <form id="pcf-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <div class="search-box" style="flex:1;min-width:240px;max-width:520px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="pcf-q" placeholder="예: 192.168.30.45 / PC-SALES-01 / aa:bb:cc:dd:ee:ff" autocomplete="off"></div>
+        <button type="submit" class="btn primary" id="pcf-btn">진단</button>
+      </form>
+      <div style="font-size:11.5px;color:var(--text-faint);margin-top:8px;line-height:1.6">
+        IP로 찾으려면 게이트웨이(L3 스위치/라우터)가 SNMP로 등록돼 있어야 합니다. 스위치 MAC/ARP 정보는 5분마다 갱신되므로, 방금 켠 PC는 조금 뒤에 찾아집니다.
+      </div>
+    </div>
+    <div id="pcf-result"></div>`;
+  $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
+}
+function renderPcFinder(){ /* 검색할 때만 그린다 (위 주석) */ }
+async function pcFinderSearch(q){
+  q = (q||'').trim();
+  if(!q || PCF_INFLIGHT) return;
+  PCF_INFLIGHT = true;
+  const btn = $('#pcf-btn'); if(btn){ btn.disabled = true; btn.textContent = '진단 중...'; }
+  $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note">"${escapeHtml(q)}" 위치와 상태를 확인하는 중... (서버에서 ping · 이름 조회 포함, 몇 초 걸릴 수 있음)</div></div>`;
+  try{
+    const r = await apiFetch(`/api/pc-locate?q=${encodeURIComponent(q)}`);
+    const j = await r.json();
+    PCF_LAST = j;
+    $('#pcf-result').innerHTML = pcFinderResultHtml(j);
+    const open = $('#pcf-open-port');
+    if(open) open.addEventListener('click', ()=>{
+      portMapSel = {deviceId: j.switch.id, idx: String(j.access.ifIndex)};
+      openDrawerFor(j.switch.id);
+    });
+    const again = $('#pcf-again');
+    if(again) again.addEventListener('click', ()=>pcFinderSearch(j.query));
+  }catch(e){
+    $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note" style="color:var(--crit)">조회에 실패했습니다: ${escapeHtml(String(e.message||e))}</div></div>`;
+  }finally{
+    PCF_INFLIGHT = false;
+    if(btn){ btn.disabled = false; btn.textContent = '진단'; }
+  }
+}
+function pcFinderResultHtml(j){
+  if(j.error) return `<div class="card"><div class="empty-note" style="color:var(--crit)">${escapeHtml(j.error)}</div></div>`;
+  const lvl = {crit:['var(--crit)','심각'], warn:['var(--warn)','주의'], info:['var(--info)','참고'], ok:['var(--good)','정상']};
+  const findings = (j.findings||[]).map(f=>{
+    const [c, label] = lvl[f.level] || lvl.info;
+    return `<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:8px;border:1px solid ${c};background:color-mix(in srgb, ${c} 9%, transparent)">
+      <span class="pill" style="flex:none;background:transparent;border:1px solid ${c};color:${c}">${label}</span>
+      <div style="min-width:0"><b style="font-size:13px">${escapeHtml(f.title)}</b>${f.detail ? `<div style="font-size:12px;color:var(--text-dim);margin-top:3px;line-height:1.55">${escapeHtml(f.detail)}</div>` : ''}</div>
+    </div>`;
+  }).join('');
+  const kv = (k, v) => `<div class="kv"><span>${k}</span><b style="font-size:13px">${v}</b></div>`;
+  const dash = '<span style="color:var(--text-faint)">-</span>';
+  const pingTxt = !j.ping ? dash : (j.ping.ok ? `<span style="color:var(--good)">응답 ${j.ping.ms!=null ? j.ping.ms+'ms' : ''}</span>` : '<span style="color:var(--text-dim)" title="Windows PC는 기본 방화벽이 ping을 막아 꺼져 있지 않아도 응답이 없을 수 있습니다">응답 없음 ⓘ</span>');
+  const idCard = `<div class="card" style="min-width:0"><div class="card-head"><h3>대상 PC</h3><span class="sub">검색: ${escapeHtml(j.query)}</span></div>
+    <div class="kv-grid">
+      ${kv('IP 주소', j.ip ? `<span class="mono">${escapeHtml(j.ip)}</span>` : dash)}
+      ${kv('MAC 주소', j.mac ? `<span class="mono">${escapeHtml(j.mac)}</span>` : dash)}
+      ${kv('PC 이름', j.hostname ? escapeHtml(j.hostname) : dash)}
+      ${kv('서버→PC ping', pingTxt)}
+    </div>
+    ${j.macSource ? `<div style="font-size:11px;color:var(--text-faint);margin-top:8px">MAC 확인 경로: ${escapeHtml(j.macSource)}</div>` : ''}
+  </div>`;
+  let locCard = '';
+  if(j.access && j.switch){
+    const a = j.access, s = j.switch;
+    const st = a.adminStatus==='down' ? '<span style="color:var(--crit)">비활성화</span>' : a.status==='up' ? '<span style="color:var(--good)">Up</span>' : a.status==='down' ? '<span style="color:var(--crit)">Down</span>' : dash;
+    const util = (a.utilInPct!=null || a.utilOutPct!=null) ? ` <span style="color:var(--text-faint);font-weight:500">(${fmt1(Math.max(a.utilInPct||0, a.utilOutPct||0))}%)</span>` : '';
+    locCard = `<div class="card" style="min-width:0"><div class="card-head" style="align-items:center"><div><h3>연결 위치</h3><span class="sub">MAC 테이블 기준 · 마지막 확인 ${fmtWhen(a.lastSeen)}</span></div>
+        <button type="button" class="btn" id="pcf-open-port" style="margin-left:auto;font-size:12px;padding:6px 12px">포트맵에서 보기</button></div>
+      <div class="kv-grid">
+        ${kv('스위치', `${escapeHtml(s.name||s.id)}${s.ip ? ` <span class="mono" style="color:var(--text-faint);font-weight:500">${escapeHtml(s.ip)}</span>` : ''}`)}
+        ${kv('포트', `<span class="mono">${escapeHtml(a.ifName)}</span>${a.description ? ` <span style="color:var(--text-dim);font-weight:500">${escapeHtml(a.description)}</span>` : ''}`)}
+        ${kv('VLAN', a.vlan!=null ? escapeHtml(a.vlan) : dash)}
+        ${kv('이 포트의 장비 수', `${a.portMacCount ?? '-'}대`)}
+      </div>
+      <div class="kv-grid" style="margin-top:10px">
+        ${kv('링크 상태', st)}
+        ${kv('링크 속도', a.speedMbps ? `${fmt0(a.speedMbps)} Mbps` : dash)}
+        ${kv('현재 사용량', a.known ? `${fmtMbps((a.inMbps||0)+(a.outMbps||0))} Mbps${util}` : dash)}
+        ${kv('5분 에러·드랍', a.errRecent==null ? '측정 중' : `<span style="color:${a.errRecent?'var(--warn)':'inherit'}">${fmt0(a.errRecent)}개</span>`)}
+      </div>
+      ${!a.known ? '<div style="font-size:11px;color:var(--text-faint);margin-top:8px">이 포트의 실시간 상태를 아직 받지 못했습니다(스위치 수집 대기 중).</div>' : ''}
+    </div>`;
+  }
+  const upRows = (j.uplinks||[]).map(u=>{
+    const p = u.port;
+    if(!p || !p.known) return `<tr><td>${escapeHtml(u.neighborName)}</td><td colspan="4" style="color:var(--text-faint)">연결 포트를 특정하지 못함 (LLDP 정보 부족)</td></tr>`;
+    const util = Math.max(p.utilInPct||0, p.utilOutPct||0);
+    return `<tr><td>${escapeHtml(u.neighborName)}</td><td class="mono">${escapeHtml(p.ifName)}</td>
+      <td>${p.status==='up' ? '<span style="color:var(--good)">Up</span>' : '<span style="color:var(--crit)">Down</span>'} ${p.speedMbps ? `· ${fmt0(p.speedMbps)}M` : ''}</td>
+      <td style="color:${util>=80?'var(--warn)':'inherit'}">${fmtMbps((p.inMbps||0)+(p.outMbps||0))} Mbps (${fmt1(util)}%)</td>
+      <td style="color:${p.errRecent?'var(--warn)':'inherit'}">${p.errRecent==null ? '측정 중' : fmt0(p.errRecent)+'개'}</td></tr>`;
+  }).join('');
+  const upCard = j.switch ? `<div class="card" style="min-width:0"><div class="card-head"><h3>상위 연결 (스위치 → 다른 장비)</h3><span class="sub">LLDP로 확인된 연결 · 여기가 혼잡/에러면 같은 스위치 사용자 모두 영향</span></div>
+    ${upRows ? `<div style="overflow-x:auto"><table class="data" style="width:100%;font-size:12px"><thead><tr><th>연결 장비</th><th>스위치 포트</th><th>상태</th><th>사용량</th><th>5분 에러·드랍</th></tr></thead><tbody>${upRows}</tbody></table></div>`
+      : '<div class="empty-note" style="font-size:12px">LLDP로 확인된 상위 연결이 없습니다 (스위치들의 LLDP가 켜져 있고 서로 등록돼 있어야 표시됩니다).</div>'}
+  </div>` : '';
+  const locs = j.locations||[];
+  const others = (j.otherMacsOnPort||[]);
+  const extraCard = (locs.length > 1 || others.length) ? `<div class="card" style="min-width:0"><div class="card-head"><h3>참고 정보</h3></div>
+    ${locs.length > 1 ? `<div style="font-size:12px;color:var(--text-dim);margin-bottom:4px">이 MAC을 학습한 모든 스위치 포트 (장비 수가 가장 적은 포트를 실제 연결 위치로 판단)</div>
+      <div style="display:flex;flex-direction:column;gap:3px;font-size:12px;margin-bottom:10px">${locs.map(l=>`<div><b>${escapeHtml(l.deviceName)}</b> <span class="mono">${escapeHtml(l.ifName||l.ifIndex||'-')}</span> <span style="color:var(--text-faint)">· 장비 ${l.portMacCount}대${l.vlan!=null?` · VLAN ${escapeHtml(l.vlan)}`:''}</span></div>`).join('')}</div>` : ''}
+    ${others.length ? `<div style="font-size:12px;color:var(--text-dim);margin-bottom:4px">같은 포트에서 보이는 다른 장비 MAC</div><div class="mono" style="font-size:11.5px;display:flex;flex-wrap:wrap;gap:4px 12px">${others.map(m=>escapeHtml(m.mac)).join('')}</div>` : ''}
+  </div>` : '';
+  return `
+    <div class="card"><div class="card-head" style="align-items:center"><div><h3>진단 결과</h3><span class="sub">네트워크 구간 판정 (PC 자체 상태는 2단계에서 추가 예정)</span></div>
+      <button type="button" class="btn" id="pcf-again" style="margin-left:auto;font-size:12px;padding:6px 12px">다시 진단</button></div>
+      <div style="display:flex;flex-direction:column;gap:8px">${findings}</div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px">${idCard}${locCard}</div>
+    ${upCard}${extraCard}`;
+}
+
 function renderFlowSkeleton(){
   const el = $('#view-flowanalysis');
   el.innerHTML = `
@@ -7534,8 +7665,8 @@ function drawPingDevice(e, catLabel){
           <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px">학습된 MAC 주소 ${Array.isArray(macState) ? `· ${macs.length}개` : ''}</div>
           ${!Array.isArray(macState) ? `<span style="color:var(--chrome-text-faint)">${macState==='loading' ? 'MAC 테이블 불러오는 중...' : '이 장비에서 MAC 테이블을 가져오지 못했습니다'}</span>`
             : !macs.length ? '<span style="color:var(--chrome-text-faint)">이 포트에서 학습된 MAC 주소가 없습니다</span>'
-            : `<div data-scroll-key="portmap-mac-${escapeHtml(e.id)}-${escapeHtml(f.idx)}" style="max-height:132px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:2px 14px">
-                ${macs.map(m=>`<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08)"><span class="mono">${escapeHtml(m.mac)}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`).join('')}
+            : `<div data-scroll-key="portmap-mac-${escapeHtml(e.id)}-${escapeHtml(f.idx)}" style="max-height:132px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:2px 14px">
+                ${macs.map(m=>`<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08)"><span class="mono">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:var(--info)">${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`).join('')}
               </div>`}
         </div>
         ${!canControl && e.category==='net' ? '<div style="margin-top:8px;font-size:10.5px;color:var(--chrome-text-faint)">포트 활성화/비활성화는 관리자(ADMIN) 계정에서만 할 수 있습니다.</div>' : ''}
@@ -7839,6 +7970,7 @@ const VIEWS = {
   servers: {skeleton:renderServersSkeleton, render:renderServers, title:'서버 관리 (SMS)', sub:'CPU · 메모리 · 디스크 · 프로세스 모니터링'},
   database: {skeleton:renderDatabaseSkeleton, render:renderDatabase, title:'데이터베이스 관리 (DBMS)', sub:'RDBMS / NoSQL 성능 및 세션 모니터링'},
   network: {skeleton:renderNetworkSkeleton, render:renderNetwork, title:'네트워크 관리 (NMS)', sub:'스위치 · 라우터 트래픽 및 포트 상태'},
+  pcfinder: {skeleton:renderPcFinderSkeleton, render:renderPcFinder, title:'PC 찾기', sub:'사용자 PC의 연결 위치(스위치·포트)와 네트워크 구간 상태 진단'},
   flowanalysis: {skeleton:renderFlowSkeleton, render:renderFlow, title:'트래픽 분석 (NetFlow/sFlow)', sub:'흐름(flow) 기반 대역폭·상위 트래픽·프로토콜 분석'},
   facility: {skeleton:renderFacilitySkeleton, render:renderFacility, title:'전산실 설비 관리 (FMS)', sub:'UPS · 항온항습기 · 전원 설비 모니터링'},
   incidents: {skeleton:renderIncidentsSkeleton, render:renderIncidents, title:'이벤트 / 장애 관리', sub:'전체 영역 통합 이벤트 로그 및 조치 이력'},
