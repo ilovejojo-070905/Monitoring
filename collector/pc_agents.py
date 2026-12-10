@@ -229,6 +229,53 @@ def assess_pc(report, ts, check=None, recent_events=None, now_ms=None):
     return out
 
 
+def report_from_history(row):
+    """5분 이력 한 줄 -> assess_pc가 읽는 보고 모양(그 시점에 기록된 값만)."""
+    if not row:
+        return None
+    rep = {'cpu': {'avg': row.get('cpu_avg'), 'max': row.get('cpu_max')}, 'mem': {'pct': row.get('mem_pct')},
+           'disk': {'busyAvg': row.get('disk_busy')}, 'net': {},
+           'lat': {'gwMs': row.get('gw_ms'), 'gwLoss': row.get('gw_loss'), 'srvMs': row.get('srv_ms'),
+                   'inetMs': row.get('inet_ms'), 'inetOk': None if row.get('inet_ms') is None else True}}
+    if row.get('wifi_signal') is not None:
+        rep['net']['wifi'] = {'signalPct': row['wifi_signal']}
+    return rep
+
+
+def pc_detail_at(pc_row, at_ms, window_hours=2):
+    """지나간 시점(at_ms)의 PC 상태 -- 그 시각에 가장 가까운(±10분) 5분 이력으로 판정하고,
+    그 전후 30분의 느려진 순간 기록과 전후 window_hours의 이력(차트용)을 돌려준다.
+    pc_detail과 같은 모양이라 화면은 그대로 쓴다(atMode=True)."""
+    hist = storage.load_pc_history(pc_row['id'], at_ms - window_hours * 3600000)
+    hist = [h for h in hist if h['ts'] <= at_ms + window_hours * 3600000]
+    near = min(hist, key=lambda h: abs(h['ts'] - at_ms)) if hist else None
+    if near and abs(near['ts'] - at_ms) > 600000:
+        near = None
+    rep = report_from_history(near)
+    events = []
+    for e in storage.load_pc_events(pc_row['id'], at_ms - 1800000, limit=50):
+        if e['ts'] > at_ms + 1800000:
+            continue
+        try:
+            e['detail'] = json.loads(e.get('detail') or '{}')
+        except Exception:
+            e['detail'] = {}
+        events.append(e)
+    non_check = [e for e in events if e['type'] != 'check']
+    check_ev = next((e for e in events if e['type'] == 'check'), None)
+    s = summary(pc_row, len(non_check))
+    if near:
+        s.update(cpu=near.get('cpu_avg'), mem=near.get('mem_pct'), diskBusy=near.get('disk_busy'), gwMs=near.get('gw_ms'),
+                 gwLoss=near.get('gw_loss'), wifiSignal=near.get('wifi_signal'), lastSeen=near['ts'])
+    findings = assess_pc(rep, near['ts'] if near else None, check_ev['detail'] if check_ev else None, non_check,
+                         now_ms=near['ts'] if near else at_ms) if rep else \
+        [{'level': 'info', 'source': 'pc', 'title': '그 시각 전후 10분 안에 PC 기록이 없습니다',
+          'detail': 'PC가 꺼져 있었거나 에이전트 설치 전이었을 수 있습니다(이력은 3일 보관).'}]
+    return {'summary': s, 'report': rep or {}, 'findings': findings, 'events': non_check[:20], 'history': hist,
+            'lastCheck': check_ev['detail'] if check_ev else None, 'lastCheckAt': check_ev['ts'] if check_ev else None,
+            'checkPending': False, 'atMode': True}
+
+
 def pc_detail(pc_row, now_ms=None, history_hours=24):
     """PC 찾기/상세 API용 묶음: 요약, 최신 보고, 판정, 최근 이벤트, 이력, 마지막 점검."""
     now_ms = now_ms or int(time.time() * 1000)

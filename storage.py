@@ -763,6 +763,18 @@ def init_db():
         detail TEXT
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_events_pc_ts ON pc_events(pc_id, ts)')
+    # PC 찾기 3단계(2026-12-10, "지나간 문제 추적"): 스위치 물리 포트의 5분 단위
+    # 상태 -- "아까 3시에 느렸다"를 그 시각의 연결 포트/상위 연결 상태로 확인한다.
+    # 스위치 10대 x 50포트 x 하루 288번 = 하루 약 14만 행, 3일 보관.
+    conn.execute('''CREATE TABLE IF NOT EXISTS port_history(
+        device_id TEXT NOT NULL,
+        if_index TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        status TEXT, admin_status TEXT, speed_mbps REAL,
+        in_mbps REAL, out_mbps REAL, util_in REAL, util_out REAL, err_recent INTEGER,
+        PRIMARY KEY (device_id, if_index, ts)
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_port_history_ts ON port_history(ts)')
     # 3-4: 외부 공개 상태 페이지. `label`/`description` are the ONLY text an
     # admin writes for public consumption -- device_id is resolved
     # server-side to compute live status, but is NEVER itself serialized
@@ -3700,6 +3712,30 @@ def count_pc_events_since(since_ms):
     return {r['pc_id']: r['n'] for r in rows}
 
 
+PORT_HISTORY_KEEP_DAYS = 3
+
+
+def insert_port_history(device_id, ts, ifaces):
+    conn = get_db()
+    try:
+        conn.executemany(
+            'INSERT OR REPLACE INTO port_history(device_id,if_index,ts,status,admin_status,speed_mbps,in_mbps,out_mbps,util_in,util_out,err_recent) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+            [(device_id, str(f.get('idx')), ts, f.get('status'), f.get('adminStatus'), f.get('speedMbps'), f.get('inMbps'),
+              f.get('outMbps'), f.get('utilInPct'), f.get('utilOutPct'), f.get('errRecent')) for f in ifaces])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_port_history(device_id, if_index, since_ms, until_ms):
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM port_history WHERE device_id=? AND if_index=? AND ts BETWEEN ? AND ? ORDER BY ts',
+                        (device_id, str(if_index), since_ms, until_ms)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def prune_pc_data(now_ms=None):
     """PC 이력 3일, 이벤트 14일(+PC당 최근 300개)만 남긴다 -- 500대 x 5분 = 하루
     14.4만 행이라 무한히 쌓이면 DB가 커진다. 일일 보존 작업에서 호출."""
@@ -3707,6 +3743,7 @@ def prune_pc_data(now_ms=None):
     conn = get_db()
     try:
         conn.execute('DELETE FROM pc_history WHERE ts<?', (now_ms - PC_HISTORY_KEEP_DAYS * 86400000,))
+        conn.execute('DELETE FROM port_history WHERE ts<?', (now_ms - PORT_HISTORY_KEEP_DAYS * 86400000,))
         conn.execute('DELETE FROM pc_events WHERE ts<?', (now_ms - PC_EVENTS_KEEP_DAYS * 86400000,))
         conn.execute('DELETE FROM pc_events WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER '
                      '(PARTITION BY pc_id ORDER BY ts DESC) AS rn FROM pc_events) WHERE rn>?)', (PC_EVENTS_MAX_PER_PC,))

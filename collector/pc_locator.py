@@ -146,6 +146,28 @@ def _port_summary(device_id, if_index, if_name=None):
     return out
 
 
+def port_at(device_id, if_index, at_ms):
+    """그 시각(±15분 안에서 가장 가까운) 포트 이력 -> _port_summary와 같은 모양."""
+    rows = storage.load_port_history(device_id, if_index, at_ms - 900000, at_ms + 900000)
+    out = {'deviceId': device_id, 'ifIndex': if_index, 'ifName': f'ifIndex {if_index}', 'known': False}
+    if not rows:
+        return out
+    r = min(rows, key=lambda x: abs(x['ts'] - at_ms))
+    out.update(known=True, ts=r['ts'], status=r['status'], adminStatus=r['admin_status'], speedMbps=r['speed_mbps'],
+               inMbps=r['in_mbps'], outMbps=r['out_mbps'], utilInPct=r['util_in'], utilOutPct=r['util_out'],
+               errRecent=r['err_recent'])
+    return out
+
+
+def port_window(device_id, if_index, at_ms=None, hours=2):
+    """차트용 포트 이력: 지나간 시점이면 그 전후 hours, 지금이면 최근 hours*2."""
+    now_ms = int(time.time() * 1000)
+    since, until = ((at_ms - hours * 3600000, at_ms + hours * 3600000) if at_ms else (now_ms - hours * 2 * 3600000, now_ms))
+    return [{'ts': r['ts'], 'util': max(r['util_in'] or 0, r['util_out'] or 0) if (r['util_in'] is not None or r['util_out'] is not None) else None,
+             'mbps': (r['in_mbps'] or 0) + (r['out_mbps'] or 0), 'err': r['err_recent'], 'up': r['status'] == 'up'}
+            for r in storage.load_port_history(device_id, if_index, since, until)]
+
+
 def _uplink_port_hints(device_id):
     """LLDP로 알게 된, 이 장비가 다른 등록 장비와 연결된 포트 후보.
     이 장비의 링크 local_port는 LLDP 로컬 포트 번호(보통 ifIndex 또는 브리지 포트
@@ -280,9 +302,14 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
     return findings
 
 
-def locate(query, do_ping=True):
+def locate(query, do_ping=True, at_ms=None):
     kind, value = classify_query(query)
-    res = {'query': query, 'queryType': kind, 'ip': None, 'mac': None, 'hostname': None,
+    # 3단계: at_ms가 2분보다 과거면 "지나간 시점 조회" -- 연결 위치(MAC 테이블)는 현재 기준,
+    # 포트/상위 연결/PC 상태는 그 시각의 5분 이력으로 판정한다.
+    hist_mode = bool(at_ms) and at_ms < time.time() * 1000 - 120000
+    if hist_mode:
+        do_ping = False
+    res = {'query': query, 'queryType': kind, 'ip': None, 'mac': None, 'hostname': None, 'at': at_ms if hist_mode else None,
            'macSource': None, 'ping': None, 'arpSeen': [], 'locations': [], 'access': None,
            'switch': None, 'uplinks': [], 'otherMacsOnPort': [], 'behindUnmanaged': False, 'findings': []}
     if kind == 'empty':
@@ -357,18 +384,34 @@ def locate(query, do_ping=True):
         res['switch'] = {'id': best['device_id'], 'name': sw_ent.get('name') or best['device_name'], 'ip': sw_ent.get('ip'),
                          'reachable': sw_ent.get('reachable'), 'status': sw_ent.get('status'), 'cpu': sw_ent.get('cpu')}
         uplinks = _find_uplinks(best['device_id'])
+        if hist_mode:
+            hp = port_at(best['device_id'], best['if_index'], at_ms)
+            for k in ('vlan', 'portMacCount', 'lastSeen'):
+                hp[k] = access[k]
+            hp['ifName'], hp['description'] = access['ifName'], access.get('description')
+            access = hp
+            sw_ent = {'name': sw_ent.get('name')}   # 그 시각의 스위치 응답 여부는 기록이 없음
+            for u in uplinks:
+                if u.get('port'):
+                    name = u['port']['ifName']
+                    u['port'] = port_at(best['device_id'], u['port']['ifIndex'], at_ms)
+                    u['port']['ifName'] = name
+        res['history'] = {
+            'accessPort': port_window(best['device_id'], best['if_index'], at_ms if hist_mode else None),
+            'uplinks': [{'neighborName': u['neighborName'], 'points': port_window(best['device_id'], u['port']['ifIndex'], at_ms if hist_mode else None)}
+                        for u in uplinks if u.get('port')]}
         res['uplinks'] = uplinks
         res['otherMacsOnPort'] = [m for m in storage.list_macs_on_port(best['device_id'], best['if_index'], limit=20) if m['mac'] != mac]
     res['access'] = access
     res['behindUnmanaged'] = behind
-    age = (time.time() - best['last_seen'] / 1000) if best and best.get('last_seen') else None
+    age = (time.time() - best['last_seen'] / 1000) if best and best.get('last_seen') and not hist_mode else None
     net_findings = assess(access, sw_ent, uplinks, behind, bool(mac), bool(best), age)
     for f in net_findings:
         f['source'] = 'net'
 
     # 2단계: PC 에이전트 상태 합치기
     pc_row = pc_agents.find_pc(ip=res['ip'], mac=mac, hostname=res['hostname'])
-    res['pc'] = pc_agents.pc_detail(pc_row) if pc_row else None
+    res['pc'] = (pc_agents.pc_detail_at(pc_row, at_ms) if hist_mode else pc_agents.pc_detail(pc_row)) if pc_row else None
     pc_findings = res['pc']['findings'] if res['pc'] else []
     if res['pc'] and not res['ip']:
         res['ip'] = res['pc']['summary'].get('ip')

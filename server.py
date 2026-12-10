@@ -40,6 +40,7 @@ from collector import snmp_collector
 from collector import snmp_profiles
 from collector import pc_locator
 from collector import pc_agents
+from collector import pc_correlate
 from collector import discovery
 from collector import flow_listener
 from collector import syslog_listener
@@ -3209,6 +3210,13 @@ def api_pc_agent_delete(pc_id):
     return jsonify({'ok': True})
 
 
+@app.get('/api/pc-insights')
+@require_role('VIEWER')
+def api_pc_insights():
+    """3단계: 지금 이상이 있는 PC 목록과 여러 PC 동시 이상 묶음(collector/pc_correlate.py)."""
+    return jsonify(pc_correlate.cached_analyze())
+
+
 @app.get('/api/pc-locate')
 @require_role('VIEWER')
 def api_pc_locate():
@@ -3216,8 +3224,13 @@ def api_pc_locate():
     연결된 스위치·포트와 그 포트·상위 구간 상태, 판정을 돌려준다. 읽기 전용
     (서버에서 대상 IP로 ping 1회, DNS 조회만 함)."""
     q = (request.args.get('q') or '').strip()[:100]
+    # 3단계: at=<epoch ms>이면 그 시각 기준(지나간 시점 조회)
     try:
-        return jsonify(pc_locator.locate(q))
+        at_ms = int(request.args.get('at')) if request.args.get('at') else None
+    except ValueError:
+        return jsonify({'query': q, 'error': '시각 형식이 잘못되었습니다.'}), 400
+    try:
+        return jsonify(pc_locator.locate(q, at_ms=at_ms))
     except Exception as e:
         app_logger.exception('pc-locate failed for %s', safe_log_value(q))
         return jsonify({'query': q, 'error': f'조회 중 오류가 발생했습니다: {type(e).__name__}'}), 500

@@ -250,6 +250,8 @@ def compute_counter_delta(curr, prev, bits, dt_sec, high_speed_mbps=None):
 # hardware model and environmental sensors barely change at all), so they're
 # walked on this slower cadence instead -- same pattern as LLDP_INTERVAL_SEC.
 EXTENDED_POLL_INTERVAL_SEC = 20
+# PC 찾기 3단계: 지나간 시점 조회용 포트 이력 기록 주기(물리 포트, 3일 보관).
+PORT_HISTORY_EVERY_SEC = 300
 
 DEFAULT_TIMEOUT_SEC = 1.5
 
@@ -1317,10 +1319,25 @@ def sample_snmp(entity, device_row):
             # 64개 상한에서 잘릴 때 물리 포트가 먼저 남도록(VLAN이 많은 장비에서
             # ifIndex가 작은 VLAN들이 실제 포트를 밀어내지 않게) 물리 포트
             # 우선으로 고른 뒤 다시 ifIndex 순으로 정렬.
-            if len(ifaces) > 64:
-                ifaces = ([f for f in ifaces if f['physical']] + [f for f in ifaces if not f['physical']])[:64]
+            # 버그 수정(2026-12-10): 예전엔 물리 포트까지 합쳐 64개에서 잘라서, 현장
+            # HPE 10512(물리 포트 81개)·라인카드 여러 장인 섀시는 뒤쪽 슬롯 포트가 통째로
+            # 빠졌다(포트맵에 슬롯 일부만 보인 원인 중 하나). 물리 포트는 전부 두고,
+            # VLAN/Loopback 같은 가상 인터페이스만 64개까지.
+            phys = [f for f in ifaces if f['physical']]
+            virt = [f for f in ifaces if not f['physical']]
+            if len(virt) > 64 or len(phys) > 400:
+                ifaces = phys[:400] + virt[:64]
                 ifaces.sort(key=lambda x: int(x['idx']) if x['idx'].isdigit() else 0)
             entity['interfaces'] = ifaces
+            # PC 찾기 3단계: 지나간 시점 조회용 포트 이력(물리 포트, 5분마다)
+            now_ms = int(time.time() * 1000)
+            if now_ms - (entity.get('_portHistAt') or 0) >= PORT_HISTORY_EVERY_SEC * 1000:
+                entity['_portHistAt'] = now_ms
+                try:
+                    storage.insert_port_history(device_id, now_ms, [
+                        f for f in ifaces if f['physical'] or len(phys) == 0])
+                except Exception:
+                    pass
         except Exception:
             pass
         try:

@@ -33,6 +33,7 @@ Safety contract (same spirit as functional_tests.py):
 import asyncio
 import concurrent.futures
 import datetime as datetime_mod
+import json
 import os
 import shutil
 import socket
@@ -881,6 +882,58 @@ def test_pc_agents():
         else:
             conn.execute("DELETE FROM settings WHERE key='pc_enroll_key'")
         conn.commit(); conn.close()
+
+
+def test_pc_stage3():
+    """S1~S10: 3단계 -- 포트 이력(저장/시점 조회/차트/정리), 지나간 시점의 PC 판정,
+    여러 PC 동시 이상 묶음(같은 스위치 / 여러 스위치) 판단."""
+    print('\n[test_pc_stage3]')
+    from collector import pc_locator as pl, pc_agents as pa, pc_correlate as pcc
+    dev = 'unittest_port_hist'
+    now = int(time.time() * 1000)
+    pc_id = None
+    try:
+        for i, ts in enumerate((now - 3 * 3600000, now - 3600000, now - 600000)):
+            storage.insert_port_history(dev, ts, [{'idx': '12', 'status': 'up', 'adminStatus': 'up', 'speedMbps': 1000, 'inMbps': 10 * i,
+                                                   'outMbps': 1, 'utilInPct': 30 * i, 'utilOutPct': 1, 'errRecent': 5 if i == 1 else 0}])
+        p = pl.port_at(dev, '12', now - 3600000 + 120000)
+        check('S1 port_at picks the nearest 5-min row within 15 min', p['known'] and p['errRecent'] == 5 and p['utilInPct'] == 30, p)
+        check('S2 port_at outside the window -> unknown', pl.port_at(dev, '12', now - 2 * 3600000)['known'] is False)
+        w = pl.port_window(dev, '12', now - 3600000, hours=2)
+        check('S3 chart window around the time point (util = larger of in/out)', [x['util'] for x in w] == [1, 30, 60], w)
+        storage.prune_pc_data(now + 3 * 86400000 - 3600000)   # 3일 뒤 기준: 가장 오래된 행만 기간 초과
+        check('S4 port history pruned after 3 days', len(storage.load_port_history(dev, '12', 0, now + 1)) == 2)
+
+        key = storage.get_pc_enroll_key()
+        pc_id = storage.enroll_pc_agent('ut-s3-machine', 'UT-S3-PC', 'aa:bb:cc:33:33:33', 'Windows 11', 'ut-s3-token')
+        storage.insert_pc_history(pc_id, now - 7200000, {'cpu_avg': 97, 'mem_pct': 40, 'gw_ms': 1, 'gw_loss': 0})
+        storage.insert_pc_history(pc_id, now - 600000, {'cpu_avg': 8, 'mem_pct': 40, 'gw_ms': 1, 'gw_loss': 0})
+        storage.insert_pc_event(pc_id, now - 7200000 + 60000, 'cpu', 'CPU 95% 이상 30초', json.dumps({'topCpu': [{'name': 'MsMpEng.exe', 'cpu': 80}]}))
+        d = pa.pc_detail_at(storage.load_pc_agent(pc_id), now - 7200000)
+        check('S5 past moment: CPU 97% then -> warning naming the top process recorded at that time',
+              d['atMode'] and any('CPU 사용률이 97%' in f['title'] for f in d['findings']) and 'MsMpEng.exe' in ' '.join(f['detail'] for f in d['findings']), d['findings'])
+        check('S6 past moment judged with that time as "now" (no stale-report warning)', not any('멈췄습니다' in f['title'] for f in d['findings']))
+        d2 = pa.pc_detail_at(storage.load_pc_agent(pc_id), now - 30 * 3600000)
+        check('S7 no PC record near the chosen time -> info, not a guess', d2['findings'][0]['level'] == 'info' and '기록이 없습니다' in d2['findings'][0]['title'])
+
+        def mk(i, sw, loss=0, cpu=5):
+            pcc._LOC[f'p{i}'] = {'switchId': sw, 'switchName': sw.upper(), 'ifName': f'Gi1/0/{i}', 'at': now}
+            return {'id': f'p{i}', 'hostname': f'PC{i}', 'online': True, 'gwLoss': loss, 'gwMs': 1, 'cpu': cpu}
+        saved = dict(pcc._LOC); pcc._LOC.clear()
+        try:
+            sums = [mk(1, 'sw1', 20), mk(2, 'sw1', 15), mk(3, 'sw1', 30), mk(4, 'sw1'), mk(5, 'sw2', cpu=99)]
+            r = pcc.analyze(now, sums, set())
+            check('S8 3 of 4 PCs on one switch with gateway loss -> switch cluster', [c['type'] for c in r['clusters']] == ['switch'] and r['clusters'][0]['count'] == 3, r['clusters'])
+            check('S9 a PC with only local symptoms is listed as slow but not clustered', any(x['hostname'] == 'PC5' and x['local'] and not x['network'] for x in r['slowNow']))
+            sums2 = [mk(10, 'a', 10), mk(11, 'a', 10), mk(12, 'b', 10), mk(13, 'b', 10), mk(14, 'c', 10), mk(15, 'c'), mk(16, 'c'), mk(17, 'c'), mk(18, 'a'), mk(19, 'a'), mk(20, 'b'), mk(21, 'b'), mk(22, 'b')]
+            r2 = pcc.analyze(now, sums2, set())
+            check('S10 5 PCs across 3 switches at once -> common-segment cluster', any(c['type'] == 'common' for c in r2['clusters']), r2['clusters'])
+        finally:
+            pcc._LOC.clear(); pcc._LOC.update(saved)
+    finally:
+        conn = storage.get_db(); conn.execute('DELETE FROM port_history WHERE device_id=?', (dev,)); conn.commit(); conn.close()
+        if pc_id:
+            storage.delete_pc_agent(pc_id)
 
 
 def test_arp_storage():
@@ -2668,7 +2721,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,

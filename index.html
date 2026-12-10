@@ -3182,12 +3182,16 @@ function renderPcFinderSkeleton(){
       <form id="pcf-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <div class="search-box" style="flex:1;min-width:240px;max-width:520px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="pcf-q" placeholder="예: 192.168.30.45 / PC-SALES-01 / aa:bb:cc:dd:ee:ff" autocomplete="off"></div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-dim)" title="비우면 지금 상태, 시각을 고르면 그때 상태(최근 3일)">시점
+          <input type="datetime-local" id="pcf-at" style="font-size:12px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text)"></label>
+        <button type="button" class="btn" id="pcf-now-btn" style="font-size:12px;padding:6px 10px">지금</button>
         <button type="submit" class="btn primary" id="pcf-btn">진단</button>
       </form>
       <div style="font-size:11.5px;color:var(--text-faint);margin-top:8px;line-height:1.6">
         IP로 찾으려면 게이트웨이(L3 스위치/라우터)가 SNMP로 등록돼 있어야 합니다. 스위치 MAC/ARP 정보는 5분마다 갱신되므로, 방금 켠 PC는 조금 뒤에 찾아집니다.
       </div>
     </div>
+    <div id="pcf-insights"></div>
     <div id="pcf-result"></div>
     <div class="card" id="pcf-list-card">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
@@ -3202,12 +3206,13 @@ function renderPcFinderSkeleton(){
       <div id="pcf-setup-body" class="empty-note">불러오는 중...</div>
     </div>`;
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
+  $('#pcf-now-btn').addEventListener('click', ()=>{ $('#pcf-at').value = ''; if($('#pcf-q').value.trim()) pcFinderSearch($('#pcf-q').value); });
   $('#pcf-list-q').addEventListener('input', ()=>renderPcfList());
 }
 // PC 목록은 이 화면을 보고 있을 때 30초마다 새로 받는다(1분 보고라 그보다 자주 받을 필요 없음).
 let PCF_LIST = null, PCF_LIST_AT = 0, PCF_SETUP_LOADED = false;
 function renderPcFinder(){
-  if(Date.now() - PCF_LIST_AT > 30000){ PCF_LIST_AT = Date.now(); loadPcfList(); }
+  if(Date.now() - PCF_LIST_AT > 30000){ PCF_LIST_AT = Date.now(); loadPcfList(); loadPcfInsights(); }
   if(!PCF_SETUP_LOADED && CURRENT_ROLE === 'ADMIN'){ PCF_SETUP_LOADED = true; loadPcfSetup(); }
 }
 async function loadPcfList(){
@@ -3285,7 +3290,9 @@ async function pcFinderSearch(q){
   const btn = $('#pcf-btn'); if(btn){ btn.disabled = true; btn.textContent = '진단 중...'; }
   $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note">"${escapeHtml(q)}" 위치와 상태를 확인하는 중... (서버에서 ping · 이름 조회 포함, 몇 초 걸릴 수 있음)</div></div>`;
   try{
-    const r = await apiFetch(`/api/pc-locate?q=${encodeURIComponent(q)}`);
+    const atVal = $('#pcf-at') && $('#pcf-at').value;
+    const atMs = atVal ? new Date(atVal).getTime() : null;
+    const r = await apiFetch(`/api/pc-locate?q=${encodeURIComponent(q)}${atMs ? `&at=${atMs}` : ''}`);
     const j = await r.json();
     PCF_LAST = j;
     $('#pcf-result').innerHTML = pcFinderResultHtml(j);
@@ -3309,7 +3316,7 @@ async function pcFinderSearch(q){
     if(btn){ btn.disabled = false; btn.textContent = '진단'; }
   }
 }
-function pcfPcCardHtml(pc){
+function pcfPcCardHtml(pc, atMs){
   const s = pc.summary || {}, rep = pc.report || {}, net = rep.net || {}, lat = rep.lat || {}, disk = rep.disk || {};
   const kv = (k, v) => `<div class="kv"><span>${k}</span><b style="font-size:13px">${v}</b></div>`;
   const dash = '<span style="color:var(--text-faint)">-</span>';
@@ -3332,7 +3339,7 @@ function pcfPcCardHtml(pc){
       ${kv('Windows 오류(24h)', c.systemErrors ? `${c.systemErrors.count}건` : dash)}
       ${kv('CPU 상위', ((c.processes||{}).topCpu||[]).slice(0,2).map(p=>`${escapeHtml(p.name)} ${fmt0(p.cpu)}%`).join(', ') || dash)}
     </div><div style="font-size:11px;color:var(--text-faint);margin-top:6px">DNS 서버: ${escapeHtml((c.dns&&c.dns.servers||[]).join(', ')||'-')} · 점검 소요 ${c.durationSec??'-'}초</div>` : '<div class="empty-note" style="font-size:12px">아직 전체 점검 기록이 없습니다.</div>';
-  return `<div class="card"><div class="card-head" style="align-items:center;flex-wrap:wrap;gap:8px"><div><h3>PC 상태</h3><span class="sub">${escapeHtml(s.hostname||'')} · ${escapeHtml(s.user||'-')} · ${s.online ? '<span style="color:var(--good)">온라인</span>' : '<span style="color:var(--text-faint)">오프라인</span>'} · 마지막 보고 ${s.lastSeen ? timeAgo(new Date(s.lastSeen)) : '-'}</span></div>
+  return `<div class="card"><div class="card-head" style="align-items:center;flex-wrap:wrap;gap:8px"><div><h3>PC 상태</h3><span class="sub">${escapeHtml(s.hostname||'')} · ${escapeHtml(s.user||'-')} · ${pc.atMode ? `그 시각 기록 ${s.lastSeen && pc.report && pc.report.cpu ? fmtWhen(s.lastSeen) : '없음'}` : `${s.online ? '<span style="color:var(--good)">온라인</span>' : '<span style="color:var(--text-faint)">오프라인</span>'} · 마지막 보고 ${s.lastSeen ? timeAgo(new Date(s.lastSeen)) : '-'}`}</span></div>
       ${CURRENT_ROLE === 'ADMIN' ? `<button type="button" class="btn" id="pcf-del-btn" style="margin-left:auto;font-size:12px;padding:6px 12px;color:#ff6b84;border-color:rgba(239,59,92,.55)" title="PC 목록과 이 PC의 이력·기록을 지웁니다 (PC의 에이전트는 따로 제거해야 함)">목록에서 삭제</button>` : ''}</div>
     <div class="kv-grid">
       ${kv('CPU (1분 평균)', pct(s.cpu, 90))}
@@ -3344,15 +3351,68 @@ function pcfPcCardHtml(pc){
       ${kv('인터넷 연결', lat.inetOk===false ? '안 됨(또는 차단)' : (lat.inetMs!=null ? `${fmt1(lat.inetMs)}ms` : dash))}
       ${kv('재부팅 후', days!=null ? `${days}일` : dash)}
     </div>
-    <div style="margin-top:14px;font-size:12.5px;font-weight:700">느려진 순간 기록 (최근 24시간)</div>
+    ${(pc.history||[]).length ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:12px">
+      ${pcfSpark('CPU %', pc.history, h=>h.cpu_avg, {max:100, warn:90, at:atMs, unit:'%'})}
+      ${pcfSpark('메모리 %', pc.history, h=>h.mem_pct, {max:100, warn:90, at:atMs, unit:'%'})}
+      ${pcfSpark('게이트웨이 응답 ms', pc.history, h=>h.gw_loss ? 200 : h.gw_ms, {warn:50, at:atMs, unit:'ms'})}
+    </div>` : ''}
+    <div style="margin-top:14px;font-size:12.5px;font-weight:700">느려진 순간 기록 ${pc.atMode ? '(그 시각 전후 30분)' : '(최근 24시간)'}</div>
     ${evs || '<div style="font-size:12px;color:var(--text-faint);padding:6px 0">CPU·메모리·디스크가 30초 넘게 90% 이상이거나 게이트웨이 응답이 나빴던 적이 없습니다.</div>'}
     <div style="margin-top:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <b style="font-size:12.5px">전체 점검</b><span style="font-size:11.5px;color:var(--text-faint)">${pc.lastCheckAt ? '마지막 ' + fmtWhen(pc.lastCheckAt) : ''}</span>
-      ${CURRENT_ROLE_RANK >= 1 ? `<button type="button" class="btn" id="pcf-check-btn" style="margin-left:auto;font-size:12px;padding:6px 12px" ${pc.checkPending||!s.online?'disabled':''} title="${s.online?'':'PC가 오프라인이라 점검할 수 없습니다'}">${pc.checkPending ? '점검 요청됨 (최대 1분)' : '지금 점검'}</button>` : ''}
+      ${CURRENT_ROLE_RANK >= 1 && !pc.atMode ? `<button type="button" class="btn" id="pcf-check-btn" style="margin-left:auto;font-size:12px;padding:6px 12px" ${pc.checkPending||!s.online?'disabled':''} title="${s.online?'':'PC가 오프라인이라 점검할 수 없습니다'}">${pc.checkPending ? '점검 요청됨 (최대 1분)' : '지금 점검'}</button>` : ''}
     </div>
     <div id="pcf-check-status" style="font-size:12px;color:var(--text-dim)"></div>
     ${chkHtml}
   </div>`;
+}
+// 작은 선 그래프(SVG) -- 차트 라이브러리 없이 5분 단위 이력을 그린다. warn 기준선(점선),
+// 지나간 시점 조회면 그 시각 세로선. 값이 없는 구간은 끊어서 그린다.
+function pcfSpark(label, rows, valFn, opt){
+  opt = opt || {};
+  const pts = (rows||[]).map(r=>({t:r.ts, v:valFn(r)})).filter(p=>p.t);
+  if(!pts.length) return '';
+  const vals = pts.map(p=>p.v).filter(v=>v!=null);
+  const t0 = Math.min(...pts.map(p=>p.t), opt.at||Infinity), t1 = Math.max(...pts.map(p=>p.t), opt.at||-Infinity);
+  const vmax = opt.max != null ? opt.max : Math.max(1, (opt.warn||0)*1.2, ...vals);
+  const W = 300, H = 56, x = t => t1===t0 ? W/2 : (t - t0) / (t1 - t0) * W, y = v => H - 3 - Math.min(v, vmax) / vmax * (H - 8);
+  let d = '', pen = false;
+  pts.forEach(p=>{ if(p.v==null){ pen = false; return; } d += `${pen?'L':'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`; pen = true; });
+  const last = vals.length ? vals[vals.length-1] : null, peak = vals.length ? Math.max(...vals) : null;
+  const over = opt.warn != null && peak != null && peak >= opt.warn;
+  return `<div style="border:1px solid var(--border);border-radius:8px;padding:6px 8px">
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-dim)"><span>${label}</span><span>최고 <b style="color:${over?'var(--warn)':'var(--text)'}">${peak==null?'-':fmt1(peak)}${opt.unit||''}</b></span></div>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:56px;display:block">
+      ${opt.warn != null && opt.warn <= vmax ? `<line x1="0" x2="${W}" y1="${y(opt.warn)}" y2="${y(opt.warn)}" stroke="var(--warn)" stroke-dasharray="4 3" stroke-width="1" opacity=".7"/>` : ''}
+      ${opt.at ? `<line x1="${x(opt.at)}" x2="${x(opt.at)}" y1="0" y2="${H}" stroke="var(--accent-2)" stroke-width="1.5"/>` : ''}
+      <path d="${d}" fill="none" stroke="${over?'var(--warn)':'var(--info)'}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
+    </svg>
+    <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-faint)"><span>${new Date(t0).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'})}</span><span>${new Date(t1).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'})}</span></div>
+  </div>`;
+}
+// 3단계: 지금 이상이 있는 PC와 "여러 PC 동시 이상" 묶음 -- PC 목록과 같이 30초마다.
+let PCF_INSIGHTS = null;
+async function loadPcfInsights(){
+  try{ const r = await apiFetch('/api/pc-insights'); if(!r.ok) throw new Error(); PCF_INSIGHTS = await r.json(); }catch(e){ return; }
+  renderPcfInsights();
+}
+function renderPcfInsights(){
+  const box = $('#pcf-insights'); if(!box || !PCF_INSIGHTS) return;
+  const d = PCF_INSIGHTS;
+  if(!d.counts || !d.counts.total){ box.innerHTML = ''; return; }
+  const clusters = (d.clusters||[]).map(c=>`<div style="padding:10px 12px;border-radius:8px;border:1px solid var(--crit);background:color-mix(in srgb, var(--crit) 8%, transparent);margin-bottom:8px">
+      <b style="font-size:13px">${c.type==='switch' ? '같은 스위치 PC 동시 이상' : '여러 스위치 PC 동시 이상'}</b>
+      <div style="font-size:12.5px;margin-top:3px">${escapeHtml(c.text)}</div>
+      <div style="font-size:11.5px;color:var(--text-dim);margin-top:3px">PC: ${escapeHtml((c.pcs||[]).filter(Boolean).slice(0,12).join(', '))}${(c.pcs||[]).length>12?' 외':''}</div></div>`).join('');
+  const rows = (d.slowNow||[]).slice(0,15).map(x=>`<tr data-pcf-q="${escapeHtml(x.ip||x.hostname||'')}">
+      <td class="name">${escapeHtml(x.hostname||'-')}</td><td>${escapeHtml(x.user||'-')}</td><td>${escapeHtml(x.switchName ? `${x.switchName} ${x.ifName||''}` : '-')}</td>
+      <td style="color:var(--warn)">${escapeHtml((x.network||[]).join(', ')||'-')}</td><td>${escapeHtml((x.local||[]).join(', ')||'-')}</td></tr>`).join('');
+  box.innerHTML = `<div class="card"><div class="card-head"><h3>지금 PC 상태 요약</h3><span class="sub">온라인 ${d.counts.online}대 중 이상 ${d.counts.slow}대 (네트워크 증상 ${d.counts.network}대) · ${fmtWhen(d.at)} 기준 · 같은 스위치/여러 스위치의 PC가 동시에 나빠지면 공통 원인으로 묶어 보여줍니다</span></div>
+    ${clusters}
+    ${rows ? `<div style="overflow-x:auto"><table class="data" style="width:100%;font-size:12px"><thead><tr><th>PC</th><th>사용자</th><th>연결 스위치·포트</th><th>네트워크 증상</th><th>PC 자체 증상</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : '<div class="empty-note" style="font-size:12px">지금 이상이 있는 PC가 없습니다.</div>'}
+  </div>`;
+  box.querySelectorAll('tr[data-pcf-q]').forEach(tr=>tr.addEventListener('click', ()=>{ $('#pcf-q').value = tr.dataset.pcfQ; $('#pcf-at').value=''; pcFinderSearch(tr.dataset.pcfQ); }));
 }
 async function pcfRequestCheck(j){
   const btn = $('#pcf-check-btn'); const id = j.pc.summary.id; const before = j.pc.lastCheckAt || 0;
@@ -3413,7 +3473,11 @@ function pcFinderResultHtml(j){
         ${kv('현재 사용량', a.known ? `${fmtMbps((a.inMbps||0)+(a.outMbps||0))} Mbps${util}` : dash)}
         ${kv('5분 에러·드랍', a.errRecent==null ? '측정 중' : `<span style="color:${a.errRecent?'var(--warn)':'inherit'}">${fmt0(a.errRecent)}개</span>`)}
       </div>
-      ${!a.known ? '<div style="font-size:11px;color:var(--text-faint);margin-top:8px">이 포트의 실시간 상태를 아직 받지 못했습니다(스위치 수집 대기 중).</div>' : ''}
+      ${!a.known ? `<div style="font-size:11px;color:var(--text-faint);margin-top:8px">${j.at ? '그 시각 전후 15분 안에 이 포트 기록이 없습니다(포트 이력은 3일 보관).' : '이 포트의 실시간 상태를 아직 받지 못했습니다(스위치 수집 대기 중).'}</div>` : ''}
+      ${(j.history && (j.history.accessPort||[]).length) ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:12px">
+        ${pcfSpark('포트 사용률 %', j.history.accessPort, p=>p.util, {max:100, warn:80, at:j.at, unit:'%'})}
+        ${pcfSpark('포트 5분 에러·드랍', j.history.accessPort, p=>p.err, {warn:1, at:j.at, unit:'개'})}
+      </div>` : ''}
     </div>`;
   }
   const upRows = (j.uplinks||[]).map(u=>{
@@ -3428,6 +3492,9 @@ function pcFinderResultHtml(j){
   const upCard = j.switch ? `<div class="card" style="min-width:0"><div class="card-head"><h3>상위 연결 (스위치 → 다른 장비)</h3><span class="sub">LLDP로 확인된 연결 · 여기가 혼잡/에러면 같은 스위치 사용자 모두 영향</span></div>
     ${upRows ? `<div style="overflow-x:auto"><table class="data" style="width:100%;font-size:12px"><thead><tr><th>연결 장비</th><th>스위치 포트</th><th>상태</th><th>사용량</th><th>5분 에러·드랍</th></tr></thead><tbody>${upRows}</tbody></table></div>`
       : '<div class="empty-note" style="font-size:12px">LLDP로 확인된 상위 연결이 없습니다 (스위치들의 LLDP가 켜져 있고 서로 등록돼 있어야 표시됩니다).</div>'}
+    ${(j.history && (j.history.uplinks||[]).some(u=>(u.points||[]).length)) ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:12px">
+      ${j.history.uplinks.filter(u=>(u.points||[]).length).map(u=>pcfSpark(`${escapeHtml(u.neighborName)} 방향 사용률 %`, u.points, p=>p.util, {max:100, warn:80, at:j.at, unit:'%'})).join('')}
+    </div>` : ''}
   </div>` : '';
   const locs = j.locations||[];
   const others = (j.otherMacsOnPort||[]);
@@ -3439,10 +3506,11 @@ function pcFinderResultHtml(j){
   return `
     <div class="card"><div class="card-head" style="align-items:center"><div><h3>진단 결과</h3><span class="sub">${j.pc ? '네트워크 구간 + PC 상태' : '네트워크 구간 (PC 상태는 PC 에이전트 설치 시 함께 표시)'}</span></div>
       <button type="button" class="btn" id="pcf-again" style="margin-left:auto;font-size:12px;padding:6px 12px">다시 진단</button></div>
+      ${j.at ? `<div style="font-size:12.5px;margin-bottom:8px;padding:6px 10px;border-radius:8px;background:var(--accent-soft);color:var(--text)">⏱ <b>${fmtWhen(j.at)}</b> 기준 지나간 시점 조회 -- 포트·상위 연결·PC 값은 그 시각 기록(5분 단위), 연결 위치는 현재 기준입니다.</div>` : ''}
       ${j.verdict ? `<div style="font-size:14px;font-weight:700;margin-bottom:10px;color:${({pc:'var(--warn)',net:'var(--warn)',both:'var(--crit)',none:'var(--good)'})[j.verdict.area]||'var(--text)'}">${escapeHtml(j.verdict.text)}</div>` : ''}
       <div style="display:flex;flex-direction:column;gap:8px">${findings}</div>
     </div>
-    ${j.pc ? pcfPcCardHtml(j.pc) : ''}
+    ${j.pc ? pcfPcCardHtml(j.pc, j.at) : ''}
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px">${idCard}${locCard}</div>
     ${upCard}${extraCard}`;
 }

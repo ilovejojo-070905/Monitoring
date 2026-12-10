@@ -177,6 +177,14 @@ def remove_device_job(device_id):
 # 인자 없이 호출해서, 2초마다 도는 장비 polling(collector 서브시스템)과
 # 같은 슬롯에 몰려 있었다. 그래서 백업이 며칠째 실패해도 polling만
 # 계속 성공하면 전체 상태가 "정상"으로 보이던 사각지대가 있었음.
+def _run_pc_correlate_job():
+    try:
+        from collector import pc_correlate
+        pc_correlate.run_alert_job()
+    except Exception as e:
+        health.record_tick_error('scheduler', f"pc_correlate: {e}")
+
+
 def _run_retention_job():
     try:
         storage.run_metrics_retention()
@@ -334,6 +342,9 @@ def start():
                         id='monthly_report', replace_existing=True)
     _scheduler.add_job(_run_config_backup_tick, 'interval', minutes=10, id='config_backup_tick',
                         replace_existing=True, next_run_time=datetime.now())
+    # PC 찾기 3단계: 여러 PC 동시 이상 분석 -> 묶음이 생기면 이벤트
+    _scheduler.add_job(_run_pc_correlate_job, 'interval', minutes=5, id='pc_correlate',
+                        replace_existing=True)
 
 
 def shutdown():
