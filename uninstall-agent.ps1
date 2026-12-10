@@ -40,7 +40,7 @@ if (-not $Force) {
     Write-Host ''
     Write-Host '    이 PC에서 InfraSight 에이전트를 제거합니다:' -ForegroundColor Yellow
     Write-Host '      - 실행 중인 에이전트 프로세스 종료' -ForegroundColor Yellow
-    Write-Host '      - 로그온 자동 시작 등록 해제' -ForegroundColor Yellow
+    Write-Host '      - 로그온 자동 시작 등록 해제 (+ 바탕화면 "InfraSight 네트워크 점검" 바로가기 삭제)' -ForegroundColor Yellow
     Write-Host "      - 설치 폴더 삭제: $installDir" -ForegroundColor Yellow
     Write-Host ''
     $confirm = Read-Host '계속하려면 정확히 "삭제"를 입력하세요 (다른 입력은 모두 취소)'
@@ -91,6 +91,14 @@ foreach ($name in @('InfraSightAgent.vbs', 'InfraSightAgent.bat')) {
     }
 }
 if ($removed) { Write-Ok '자동 시작 등록 해제됨' } else { Write-Ok '등록된 자동 시작이 없습니다.' }
+# PC 에이전트가 만든 바탕화면 "InfraSight 네트워크 점검" 바로가기도 지운다(사용자 요청
+# 2026-12-10 -- 예전엔 agent.exe --uninstall만 지우고 이 제거 프로그램은 남겼음).
+# 바탕화면이 OneDrive 등으로 옮겨진 경우도 있어 실제 바탕화면 경로를 Windows에 묻는다.
+$shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'InfraSight 네트워크 점검.lnk'
+if (Test-Path $shortcut) {
+    Remove-Item $shortcut -Force -ErrorAction SilentlyContinue
+    Write-Ok '바탕화면 "InfraSight 네트워크 점검" 바로가기 삭제됨'
+}
 
 Write-Step '[3/3] 설치 폴더 삭제'
 if (Test-Path $installDir) {

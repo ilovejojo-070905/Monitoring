@@ -3204,6 +3204,7 @@ def api_pc_agent_delete(pc_id):
     if not storage.load_pc_agent(pc_id):
         return jsonify({'error': 'not found'}), 404
     storage.delete_pc_agent(pc_id)
+    pc_agents.forget(pc_id)
     audit('PC_AGENT_DELETE', target=pc_id)
     return jsonify({'ok': True})
 

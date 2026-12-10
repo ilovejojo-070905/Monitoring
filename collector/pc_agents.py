@@ -75,6 +75,14 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
     return {'ok': True, 'runCheck': run_check, 'intervalSec': REPORT_INTERVAL_SEC}
 
 
+def forget(pc_id):
+    """목록에서 삭제된 PC의 메모리 상태도 비운다."""
+    with _LOCK:
+        _LATEST.pop(pc_id, None)
+        _LAST_HISTORY.pop(pc_id, None)
+        _CHECK_REQ.pop(pc_id, None)
+
+
 def request_check(pc_id, now_ms=None):
     with _LOCK:
         _CHECK_REQ[pc_id] = now_ms or int(time.time() * 1000)

@@ -866,6 +866,12 @@ def test_pc_agents():
         check('Q12 verdict points at the PC when only the PC side has problems', v['area'] == 'pc' and 'CPU' in v['text'])
         v2 = pl.overall_verdict([{'level': 'warn', 'title': '연결 위치가 14일 전 기록입니다', 'dataIssue': True}], [{'level': 'ok', 'title': 'PC 상태는 정상입니다'}], True)
         check('Q13 stale switch data alone is "cannot judge", not blamed on the network', v2['area'] == 'unknown' and '판정하지 못했습니다' in v2['text'], v2)
+        storage.delete_pc_agent(pc_id); pa.forget(pc_id)
+        gone = all(x['id'] != pc_id for x in pa.list_summaries()) and not storage.load_pc_history(pc_id, 0) and not storage.load_pc_events(pc_id, 0)
+        rep['ts'] = int(time.time() * 1000); rep.pop('check', None)
+        check('Q14 deleted PC: gone from list with its history/events, and its later reports are rejected (404)',
+              gone and client.post('/api/pc-agent/report', json=rep).status_code == 404)
+        pc_id = None
     finally:
         if pc_id:
             storage.delete_pc_agent(pc_id)
