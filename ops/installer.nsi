@@ -17,6 +17,11 @@ Unicode true
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+
+; 사용자 요청(2026-12-10): Windows Defender 예외 등록 선택 (기본 꺼짐) -- install.ps1 -AddDefenderExclusion
+Var DefenderCheckbox
+Var DefenderChecked
 
 !ifndef VERSION
   !define VERSION "dev"
@@ -50,6 +55,8 @@ ShowInstDetails show
 
 !insertmacro MUI_PAGE_DIRECTORY
 
+Page custom DefenderPageCreate DefenderPageLeave
+
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_RUN
@@ -58,6 +65,27 @@ ShowInstDetails show
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "Korean"
+
+Function DefenderPageCreate
+    !insertmacro MUI_HEADER_TEXT "백신 실시간 검사 예외 (선택)" "InfraSight 데이터 파일을 Windows Defender 실시간 검사에서 제외할지 고릅니다."
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        Abort
+    ${EndIf}
+    ${NSD_CreateLabel} 0 0 100% 72u "InfraSight는 데이터베이스 파일에 몇 초마다 기록합니다. 백신 실시간 감시가 이 파일을 매번 검사하면 디스크 사용이 늘고 화면이 느려질 수 있습니다.$\r$\n$\r$\n체크하면 Windows Defender에서 아래 데이터만 예외로 등록합니다 (프로그램 파일은 계속 검사):$\r$\n   설치 폴더의 infrasight.db (-wal, -shm), backups, logs$\r$\n$\r$\n다른 백신(V3, 알약 등)을 쓰면 그 백신에서 같은 경로를 직접 예외로 등록하세요."
+    Pop $0
+    ${NSD_CreateCheckbox} 0 84u 100% 12u "Windows Defender에 InfraSight 데이터 폴더 예외 등록"
+    Pop $DefenderCheckbox
+    ${If} $DefenderChecked == ${BST_CHECKED}
+        ${NSD_Check} $DefenderCheckbox
+    ${EndIf}
+    nsDialogs::Show
+FunctionEnd
+
+Function DefenderPageLeave
+    ${NSD_GetState} $DefenderCheckbox $DefenderChecked
+FunctionEnd
 
 Function LaunchInfraSight
     ExecShell "open" "https://localhost:8443"
@@ -94,7 +122,11 @@ Section "InfraSight" SecInstall
     ; "마침" 버튼을 누르기도 전에(아직 InstFiles 진행 화면 단계에서) 사이트가
     ; 먼저 열려버리지 않게 한다 -- 여는 역할은 아래 마침 페이지의 "지금 바로
     ; 열기" 체크박스(LaunchInfraSight)가 대신 맡는다.
-    nsExec::ExecToLog '"powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$1\install.ps1" -InstallDir "$2" -SkipBrowserLaunch'
+    StrCpy $4 ""
+    ${If} $DefenderChecked == ${BST_CHECKED}
+        StrCpy $4 " -AddDefenderExclusion"
+    ${EndIf}
+    nsExec::ExecToLog '"powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$1\install.ps1" -InstallDir "$2" -SkipBrowserLaunch$4'
     Pop $0
 
     RMDir /r "$1"

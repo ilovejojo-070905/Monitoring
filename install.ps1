@@ -27,7 +27,12 @@ param(
     # 문제가 실측으로 확인됐다 -- GUI 쪽은 마침 화면 자체의 "지금 바로 열기"
     # 체크박스가 이미 같은 일을 하므로, 이 스위치가 켜져 있으면 여기서는
     # 열지 않는다.
-    [switch]$SkipBrowserLaunch
+    [switch]$SkipBrowserLaunch,
+    # 사용자 요청(2026-12-10): 백신 실시간 감시가 DB 파일을 계속 검사해 느려지는
+    # 것을 막는 Windows Defender 예외 등록(DB · 백업 · 로그만). 보안 설정을 바꾸는
+    # 일이라 기본은 꺼 두고, 켤 때만 한다 -- 콘솔 Setup.exe는
+    # "InfraSight-Setup-....exe -AddDefenderExclusion", GUI 마법사는 체크박스.
+    [switch]$AddDefenderExclusion
 )
 
 # 빌드(ps2exe 컴파일) 시 build-release.ps1이 dist\InfraSightAgent.exe(에이전트
@@ -137,6 +142,7 @@ if (-not (Test-Admin)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
                  '-InstallDir', $InstallDir, '-RepoUrl', $RepoUrl)
     if ($SkipBrowserLaunch) { $argList += '-SkipBrowserLaunch' }
+    if ($AddDefenderExclusion) { $argList += '-AddDefenderExclusion' }
     try {
         Start-Process powershell -Verb RunAs -ArgumentList $argList -Wait
     } catch {
@@ -573,6 +579,19 @@ foreach ($r in $rules) {
     } catch {
         Write-Warn2 "방화벽 규칙 추가 실패 ($($r.Name)): $_"
     }
+}
+
+# ------------------------------------------- Windows Defender 예외 (선택) --
+if ($AddDefenderExclusion) {
+    Write-Step 'Windows Defender 실시간 검사 예외 등록 (선택 항목)'
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'ops\defender-exclusion.ps1') -InstallDir $InstallDir
+        if ($LASTEXITCODE -ne 0) { Write-Warn2 "Defender 예외를 등록하지 못했습니다 (종료 코드 $LASTEXITCODE) -- 설치는 계속합니다." }
+    } catch {
+        Write-Warn2 "Defender 예외 등록 중 문제가 있었습니다 (무시하고 계속합니다): $_"
+    }
+} else {
+    Write-Ok "참고: 백신 예외는 등록하지 않았습니다. 실시간 감시로 느려지면 관리자 PowerShell에서 ops\defender-exclusion.ps1을 실행하거나 백신에서 DB · backups · logs를 예외로 등록하세요."
 }
 
 # ---------------------------------------------------- [10] 원격 접속 구성 --

@@ -157,7 +157,8 @@ $ruleNames = @(
     'InfraSight HTTPS (Caddy)',
     'InfraSight HTTP (agents)',
     'InfraSight NetFlow (UDP)',
-    'InfraSight sFlow (UDP)'
+    'InfraSight sFlow (UDP)',
+    'InfraSight Syslog (UDP)'   # install.ps1이 만드는데 제거 목록에서 빠져 있었음
 )
 foreach ($name in $ruleNames) {
     if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) {
@@ -168,6 +169,20 @@ foreach ($name in $ruleNames) {
             Write-Warn2 "제거 실패: $name ($_)"
         }
     }
+}
+
+# 설치 때 "Windows Defender 예외 등록"을 골랐다면(ops\defender-exclusion.ps1) 그 예외도 지운다 --
+# 이 설치 폴더 아래 경로만 골라서 지우므로 사용자가 따로 넣은 다른 예외는 건드리지 않는다.
+try {
+    $mp = Get-MpPreference -ErrorAction Stop
+    $prefix = $InstallDir.TrimEnd('\') + '\'
+    $ours = @($mp.ExclusionPath | Where-Object { $_ -and $_.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($ours.Count) {
+        Remove-MpPreference -ExclusionPath $ours -ErrorAction Stop
+        Write-Ok "Windows Defender 예외 해제: $($ours -join ', ')"
+    }
+} catch {
+    # Defender가 없거나(다른 백신) 정책으로 잠긴 PC -- 제거 자체는 계속
 }
 
 # --------------------------------------------- [5] 원격 접속 구성 해제 --
