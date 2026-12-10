@@ -268,6 +268,15 @@
   /* PC 찾기 진단 결과 상세창 -- 결과를 화면 아래에 붙이지 않고 띄운다(PC 수백 대 목록과 섞이지 않게) */
   #pcfDetailModal{width:min(1180px,95vw);max-height:90vh;overflow-y:auto;padding:18px 20px;background:var(--surface-2);z-index:58}
   #pcfDetailModal .card{margin-bottom:14px}
+  /* 상세창 글씨 잘 보이게(사용자 요청 2026-12-10): 결과 HTML은 인라인 스타일이 많아서, 이 창 안에서만
+     흐린 글자색 변수를 진하게 바꾸고(주황/초록/파랑도 흰 바탕 대비가 높은 색으로) 내용 전체를 12% 키운다. */
+  #pcfDetailModal{--text-faint:#4b5568;--text-dim:#2b3445;--warn:#b45309;--good:#047857;--info:#0369a1;--crit:#c81e3a}
+  #pcfDetailModal #pcf-result{zoom:1.12}
+  #pcfDetailModal .card-head h3{font-size:15px;font-weight:700}
+  #pcfDetailModal .card-head .sub{font-size:12px}
+  #pcfDetailModal .kv span{color:var(--text-dim)}
+  #pcfDetailModal table.data thead th{color:#fff;font-size:12.5px;font-weight:700;text-transform:none;letter-spacing:0}
+  #pcfDetailModal table.data tbody td{color:var(--text)}
   .pcf-pager{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:10px;font-size:12px;color:var(--text-dim)}
   .pcf-pager .btn{font-size:12px;padding:4px 10px}
   table.data.reg-device-table{font-size:14px}
@@ -808,8 +817,8 @@
 <div class="overlay" id="pcfDetailOverlay" style="z-index:57"></div>
 <div class="confirm-modal" id="pcfDetailModal" role="dialog" aria-modal="true">
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
-    <div class="confirm-title" id="pcfDetailTitle" style="margin:0;flex:1;font-size:16px">진단 결과</div>
-    <button type="button" class="btn" id="pcfDetailCloseBtn">닫기</button>
+    <div class="confirm-title" id="pcfDetailTitle" style="margin:0;flex:1;font-size:18px">진단 결과</div>
+    <button type="button" class="btn" id="pcfDetailCloseBtn" style="font-size:13.5px;padding:7px 16px">닫기</button>
   </div>
   <div id="pcf-result"></div>
 </div>
@@ -3526,7 +3535,7 @@ function pcFinderResultHtml(j){
     const [c, label] = lvl[f.level] || lvl.info;
     return `<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:8px;border:1px solid ${c};background:color-mix(in srgb, ${c} 9%, transparent)">
       <span class="pill" style="flex:none;background:transparent;border:1px solid ${c};color:${c}">${label}</span>
-      <div style="min-width:0">${f.source ? `<span style="font-size:10.5px;font-weight:700;color:var(--text-faint);margin-right:6px">${f.source==='pc'?'PC':'네트워크'}</span>` : ''}<b style="font-size:13px">${escapeHtml(f.title)}</b>${f.detail ? `<div style="font-size:12px;color:var(--text-dim);margin-top:3px;line-height:1.55">${escapeHtml(f.detail)}</div>` : ''}</div>
+      <div style="min-width:0">${f.source ? `<span style="display:inline-block;font-size:11.5px;font-weight:700;color:#fff;background:${f.source==='pc'?'#6d5bd0':'#2f6fed'};border-radius:5px;padding:1px 7px;margin-right:7px;vertical-align:1px">${f.source==='pc'?'PC':'네트워크'}</span>` : ''}<b style="font-size:13px">${escapeHtml(f.title)}</b>${f.detail ? `<div style="font-size:12px;color:var(--text-dim);margin-top:3px;line-height:1.55">${escapeHtml(f.detail)}</div>` : ''}</div>
     </div>`;
   }).join('');
   const kv = (k, v) => `<div class="kv"><span>${k}</span><b style="font-size:13px">${v}</b></div>`;
