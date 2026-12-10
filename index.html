@@ -3172,7 +3172,15 @@ function fmtBytes(n){
    상태, 판정을 보여준다(백엔드 /api/pc-locate, collector/pc_locator.py).
    폴링 재렌더(render)는 결과를 건드리지 않는다 -- 조회는 검색할 때만(서버에서
    ping/DNS를 하므로 매초 다시 부르면 안 됨). */
-let PCF_LAST = null, PCF_INFLIGHT = false;
+let PCF_LAST = null, PCF_INFLIGHT = false, PCF_GEN = 0;
+// 다른 메뉴에 갔다가 PC 찾기로 다시 들어오면 빈 화면에서 시작(다른 검색창과 같은 원칙).
+// PCF_GEN을 올려서 진행 중이던 진단 응답이나 "지금 점검" 대기가 비운 화면을 다시 채우지 않게 한다.
+function pcfResetView(){
+  PCF_GEN++; PCF_LAST = null;
+  ['#pcf-q', '#pcf-at', '#pcf-list-q'].forEach(id=>{ const el = $(id); if(el) el.value = ''; });
+  const res = $('#pcf-result'); if(res) res.innerHTML = '';
+  renderPcfList();
+}
 function renderPcFinderSkeleton(){
   $('#view-pcfinder').innerHTML = `
     <div class="card">
@@ -3183,7 +3191,7 @@ function renderPcFinderSkeleton(){
         <div class="search-box" style="flex:1;min-width:240px;max-width:520px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="pcf-q" placeholder="예: 192.168.30.45 / PC-SALES-01 / aa:bb:cc:dd:ee:ff" autocomplete="off"></div>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-dim)" title="비우면 지금 상태, 시각을 고르면 그때 상태(최근 3일)">시점
-          <input type="datetime-local" id="pcf-at" style="font-size:12px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text)"></label>
+          <input type="datetime-local" id="pcf-at" style="font-size:12px;padding:6px 8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);color-scheme:light"></label>
         <button type="button" class="btn" id="pcf-now-btn" style="font-size:12px;padding:6px 10px">지금</button>
         <button type="submit" class="btn primary" id="pcf-btn">진단</button>
       </form>
@@ -3272,7 +3280,7 @@ async function loadPcfSetup(){
         </ol>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <span class="mono" style="font-size:12px;padding:6px 10px;border-radius:6px;background:var(--bg);overflow-x:auto;white-space:nowrap;max-width:100%">${escapeHtml(j.installerUrl)}</span>
+        <span class="mono" style="font-size:12px;padding:6px 10px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);overflow-x:auto;white-space:nowrap;max-width:100%">${escapeHtml(j.installerUrl)}</span>
         <a class="btn primary" href="${escapeHtml(j.installerPath)}" download style="text-decoration:none;font-size:12px;padding:6px 12px">⬇ 설치 파일 받기</a>
         <button type="button" class="btn" id="pcf-rotate-btn" style="font-size:12px;padding:6px 12px">설치 주소(등록 키) 새로 만들기</button>
       </div>
@@ -3287,6 +3295,7 @@ async function pcFinderSearch(q){
   q = (q||'').trim();
   if(!q || PCF_INFLIGHT) return;
   PCF_INFLIGHT = true;
+  const gen = PCF_GEN;
   const btn = $('#pcf-btn'); if(btn){ btn.disabled = true; btn.textContent = '진단 중...'; }
   $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note">"${escapeHtml(q)}" 위치와 상태를 확인하는 중... (서버에서 ping · 이름 조회 포함, 몇 초 걸릴 수 있음)</div></div>`;
   try{
@@ -3294,6 +3303,7 @@ async function pcFinderSearch(q){
     const atMs = atVal ? new Date(atVal).getTime() : null;
     const r = await apiFetch(`/api/pc-locate?q=${encodeURIComponent(q)}${atMs ? `&at=${atMs}` : ''}`);
     const j = await r.json();
+    if(gen !== PCF_GEN) return;   // 기다리는 동안 화면을 나갔다 들어옴 -- 결과 버림
     PCF_LAST = j;
     $('#pcf-result').innerHTML = pcFinderResultHtml(j);
     const open = $('#pcf-open-port');
@@ -3310,7 +3320,7 @@ async function pcFinderSearch(q){
       if(await pcfDeletePc(j.pc.summary.id, j.pc.summary.hostname)) $('#pcf-result').innerHTML = '';
     });
   }catch(e){
-    $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note" style="color:var(--crit)">조회에 실패했습니다: ${escapeHtml(String(e.message||e))}</div></div>`;
+    if(gen === PCF_GEN) $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note" style="color:var(--crit)">조회에 실패했습니다: ${escapeHtml(String(e.message||e))}</div></div>`;
   }finally{
     PCF_INFLIGHT = false;
     if(btn){ btn.disabled = false; btn.textContent = '진단'; }
@@ -3415,7 +3425,7 @@ function renderPcfInsights(){
   box.querySelectorAll('tr[data-pcf-q]').forEach(tr=>tr.addEventListener('click', ()=>{ $('#pcf-q').value = tr.dataset.pcfQ; $('#pcf-at').value=''; pcFinderSearch(tr.dataset.pcfQ); }));
 }
 async function pcfRequestCheck(j){
-  const btn = $('#pcf-check-btn'); const id = j.pc.summary.id; const before = j.pc.lastCheckAt || 0;
+  const btn = $('#pcf-check-btn'); const id = j.pc.summary.id; const before = j.pc.lastCheckAt || 0; const gen = PCF_GEN;
   if(btn){ btn.disabled = true; btn.textContent = '점검 요청됨 (최대 1분)'; }
   try{
     const r = await apiFetch(`/api/pc-agents/${encodeURIComponent(id)}/check`, {method:'POST'});
@@ -3425,11 +3435,14 @@ async function pcfRequestCheck(j){
   const t0 = Date.now();
   while(Date.now() - t0 < 150000){
     await new Promise(res=>setTimeout(res, 5000));
+    if(gen !== PCF_GEN) return;   // 화면을 나갔다 들어옴 -- 결과 대기 중단
     try{
       const d = await (await apiFetch(`/api/pc-agents/${encodeURIComponent(id)}`)).json();
+      if(gen !== PCF_GEN) return;
       if((d.lastCheckAt||0) > before){ pcFinderSearch(j.query); return; }
     }catch(e){}
   }
+  if(gen !== PCF_GEN) return;
   const st = $('#pcf-check-status'); if(st) st.textContent = '2분 반 동안 결과가 오지 않았습니다. PC가 꺼졌거나 네트워크가 끊겼을 수 있습니다.';
 }
 function pcFinderResultHtml(j){
@@ -8239,6 +8252,7 @@ function switchView(name){
   // incHistoryActive도 같이 꺼서(탭에 "처음 들어올 때"만 불러오는 가드)
   // 다시 들어왔을 때 빈 검색어로 새로 불러오게 한다. 안 그러면 검색창만
   // 비워진 채 이전 검색 결과가 그대로 남아있게 된다.
+  if(name==='pcfinder' && currentView!==name && typeof pcfResetView==='function') pcfResetView();
   if(name==='incidents' && currentView!==name){
     const hs = $('#dev-history-search'); if(hs) hs.value = '';
     incHistoryActive = false;
