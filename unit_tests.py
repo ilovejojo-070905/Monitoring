@@ -780,6 +780,10 @@ def test_pc_locator():
     f_up = pl.assess(good, {'name': 'sw2'}, [{'neighborName': 'core', 'port': dict(good, ifName='Gi1/0/49', utilInPct=93)}], False, True, True)
     check('L10 congested uplink -> warning about upstream', any('상위 연결' in x['title'] and x['level'] == 'warn' for x in f_up), f_up)
     check('L11 MAC not found -> warning, nothing else', [x['level'] for x in pl.assess(None, None, [], False, False, False)] == ['warn'])
+    f_stale = pl.assess(good, {'name': 'sw2'}, [], False, True, True, location_age_sec=3 * 86400)
+    check('L11b location seen 3 days ago -> stale warning, no "ok"', [x['level'] for x in f_stale] == ['warn'] and '3일' in f_stale[0]['title'], f_stale)
+    f_unknown = pl.assess({'known': False}, {'name': 'sw2'}, [], False, True, True)
+    check('L11c port status unknown -> info "cannot judge", not "ok"', [x['level'] for x in f_unknown] == ['info'], f_unknown)
 
     # locate() 전체 흐름 -- storage/LIVE/ping/DNS를 가짜로
     saved = {n: getattr(storage, n) for n in ('find_arp_by_ip', 'find_mac_locations', 'list_macs_on_port', 'load_device_links')}

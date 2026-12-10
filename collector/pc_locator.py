@@ -25,6 +25,16 @@ from collector import state
 # 업링크/허브/무선AP/비관리 스위치를 거친 포트로 본다.
 ACCESS_PORT_MAX_MACS = 4
 UTIL_WARN_PCT = 80
+STALE_LOCATION_SEC = 30 * 60  # MAC 테이블 5분 주기의 6배
+
+
+def _age_text(sec):
+    sec = int(sec)
+    if sec < 3600:
+        return f'{sec // 60}분'
+    if sec < 86400:
+        return f'{sec // 3600}시간'
+    return f'{sec // 86400}일'
 SWITCH_CPU_WARN_PCT = 80
 
 _MAC_RE = re.compile(r'^[0-9a-f]{12}$')
@@ -65,7 +75,23 @@ def _with_timeout(fn, timeout, default=None):
 
 
 def resolve_name(name):
-    return _with_timeout(lambda: socket.gethostbyname(name), 3.0)
+    """이름 -> IPv4. 주소가 여러 개면(VPN/가상 어댑터 등 -- 실측: 서버 PC 이름이
+    Tailscale 100.x 주소로 먼저 풀림) ARP에 있는 주소 > 사설 대역(10/172.16/192.168)
+    > 나머지 순으로 고른다."""
+    def all_v4():
+        return list(dict.fromkeys(ai[4][0] for ai in socket.getaddrinfo(name, None, socket.AF_INET)))
+    ips = _with_timeout(all_v4, 3.0, default=[]) or []
+    if not ips:
+        return None
+    for ip in ips:
+        try:
+            if storage.find_arp_by_ip(ip):
+                return ip
+        except Exception:
+            pass
+    private = [ip for ip in ips if ipaddress.IPv4Address(ip).is_private and not ip.startswith('169.254.')
+               and not ipaddress.IPv4Address(ip) in ipaddress.IPv4Network('100.64.0.0/10')]
+    return (private or ips)[0]
 
 
 def reverse_name(ip):
@@ -177,7 +203,7 @@ def choose_access_location(locations, uplink_check=None):
     return best, behind
 
 
-def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, found_location):
+def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, found_location, location_age_sec=None):
     """판정 -> [{level: crit|warn|info|ok, title, detail}] (심각한 것 먼저)."""
     findings = []
     add = lambda level, title, detail='': findings.append({'level': level, 'title': title, 'detail': detail})
@@ -192,6 +218,14 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
             '있습니다. MAC 테이블은 5분마다 갱신됩니다.')
         return findings
     sw = switch_entity or {}
+    # 위치 정보 신선도 -- MAC 테이블은 5분마다 갱신되므로 그보다 한참 오래됐으면
+    # 스위치 수집이 안 되고 있거나 PC가 그 뒤로 통신이 없었다는 뜻(실측: 사무실
+    # 스위치가 모두 꺼져 있을 때 몇 주 전 위치로 "정상" 판정이 나왔음).
+    stale = location_age_sec is not None and location_age_sec > STALE_LOCATION_SEC
+    if stale:
+        add('warn', f'연결 위치가 {_age_text(location_age_sec)} 전 기록입니다',
+            '그 뒤로 스위치에서 이 PC가 보이지 않았습니다. PC가 꺼져 있거나 다른 곳으로 옮겨졌을 수 있고, '
+            '스위치 수집이 멈춰 있을 수도 있습니다(스위치 상태 확인).')
     if sw and (sw.get('reachable') is False or sw.get('status') == 'crit'):
         add('crit', f"PC가 연결된 스위치({sw.get('name')})가 응답하지 않습니다", '스위치 자체 장애 또는 관리망 문제입니다.')
     p = access_port or {}
@@ -232,7 +266,10 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
         if up.get('errRecent'):
             add('warn', f"상위 연결({u.get('neighborName')} 방향 {up.get('ifName')})에서 최근 5분 에러/드랍 {up.get('errRecent')}개",
                 '스위치 간 케이블/광모듈 문제를 의심하세요.')
-    if not [f for f in findings if f['level'] in ('crit', 'warn')]:
+    if not p.get('known'):
+        add('info', '연결 포트의 현재 상태를 받지 못해 네트워크 구간을 판정할 수 없습니다',
+            '스위치가 SNMP로 응답하고 있는지, 수집이 막 시작된 상태인지 확인해주세요.')
+    elif not [f for f in findings if f['level'] in ('crit', 'warn')]:
         add('ok', '네트워크 구간(연결 포트 · 스위치 · 상위 연결)에서는 문제가 보이지 않습니다',
             'PC 자체(CPU·메모리·디스크·백신 검사 등), 사용 중인 서버, 인터넷 쪽을 확인해 보세요. '
             'PC 상태는 2단계(PC 에이전트)에서 이 화면에 함께 표시될 예정입니다.')
@@ -311,5 +348,6 @@ def locate(query, do_ping=True):
         res['otherMacsOnPort'] = [m for m in storage.list_macs_on_port(best['device_id'], best['if_index'], limit=20) if m['mac'] != mac]
     res['access'] = access
     res['behindUnmanaged'] = behind
-    res['findings'] = assess(access, sw_ent, uplinks, behind, bool(mac), bool(best))
+    age = (time.time() - best['last_seen'] / 1000) if best and best.get('last_seen') else None
+    res['findings'] = assess(access, sw_ent, uplinks, behind, bool(mac), bool(best), age)
     return res
