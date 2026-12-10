@@ -266,7 +266,11 @@
   table.data.pcf-table thead th{color:#fff;font-size:12.5px;font-weight:700;text-transform:none;letter-spacing:0;text-align:center}
   table.data.pcf-table tbody td{text-align:center}
   /* PC 찾기 진단 결과 상세창 -- 결과를 화면 아래에 붙이지 않고 띄운다(PC 수백 대 목록과 섞이지 않게) */
-  #pcfDetailModal{width:min(1180px,95vw);max-height:90vh;overflow-y:auto;padding:18px 20px;background:var(--surface-2);z-index:58}
+  #pcfDetailModal{width:min(1180px,95vw);height:min(900px,92vh);padding:0;z-index:58;display:flex;flex-direction:column;overflow:hidden;
+    background:var(--bg-elevated);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.14);box-shadow:0 30px 70px rgba(0,0,0,.35)}
+  #pcfDetailModal .drawer-head{border-bottom-color:rgba(255,255,255,.14)}
+  #pcfDetailModal .drawer-body{flex:1;min-height:0;display:block}
+  #pcfDetailModal .card{border-color:transparent}
   #pcfDetailModal .card{margin-bottom:14px}
   /* 상세창 글씨 잘 보이게(사용자 요청 2026-12-10): 결과 HTML은 인라인 스타일이 많아서, 이 창 안에서만
      흐린 글자색 변수를 진하게 바꾸고(주황/초록/파랑도 흰 바탕 대비가 높은 색으로) 내용 전체를 12% 키운다. */
@@ -816,11 +820,13 @@
 </div>
 <div class="overlay" id="pcfDetailOverlay" style="z-index:57"></div>
 <div class="confirm-modal" id="pcfDetailModal" role="dialog" aria-modal="true">
-  <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
-    <div class="confirm-title" id="pcfDetailTitle" style="margin:0;flex:1;font-size:18px">진단 결과</div>
-    <button type="button" class="btn" id="pcfDetailCloseBtn" style="font-size:13.5px;padding:7px 16px">닫기</button>
+  <div class="drawer-head">
+    <div><h2 id="pcfDetailTitle">-</h2><div class="role" id="pcfDetailRole">PC 진단 결과</div></div>
+    <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
+      <button type="button" class="drawer-close" id="pcfDetailCloseBtn" title="닫기 (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
   </div>
-  <div id="pcf-result"></div>
+  <div class="drawer-body" id="pcfDetailBody"><div id="pcf-result"></div></div>
 </div>
 <div class="overlay" id="slaDetailOverlay" style="z-index:89"></div>
 <div class="confirm-modal" id="slaDetailModal" style="width:640px;max-width:92vw;max-height:84vh;overflow-y:auto">
@@ -3208,8 +3214,9 @@ function pcfResetView(){
   renderPcfList();
 }
 // 진단 결과 상세창. 닫을 때 PCF_GEN을 올려 진행 중이던 진단/"지금 점검" 대기가 창을 다시 열지 않게 한다.
-function openPcfDetail(title){
+function openPcfDetail(title, role){
   $('#pcfDetailTitle').textContent = title;
+  $('#pcfDetailRole').textContent = role || 'PC 진단 결과';
   $('#pcfDetailOverlay').classList.add('show');
   $('#pcfDetailModal').classList.add('show');
 }
@@ -3378,7 +3385,7 @@ async function pcFinderSearch(q){
   PCF_INFLIGHT = true;
   const gen = PCF_GEN;
   const btn = $('#pcf-btn'); if(btn){ btn.disabled = true; btn.textContent = '진단 중...'; }
-  openPcfDetail(`진단 결과 -- ${q}`);
+  openPcfDetail(q, 'PC 진단 결과 · 확인 중...');
   $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note">"${escapeHtml(q)}" 위치와 상태를 확인하는 중... (서버에서 ping · 이름 조회 포함, 몇 초 걸릴 수 있음)</div></div>`;
   try{
     const atVal = $('#pcf-at') && $('#pcf-at').value;
@@ -3387,6 +3394,8 @@ async function pcFinderSearch(q){
     const j = await r.json();
     if(gen !== PCF_GEN) return;   // 기다리는 동안 화면을 나갔다 들어옴 -- 결과 버림
     PCF_LAST = j;
+    $('#pcfDetailTitle').textContent = (j.pc && j.pc.summary && j.pc.summary.hostname) || j.hostname || j.ip || q;
+    $('#pcfDetailRole').textContent = ['PC 진단 결과', j.ip ? `IP ${j.ip}` : '', j.switch && j.access ? `${j.switch.name||j.switch.id} ${j.access.ifName||''}` : '', j.at ? `${fmtWhen(j.at)} 기준` : ''].filter(Boolean).join(' · ');
     $('#pcf-result').innerHTML = pcFinderResultHtml(j);
     const open = $('#pcf-open-port');
     if(open) open.addEventListener('click', ()=>{
@@ -3403,6 +3412,7 @@ async function pcFinderSearch(q){
       if(await pcfDeletePc(j.pc.summary.id, j.pc.summary.hostname)) closePcfDetail();
     });
   }catch(e){
+    if(gen === PCF_GEN) $('#pcfDetailRole').textContent = 'PC 진단 결과 · 조회 실패';
     if(gen === PCF_GEN) $('#pcf-result').innerHTML = `<div class="card"><div class="empty-note" style="color:var(--crit)">조회에 실패했습니다: ${escapeHtml(String(e.message||e))}</div></div>`;
   }finally{
     PCF_INFLIGHT = false;
