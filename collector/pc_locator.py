@@ -5,7 +5,7 @@
   1) 그 PC가 꽂힌 스위치와 포트를 찾고 (ARP: IP->MAC, 스위치 MAC 테이블: MAC->포트)
   2) 그 포트와 상위(업링크) 구간의 상태를 모아
   3) 네트워크 구간에 원인이 보이는지 판정한다.
-PC 자체 상태(CPU 등)는 2단계(PC 에이전트)에서 붙인다 -- 여기 판정이 "네트워크
+PC 자체 상태(CPU 등)는 PC 에이전트(pc_agents)에서 붙인다 -- 여기 판정이 "네트워크
 구간 정상"이면 PC 쪽을 보라고 안내만 한다.
 
 500대 규모 가정: 조회는 사용자가 검색할 때 한 번씩만 일어나고(상시 계산 없음),
@@ -296,7 +296,7 @@ def assess(access_port, switch_entity, uplinks, behind_unmanaged, found_mac, fou
     elif not [f for f in findings if f['level'] in ('crit', 'warn')]:
         add('ok', '네트워크 구간(연결 포트 · 스위치 · 상위 연결)에서는 문제가 보이지 않습니다',
             'PC 자체(CPU·메모리·디스크·백신 검사 등), 사용 중인 서버, 인터넷 쪽을 확인해 보세요. '
-            'PC 상태는 2단계(PC 에이전트)에서 이 화면에 함께 표시될 예정입니다.')
+            '이 PC에 PC 에이전트를 설치하면 PC 상태도 이 화면에서 함께 볼 수 있습니다.')
     order = {'crit': 0, 'warn': 1, 'info': 2, 'ok': 3}
     findings.sort(key=lambda f: order[f['level']])
     return findings
@@ -416,7 +416,7 @@ def locate(query, do_ping=True, at_ms=None):
     if res['pc'] and not res['ip']:
         res['ip'] = res['pc']['summary'].get('ip')
     if res['pc']:
-        # 네트워크 "정상" 문구의 "2단계에서 표시 예정" 안내는 PC 정보가 있으면 빼고 다시 씀
+        # 네트워크 "정상" 문구의 "PC 에이전트를 설치하면" 안내는 PC 정보가 있으면 빼고 다시 씀
         for f in net_findings:
             if f['level'] == 'ok':
                 f['detail'] = '연결 포트·스위치·상위 연결 모두 기준 이내입니다.'
