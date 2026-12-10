@@ -746,6 +746,14 @@ def init_db():
         last_check_at INTEGER
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_agents_ip ON pc_agents(ip)')
+    # 에이전트별 마지막으로 받아들인 보고 시각 (collector/report_clock.py) -- key는
+    # 'dev:<장비 id>' / 'pc:<PC id>'. 시계가 틀린 PC의 보고를 재전송과 구분하는 기준.
+    conn.execute('''CREATE TABLE IF NOT EXISTS agent_report_clock(
+        key TEXT PRIMARY KEY,
+        last_ts INTEGER,
+        skew_ms INTEGER,
+        at INTEGER
+    )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_agents_mac ON pc_agents(mac)')
     conn.execute('''CREATE TABLE IF NOT EXISTS pc_history(
         pc_id TEXT NOT NULL,
@@ -3687,6 +3695,7 @@ def delete_pc_agent(pc_id):
     conn = get_db()
     for sql in ('DELETE FROM pc_history WHERE pc_id=?', 'DELETE FROM pc_events WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
         conn.execute(sql, (pc_id,))
+    conn.execute('DELETE FROM agent_report_clock WHERE key=?', ('pc:' + pc_id,))
     conn.commit()
     conn.close()
 
@@ -3734,6 +3743,33 @@ def load_port_history(device_id, if_index, since_ms, until_ms):
                         (device_id, str(if_index), since_ms, until_ms)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def load_report_clock(key):
+    conn = get_db()
+    row = conn.execute('SELECT last_ts, skew_ms, at FROM agent_report_clock WHERE key=?', (key,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_report_clock(key, last_ts, skew_ms, at):
+    conn = get_db()
+    try:
+        conn.execute('INSERT INTO agent_report_clock(key, last_ts, skew_ms, at) VALUES(?,?,?,?) '
+                     'ON CONFLICT(key) DO UPDATE SET last_ts=MAX(last_ts, excluded.last_ts), skew_ms=excluded.skew_ms, at=excluded.at',
+                     (key, int(last_ts), int(skew_ms), int(at)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_report_clock(key):
+    conn = get_db()
+    try:
+        conn.execute('DELETE FROM agent_report_clock WHERE key=?', (key,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def prune_pc_data(now_ms=None):

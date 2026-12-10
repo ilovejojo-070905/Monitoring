@@ -15,6 +15,7 @@ import threading
 import time
 
 import storage
+from collector import report_clock
 
 ONLINE_WINDOW_SEC = 180          # 이 안에 보고가 있으면 "온라인"
 HISTORY_EVERY_SEC = 300
@@ -47,6 +48,7 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
     ip = net.get('ip') or remote_ip
     events = report.get('events') or []
     check = report.get('check')
+    skew = _num(report.get('_clockSkewMs')) or 0   # 서버 시각 - PC 시각 (server.py가 넣어 줌)
     with _LOCK:
         _LATEST[pc_id] = {'report': report, 'ts': now_ms, 'ip': ip}
         hist_due = now_ms - _LAST_HISTORY.get(pc_id, 0) >= HISTORY_EVERY_SEC * 1000
@@ -66,7 +68,10 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
     for ev in events[:20]:
         if not isinstance(ev, dict):
             continue
-        storage.insert_pc_event(pc_id, int(_num(ev.get('ts')) or now_ms), str(ev.get('type') or 'event')[:30],
+        # 이벤트 시각은 PC 시계 기준이라 시계가 틀린 PC면 보고 때 잰 차이만큼 서버 시각으로 옮긴다
+        ev_ts = _num(ev.get('ts'))
+        ev_ts = int(ev_ts + skew) if ev_ts else now_ms
+        storage.insert_pc_event(pc_id, ev_ts, str(ev.get('type') or 'event')[:30],
                                 str(ev.get('summary') or '')[:300], json.dumps(ev.get('detail') or {}, ensure_ascii=False)[:20000])
     if isinstance(check, dict):
         cj = json.dumps(check, ensure_ascii=False)[:60000]
@@ -81,6 +86,7 @@ def forget(pc_id):
         _LATEST.pop(pc_id, None)
         _LAST_HISTORY.pop(pc_id, None)
         _CHECK_REQ.pop(pc_id, None)
+    report_clock.forget('pc:' + pc_id)
 
 
 def request_check(pc_id, now_ms=None):
@@ -276,6 +282,21 @@ def pc_detail_at(pc_row, at_ms, window_hours=2):
             'checkPending': False, 'atMode': True}
 
 
+def clock_findings(pc_id, now_ms=None):
+    """PC 시계가 5분 넘게 틀린 경우 안내 (collector/report_clock.py). 보고는 받지만 알려 준다."""
+    st = report_clock.status('pc:' + pc_id, now_ms)
+    if not st or not st['off']:
+        return []
+    txt = report_clock.skew_text(st['skewSec'])
+    sync = 'Windows 설정 → 시간 및 언어 → 날짜 및 시간 → "지금 동기화"를 누르거나, 메인보드 배터리(CMOS)를 확인하세요.'
+    if st['rejected']:
+        return [{'level': 'warn', 'title': f'PC 시계가 {txt} 상태라 보고가 거부되고 있습니다', 'source': 'pc',
+                 'detail': '이전에 받은 보고보다 과거 시각의 보고라 재전송 공격 방지 규칙에 걸렸습니다. ' + sync}]
+    return [{'level': 'info', 'title': f'PC 시계가 서버보다 {txt}', 'source': 'pc',
+             'detail': '보고는 정상으로 받고 있고, 느려진 순간 기록의 시각도 서버 기준으로 맞춰 저장합니다. '
+                       '시계가 틀리면 사내 인증·HTTPS 사이트 접속이 실패할 수 있으니 맞춰 두세요. ' + sync}]
+
+
 def pc_detail(pc_row, now_ms=None, history_hours=24):
     """PC 찾기/상세 API용 묶음: 요약, 최신 보고, 판정, 최근 이벤트, 이력, 마지막 점검."""
     now_ms = now_ms or int(time.time() * 1000)
@@ -292,10 +313,12 @@ def pc_detail(pc_row, now_ms=None, history_hours=24):
     except Exception:
         check = None
     non_check = [e for e in events if e['type'] != 'check']
+    findings = assess_pc(rep, ts, check if (pc_row.get('last_check_at') or 0) > now_ms - 3600000 else None, non_check, now_ms)
+    findings = clock_findings(pc_row['id'], now_ms) + findings
     return {
         'summary': summary(pc_row, len(non_check), now_ms),
         'report': rep,
-        'findings': assess_pc(rep, ts, check if (pc_row.get('last_check_at') or 0) > now_ms - 3600000 else None, non_check, now_ms),
+        'findings': findings,
         'events': non_check[:20],
         'history': storage.load_pc_history(pc_row['id'], now_ms - history_hours * 3600000),
         'lastCheck': check, 'lastCheckAt': pc_row.get('last_check_at'),

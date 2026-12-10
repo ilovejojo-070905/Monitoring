@@ -7284,6 +7284,14 @@ function collectionStateBlock(e){
       </div>
     </div>`;
 }
+// 서버 시각 - PC 시각(초) -> "정상 (±3초)" / "7분 느림" / "2시간 빠름 · 보고 거부됨"
+function agentClockText(c){
+  const a = Math.abs(c.skewSec);
+  if(!c.off) return `정상 (${c.skewSec > 0 ? '-' : '+'}${a}초)`;
+  const m = Math.round(a/60);   // 가장 가까운 분으로
+  const amt = m >= 60 ? `${Math.floor(m/60)}시간${m%60 ? ' '+(m%60)+'분' : ''}` : `${m}분`;
+  return `${amt} ${c.skewSec > 0 ? '느림' : '빠름'}${c.rejected ? ' · 보고 거부됨' : ' · 보고는 받음'}`;
+}
 function agentInfoBlock(e){
   if(e.mode !== 'agent') return '';
   const isOld = e.agentVersion && e.agentLatestVersion && e.agentVersion !== e.agentLatestVersion;
@@ -7295,6 +7303,7 @@ function agentInfoBlock(e){
         <div style="display:flex;justify-content:space-between;font-size:11.5px;gap:8px"><span style="color:var(--text-faint);flex:none">OS 정보</span><b style="font-size:11px;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${e.agentOs ? escapeHtml(e.agentOs) : '-'}</b></div>
         <div style="display:flex;justify-content:space-between;font-size:11.5px;gap:8px"><span style="color:var(--text-faint);flex:none">보고된 IP</span><b class="mono">${e.agentReportedIp ? escapeHtml(e.agentReportedIp) : '-'}</b></div>
         <div style="display:flex;justify-content:space-between;font-size:11.5px;gap:8px"><span style="color:var(--text-faint);flex:none">Agent 시작 시간</span><b class="mono" style="font-size:11px;text-align:right">${fmtWhen(e.agentStartedAt)}</b></div>
+        ${e.agentClock ? `<div style="display:flex;justify-content:space-between;font-size:11.5px;gap:8px"><span style="color:var(--text-faint);flex:none">PC 시계</span><b style="font-size:11px;text-align:right;color:${e.agentClock.rejected ? 'var(--crit)' : e.agentClock.off ? 'var(--warn)' : 'inherit'}" title="서버 시계와의 차이. 5분 넘게 틀려도 보고는 받습니다(재전송으로 보이는 과거 보고만 거부).">${agentClockText(e.agentClock)}</b></div>` : ''}
         <div style="display:flex;flex-direction:column;gap:3px;font-size:11.5px"><span style="color:var(--text-faint)">마지막 오류</span><b style="font-size:11px;font-weight:500;white-space:normal;word-break:break-word;line-height:1.4">${e.agentLastError ? escapeHtml(e.agentLastError) : '-'}</b></div>
       </div>
     </div>`;

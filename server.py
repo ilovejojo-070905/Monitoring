@@ -41,6 +41,7 @@ from collector import snmp_profiles
 from collector import pc_locator
 from collector import pc_agents
 from collector import pc_correlate
+from collector import report_clock
 from collector import discovery
 from collector import flow_listener
 from collector import syslog_listener
@@ -996,6 +997,7 @@ def serialize_device(d, global_thresholds=None, groups_cache=None):
         base['agentReportedIp'] = d.get('agent_reported_ip')
         base['agentLastError'] = d.get('agent_last_error')
         base['agentLatestVersion'] = storage.AGENT_VERSION
+        base['agentClock'] = report_clock.status('dev:' + d['id'])
     # 2-2: the fully-resolved (device > group > global > fallback) thresholds
     # this device is actually being evaluated against right now -- so the
     # frontend's status bars/gauges can color by the same numbers the
@@ -1721,6 +1723,7 @@ def api_delete_device(device_id):
         conn.execute('DELETE FROM credentials WHERE device_id=?', (device_id,))
         conn.execute('DELETE FROM device_links WHERE from_device_id=? OR to_device_id=?', (device_id, device_id))
         conn.execute('DELETE FROM device_config_backups WHERE device_id=?', (device_id,))
+        conn.execute('DELETE FROM agent_report_clock WHERE key=?', ('dev:' + device_id,))
         conn.commit()
     finally:
         conn.close()
@@ -1767,6 +1770,7 @@ def api_bulk_delete_devices():
                 continue
             scheduler.remove_device_job(device_id)
             cur = conn.execute('DELETE FROM devices WHERE id=?', (device_id,))
+            conn.execute('DELETE FROM agent_report_clock WHERE key=?', ('dev:' + device_id,))
             if cur.rowcount == 0:
                 skipped.append(device_id)
                 continue
@@ -2579,13 +2583,17 @@ def api_agent_report():
     # 요청을 거부하는 식으로 막는다. 구버전 에이전트(ts 필드 없음)는 이
     # 검사를 그냥 건너뛰어 하위 호환 유지 -- 강제 업그레이드 없이 점진적
     # 적용. 정상적인 시계 오차(NTP 미동기화 등)도 고려해 5분으로 넉넉하게.
-    ts = body.get('ts')
-    if ts is not None:
-        skew = abs(int(time.time() * 1000) - int(ts))
-        if skew > AGENT_REPORT_MAX_CLOCK_SKEW_MS:
-            storage.write_audit(None, 'AGENT_REPORT_STALE_REJECTED', target=device_row['id'],
-                                 details=f'skew={skew}ms', source_ip=request.remote_addr)
-            return jsonify({'error': 'stale_report'}), 400
+    # 2026-12-10: 5분 넘게 틀려도 "마지막으로 받은 보고보다 새 시각"이면 받는다 --
+    # 몇 달 꺼져 있다 켜진 PC는 시계가 틀어져 있어 전부 거부되던 문제
+    # (collector/report_clock.py 설명 참고). 재전송은 여전히 거부.
+    try:
+        ok, skew = report_clock.check('dev:' + device_row['id'], body.get('ts'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'bad ts'}), 400
+    if not ok:
+        storage.write_audit(None, 'AGENT_REPORT_STALE_REJECTED', target=device_row['id'],
+                             details=f'skew={skew}ms', source_ip=request.remote_addr)
+        return jsonify({'error': 'stale_report', 'serverTime': int(time.time() * 1000)}), 400
     with state.LOCK:
         entity = state.ensure_entity(device_row)
     # Bug fix: record_report acquires state.LOCK itself now (the code review
@@ -3146,14 +3154,14 @@ def api_pc_agent_report():
     pc_row = storage.find_pc_by_token(body.get('token'))
     if not pc_row:
         return jsonify({'error': 'unknown token'}), 404
-    ts = body.get('ts')
-    if ts is not None:
-        try:
-            if abs(int(time.time() * 1000) - int(ts)) > AGENT_REPORT_MAX_CLOCK_SKEW_MS:
-                return jsonify({'error': 'stale_report'}), 400
-        except (TypeError, ValueError):
-            return jsonify({'error': 'bad ts'}), 400
+    try:
+        ok, skew = report_clock.check('pc:' + pc_row['id'], body.get('ts'))   # 서버 에이전트 보고와 같은 규칙
+    except (TypeError, ValueError):
+        return jsonify({'error': 'bad ts'}), 400
+    if not ok:
+        return jsonify({'error': 'stale_report', 'serverTime': int(time.time() * 1000)}), 400
     body.pop('token', None)
+    body['_clockSkewMs'] = skew
     return jsonify(pc_agents.ingest_report(pc_row, body, request.remote_addr))
 
 

@@ -884,6 +884,68 @@ def test_pc_agents():
         conn.commit(); conn.close()
 
 
+def test_report_clock():
+    """C1~C12: 에이전트 보고 시각 검사 -- 시계가 5분 넘게 틀린 PC도 "마지막으로 받은 보고보다
+    새 시각"이면 받고(몇 달 꺼져 있다 켜진 PC), 재전송(같거나 과거 시각)은 거부. 재시작 뒤에도 기준 유지."""
+    print('\n[test_report_clock]')
+    from collector import report_clock as rc
+    from collector import pc_agents as pa
+    key = 'ut:clock-test'
+    now = int(time.time() * 1000)
+    M = 60000
+    try:
+        storage.delete_report_clock(key); rc.forget(key)
+        check('C1 normal report (clock within 5 min) accepted', rc.check(key, now - 2 * M, now)[0])
+        check('C2 a report 30 min older than one already accepted (replay-like) is rejected', rc.check(key, now - 32 * M, now)[0] is False)
+        storage.delete_report_clock(key); rc.forget(key)
+        ok, skew = rc.check(key, now - 30 * M, now)
+        check('C3 first report from a PC whose clock is 30 min slow is accepted, skew measured', ok and skew == 30 * M)
+        check('C4 next report (clock still slow, time moved on) accepted', rc.check(key, now - 30 * M + M, now + M)[0])
+        check('C5 replay of the exact same report is rejected', rc.check(key, now - 30 * M + M, now + 2 * M)[0] is False)
+        check('C6 replay of an older captured report is rejected', rc.check(key, now - 30 * M, now + 2 * M)[0] is False)
+        st = rc.status(key, now + 2 * M)
+        check('C7 status shows the recent rejection', st and st['rejected'] and st['off'], st)
+        rc.forget(key)   # 서버 재시작 흉내: 메모리 비움 -> DB에서 기준 복원
+        check('C8 after restart the stored last time still blocks a replay', rc.check(key, now - 30 * M + M, now + 3 * M)[0] is False)
+        check('C9 after restart a genuinely newer report is accepted', rc.check(key, now - 30 * M + 3 * M, now + 3 * M)[0])
+        st = rc.status(key, now + 3 * M)
+        check('C10 status: clock off, not rejected, ~30 min slow', st and st['off'] and not st['rejected'] and st['skewSec'] == 1800, st)
+        storage.delete_report_clock(key); rc.forget(key)
+        check('C11 clock 2h fast accepted, then corrected clock (within 5 min) still accepted',
+              rc.check(key, now + 120 * M, now)[0] and rc.check(key, now + M, now + M)[0])
+        check('C12 skew text', rc.skew_text(1800) == '30분 느림' and rc.skew_text(-7260) == '2시간 1분 빠름' and rc.skew_text(-7200) == '2시간 빠름',
+              (rc.skew_text(1800), rc.skew_text(-7260), rc.skew_text(-7200)))
+    finally:
+        storage.delete_report_clock(key); rc.forget(key)
+    # 끝에서 끝까지: PC 에이전트 보고 API
+    client = server.app.test_client()
+    pc_id = None
+    try:
+        ek = storage.get_pc_enroll_key()
+        j = client.post('/api/pc-agent/enroll', json={'key': ek, 'hostname': 'UT-CLOCK-PC', 'machineId': 'ut-clock-machine'}).get_json()
+        pc_id, tok = j['pcId'], j['token']
+        pc_ts = int(time.time() * 1000) - 40 * M   # PC 시계 40분 느림
+        rep = {'token': tok, 'ts': pc_ts, 'hostname': 'UT-CLOCK-PC', 'cpu': {'avg': 10}, 'mem': {'pct': 30}, 'net': {'ip': '10.77.0.77'}, 'lat': {'gwMs': 1},
+               'events': [{'type': 'cpu', 'ts': pc_ts - M, 'summary': 'UT 이벤트', 'detail': {}}]}
+        r = client.post('/api/pc-agent/report', json=rep)
+        check('C13 PC with a 40-min-slow clock: report accepted (used to be 400 stale_report)', r.status_code == 200, r.get_json())
+        ev = storage.load_pc_events(pc_id, 0, limit=5)
+        srv_now = int(time.time() * 1000)
+        check('C14 event time shifted to server time (about 1 min ago, not 41 min ago)',
+              ev and abs((srv_now - ev[0]['ts']) - M) < 15000, [(srv_now - e['ts']) // 1000 for e in ev])
+        r = client.post('/api/pc-agent/report', json=dict(rep, events=[]))
+        check('C15 the same report sent again (replay) is rejected', r.status_code == 400 and r.get_json().get('error') == 'stale_report')
+        time.sleep(0.05)
+        r = client.post('/api/pc-agent/report', json=dict(rep, ts=int(time.time() * 1000) - 40 * M, events=[]))
+        check('C16 the next real report (clock still 40 min slow, time moved on) is accepted', r.status_code == 200)
+        d = pa.pc_detail(storage.load_pc_agent(pc_id))
+        f = next((x for x in d['findings'] if '시계' in x['title']), None)
+        check('C17 PC diagnosis shows a "PC 시계가 서버보다 40분 느림" note', f and f['level'] == 'info' and '40분 느림' in f['title'], f)
+    finally:
+        if pc_id:
+            storage.delete_pc_agent(pc_id); pa.forget(pc_id)
+
+
 def test_pc_stage3():
     """S1~S10: 3단계 -- 포트 이력(저장/시점 조회/차트/정리), 지나간 시점의 PC 판정,
     여러 PC 동시 이상 묶음(같은 스위치 / 여러 스위치) 판단."""
@@ -2721,7 +2783,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3, test_report_clock,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,
