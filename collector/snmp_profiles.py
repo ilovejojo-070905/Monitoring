@@ -307,6 +307,38 @@ OID_AXGATE_TEMP_VALUE = '1.3.6.1.4.1.37288.1.1.5.2.2'
 OID_AXGATE_FAN_NAME = '1.3.6.1.4.1.37288.1.1.5.3.1'
 OID_AXGATE_FAN_STATUS = '1.3.6.1.4.1.37288.1.1.5.3.2'
 
+# Ruckus ICX (구 Brocade/Foundry FastIron, enterprise 1991) -- 사용자 요청
+# (2026-12-12, "다른 장소에 오늘 설치했는데 루커스 장비 CPU/메모리/환경센서가
+# 보이질 않아"): 루커스 전용 프로필이 아예 없어 generic으로 떨어졌고, ICX는
+# HOST-RESOURCES-MIB/Cisco OID 어느 쪽에도 응답하지 않아 셋 다 빈 값이었다.
+# 현장 장비 실측은 아직 못 했고 FOUNDRY-SN-AGENT-MIB / FOUNDRY-SN-ROOT-MIB
+# 공개 정의 기준이다 -- 진단 zip(ops/snmp_probe.py)이 아래 OID 응답을 그대로
+# 남기므로 값이 안 맞으면 그걸로 바로잡는다.
+#   snAgGblCpuUtil1MinAvg (스칼라, %)      CPU
+#   snAgGblDynMemUtil      (스칼라, %)      메모리
+#   snAgentTemp2Table   unit.slot.sensor -- 4 설명, 5 값(0.5도 단위)  (스택 지원)
+#   snAgentTempTable    slot.sensor      -- 3 설명, 4 값(0.5도 단위)  (구형 폴백)
+#   snChasWarningTemperature / snChasShutdownTemperature (스칼라, 0.5도 단위)
+#   snChasFan2Table / snChasPwrSupply2Table  -- 3 설명, 4 상태   (스택 지원)
+#   snChasFanTable  / snChasPwrSupplyTable   -- 2 설명, 3 상태   (구형 폴백)
+#   팬/전원 상태: other(1) / normal(2) / failure(3)
+OID_RUCKUS_CPU_1MIN = '1.3.6.1.4.1.1991.1.1.2.1.52'
+OID_RUCKUS_MEM_PCT = '1.3.6.1.4.1.1991.1.1.2.1.53'
+OID_RUCKUS_TEMP2_DESCR = '1.3.6.1.4.1.1991.1.1.2.13.3.1.4'
+OID_RUCKUS_TEMP2_VALUE = '1.3.6.1.4.1.1991.1.1.2.13.3.1.5'
+OID_RUCKUS_TEMP_DESCR = '1.3.6.1.4.1.1991.1.1.2.13.1.1.3'
+OID_RUCKUS_TEMP_VALUE = '1.3.6.1.4.1.1991.1.1.2.13.1.1.4'
+OID_RUCKUS_TEMP_WARN = '1.3.6.1.4.1.1991.1.1.1.1.19'
+OID_RUCKUS_TEMP_SHUTDOWN = '1.3.6.1.4.1.1991.1.1.1.1.20'
+OID_RUCKUS_FAN2_DESCR = '1.3.6.1.4.1.1991.1.1.1.3.2.1.3'
+OID_RUCKUS_FAN2_STATUS = '1.3.6.1.4.1.1991.1.1.1.3.2.1.4'
+OID_RUCKUS_FAN_DESCR = '1.3.6.1.4.1.1991.1.1.1.3.1.1.2'
+OID_RUCKUS_FAN_STATUS = '1.3.6.1.4.1.1991.1.1.1.3.1.1.3'
+OID_RUCKUS_PSU2_DESCR = '1.3.6.1.4.1.1991.1.1.1.2.2.1.3'
+OID_RUCKUS_PSU2_STATUS = '1.3.6.1.4.1.1991.1.1.1.2.2.1.4'
+OID_RUCKUS_PSU_DESCR = '1.3.6.1.4.1.1991.1.1.1.2.1.1.2'
+OID_RUCKUS_PSU_STATUS = '1.3.6.1.4.1.1991.1.1.1.2.1.1.3'
+
 # 신규 기능(2026-10-16, "표준 MIB와 제조사별 확장 MIB를 분리"): 이전엔 이
 # 구분이 소스 코드 주석에만 있었고(각 OID_* 상수 위의 설명), 실행 중에
 # 쿼리 가능한 데이터가 전혀 아니었음 -- 어떤 OID가 표준 MIB(여러 벤더가
@@ -393,6 +425,18 @@ OID_MIB_INFO = {
     OID_AXGATE_TEMP_VALUE: ('AXGATE-PRIVATE-MIB (추정, 공식 문서 없음)', False),
     OID_AXGATE_FAN_NAME: ('AXGATE-PRIVATE-MIB (추정, 공식 문서 없음)', False),
     OID_AXGATE_FAN_STATUS: ('AXGATE-PRIVATE-MIB (추정, 공식 문서 없음)', False),
+    OID_RUCKUS_CPU_1MIN: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_MEM_PCT: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP2_DESCR: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP2_VALUE: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP_DESCR: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP_VALUE: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP_WARN: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_TEMP_SHUTDOWN: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_FAN2_STATUS: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_FAN_STATUS: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_PSU2_STATUS: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
+    OID_RUCKUS_PSU_STATUS: ('FOUNDRY-SN-AGENT-MIB (Ruckus ICX)', False),
 }
 
 
@@ -598,6 +642,18 @@ PROFILES = {
         'mem_free_oid': None,
         'env_mib': 'axgate_env',
     },
+    # Ruckus ICX / Brocade·Foundry FastIron (위 OID_RUCKUS_* 주석 참고).
+    # CPU 폴백은 표준 HOST-RESOURCES-MIB (FastIron 10 계열이 응답할 수 있음),
+    # 메모리 %가 비면 snmp_collector.py가 알아서 hrStorage 폴백을 탄다.
+    'ruckus-icx': {
+        'name': 'ruckus-icx',
+        'cpu_oid': OID_RUCKUS_CPU_1MIN,
+        'cpu_fallback_oid': OID_HR_PROCESSOR_LOAD,
+        'mem_used_oid': None,
+        'mem_free_oid': None,
+        'mem_pct_oid': OID_RUCKUS_MEM_PCT,
+        'env_mib': 'foundry_chassis',
+    },
 }
 
 
@@ -656,6 +712,14 @@ def resolve_profile_name(vendor_profile, sys_descr):
             return 'cisco'
         if 'aos-' in descr and 'octeon' in descr:
             return 'axgate'
+        # Ruckus ICX (구 Brocade/Foundry): sysDescr 예 "Ruckus Wireless, Inc.
+        # ICX7150-24P Switch, IronWare Version 08.0.90...", "Brocade
+        # Communications Systems, Inc. Stacking System ICX7250-48, IronWare
+        # ...", FastIron 10 "Ruckus ICX8200-24P ...". 'ruckus'만으로는 안
+        # 잡는다 -- 루커스 무선 AP/SmartZone도 같은 회사명이라 스위치 MIB가 없다.
+        if ('ironware' in descr or 'fastiron' in descr or 'foundry networks' in descr
+                or re.search(r'\bicx[\s-]?\d', descr)):
+            return 'ruckus-icx'
         if 'comware' in descr:
             return 'hp-comware'
         # 버그 수정(2026-11-16, 사용자 "Aruba2 cpu/mem이 보이질 않아, 환경센서도

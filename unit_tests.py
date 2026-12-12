@@ -455,6 +455,24 @@ def test_cisco_fru_env():
           fan2['534'] == '9' and supply2['22'] == '9', str((fan2, supply2)))
 
 
+def test_foundry_chassis_env():
+    # 합성 데이터 (현장 ICX 실측 전, FOUNDRY-SN-AGENT-MIB 정의 기준)
+    t_descr = {'1.1.1': 'System temperature', '1.1.2': 'CPU temperature', '2.1.1': ''}
+    t_raw = {'1.1.1': 90, '1.1.2': 150, '2.1.1': 196}           # 45, 75, 98도
+    d, v, st, fan, psu = sc._foundry_chassis_env(t_descr, t_raw, None, None,
+                                                 {'1.1': 'Fan 1', '1.2': 'Fan 2'}, {'1.1': 2, '1.2': 3},
+                                                 {'1.1': 'Power supply 1', '1.2': 'Power supply 2 not present'}, {'1.1': 2, '1.2': 3})
+    check('R1 foundry: 0.5도 단위 -> 섭씨', v == {'1.1.1': 45, '1.1.2': 75, '2.1.1': 98}, str(v))
+    check('R2 foundry: 장비 임계값 없으면 추정치(80/95)로 판정', st == {'1.1.1': '1', '1.1.2': '1', '2.1.1': '3'}, str(st))
+    check('R3 foundry: 이름 없는 센서는 "센서 <idx>"', d['2.1.1'] == '센서 2.1.1', str(d))
+    check('R4 foundry: 팬 normal(2)->정상, failure(3)->위험', fan == {'1.1': '1', '1.2': '3'}, str(fan))
+    check('R5 foundry: "not present" 전원 슬롯은 미장착(5), 위험 아님', psu == {'1.1': '1', '1.2': '5'}, str(psu))
+    _, _, st2, _, _ = sc._foundry_chassis_env(t_descr, t_raw, 140, 170, {}, {}, {}, {})   # 경고 70, 차단 85
+    check('R6 foundry: 장비가 준 경고/차단 온도로 판정', st2 == {'1.1.1': '1', '1.1.2': '2', '2.1.1': '3'}, str(st2))
+    _, _, _, fan3, _ = sc._foundry_chassis_env({}, {}, None, None, {}, {'1': 1, '2': 7}, {}, {})
+    check('R7 foundry: other(1)/모르는 코드는 모름(9)', fan3 == {'1': '9', '2': '9'}, str(fan3))
+
+
 # ======================================================================
 # D. Vendor OID profile resolution (collector/snmp_profiles.py)
 # ======================================================================
@@ -484,6 +502,14 @@ def test_vendor_profile_resolution():
     check('D4 Nexus(NX-OS) sysDescr resolves to cisco-nxos (not plain cisco)', nxos['name'] == 'cisco-nxos', nxos['name'])
     plain_ios = sp.resolve_profile(None, 'Cisco IOS Software, C2960S Software, Version 15.2(2)E')
     check('D5 plain IOS sysDescr (no nx-os/nexus) still resolves to cisco', plain_ios['name'] == 'cisco', plain_ios['name'])
+    for descr in ('Ruckus Wireless, Inc. ICX7150-24P Switch, IronWare Version 08.0.90dT211 Compiled on Aug 20 2020',
+                  'Brocade Communications Systems, Inc. Stacking System ICX7250-48, IronWare Version 08.0.30',
+                  'Ruckus ICX8200-24P Switch, Version 10.0.10T225',
+                  'Foundry Networks, Inc. FastIron Edge Switch(FESX424) IronWare Version 07.2.02'):
+        check('D5r Ruckus ICX/FastIron sysDescr resolves to ruckus-icx: ' + descr[:40],
+              sp.resolve_profile(None, descr)['name'] == 'ruckus-icx')
+    check('D5s Ruckus wireless AP (no ICX/IronWare) is not ruckus-icx',
+          sp.resolve_profile(None, 'Ruckus Wireless R610 Multimedia Hotzone Wireless AP')['name'] == 'generic')
 
 
 def test_mib_standard_vs_vendor_separation():
@@ -2780,7 +2806,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_device_delete_cleans_links,
-        test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env,
+        test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
         test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3, test_report_clock,

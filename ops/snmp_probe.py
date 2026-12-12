@@ -113,7 +113,22 @@ async def probe(dev):
                        ('ENTITY-SENSOR 값', sp.OID_ENT_PHY_SENSOR_VALUE),
                        ('ENTITY-SENSOR 상태', sp.OID_ENT_PHY_SENSOR_OPER_STATUS),
                        ('Comware 온도 임계값', sp.OID_H3C_TEMPERATURE_THRESHOLD),
-                       ('Cisco ENVMON 온도', sp.OID_CISCO_ENVMON_TEMP_DESCR)):
+                       ('Cisco ENVMON 온도', sp.OID_CISCO_ENVMON_TEMP_DESCR),
+                       # Ruckus ICX (FOUNDRY-SN-AGENT-MIB) -- 2026-12-12 추가, 현장 실측 확인용
+                       ('Ruckus CPU 1분', sp.OID_RUCKUS_CPU_1MIN),
+                       ('Ruckus 메모리 %', sp.OID_RUCKUS_MEM_PCT),
+                       ('Ruckus 온도2 이름', sp.OID_RUCKUS_TEMP2_DESCR),
+                       ('Ruckus 온도2 값(0.5도)', sp.OID_RUCKUS_TEMP2_VALUE),
+                       ('Ruckus 온도 이름', sp.OID_RUCKUS_TEMP_DESCR),
+                       ('Ruckus 온도 값(0.5도)', sp.OID_RUCKUS_TEMP_VALUE),
+                       ('Ruckus 경고 온도', sp.OID_RUCKUS_TEMP_WARN),
+                       ('Ruckus 차단 온도', sp.OID_RUCKUS_TEMP_SHUTDOWN),
+                       ('Ruckus 팬2 이름', sp.OID_RUCKUS_FAN2_DESCR),
+                       ('Ruckus 팬2 상태', sp.OID_RUCKUS_FAN2_STATUS),
+                       ('Ruckus 팬 상태', sp.OID_RUCKUS_FAN_STATUS),
+                       ('Ruckus 전원2 이름', sp.OID_RUCKUS_PSU2_DESCR),
+                       ('Ruckus 전원2 상태', sp.OID_RUCKUS_PSU2_STATUS),
+                       ('Ruckus 전원 상태', sp.OID_RUCKUS_PSU_STATUS)):
         res = await walk_count(eng, dev['ip'], auth, port, oid)
         if label == 'ENTITY-SENSOR 종류' and isinstance(res, dict):
             ent_sensor = res

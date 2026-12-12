@@ -526,6 +526,31 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
                 fan_name = await _snmp_walk(engine, ip, auth_data, port, snmp_profiles.OID_AXGATE_FAN_NAME, timeout=timeout)
                 (result['envTempDescr'], result['envTempValue'], result['envTempState'],
                  result['envFanState'], result['envSupplyState']) = _axgate_env(temp_name, temp_value, fan_name)
+            elif env_mib == 'foundry_chassis':
+                # 스택 지원 테이블(…2Table)을 먼저, 비면 구형 단일 섀시 테이블로.
+                async def _pair(primary_descr, primary_val, old_descr, old_val):
+                    vals = await _snmp_walk(engine, ip, auth_data, port, primary_val, timeout=timeout)
+                    if vals:
+                        return await _snmp_walk(engine, ip, auth_data, port, primary_descr, timeout=timeout), vals
+                    vals = await _snmp_walk(engine, ip, auth_data, port, old_val, timeout=timeout)
+                    if not vals:
+                        return {}, {}
+                    return await _snmp_walk(engine, ip, auth_data, port, old_descr, timeout=timeout), vals
+                sp_ = snmp_profiles
+                temp_descr, temp_raw = await _pair(sp_.OID_RUCKUS_TEMP2_DESCR, sp_.OID_RUCKUS_TEMP2_VALUE,
+                                                   sp_.OID_RUCKUS_TEMP_DESCR, sp_.OID_RUCKUS_TEMP_VALUE)
+                warn_raw = shut_raw = {}
+                if temp_raw:
+                    warn_raw = await _snmp_walk(engine, ip, auth_data, port, sp_.OID_RUCKUS_TEMP_WARN, timeout=timeout)
+                    shut_raw = await _snmp_walk(engine, ip, auth_data, port, sp_.OID_RUCKUS_TEMP_SHUTDOWN, timeout=timeout)
+                fan_descr, fan_raw = await _pair(sp_.OID_RUCKUS_FAN2_DESCR, sp_.OID_RUCKUS_FAN2_STATUS,
+                                                 sp_.OID_RUCKUS_FAN_DESCR, sp_.OID_RUCKUS_FAN_STATUS)
+                psu_descr, psu_raw = await _pair(sp_.OID_RUCKUS_PSU2_DESCR, sp_.OID_RUCKUS_PSU2_STATUS,
+                                                 sp_.OID_RUCKUS_PSU_DESCR, sp_.OID_RUCKUS_PSU_STATUS)
+                (result['envTempDescr'], result['envTempValue'], result['envTempState'],
+                 result['envFanState'], result['envSupplyState']) = _foundry_chassis_env(
+                    temp_descr, temp_raw, next(iter(warn_raw.values()), None), next(iter(shut_raw.values()), None),
+                    fan_descr, fan_raw, psu_descr, psu_raw)
             elif env_mib == 'cisco_fru':
                 fru_fan = await _snmp_walk(engine, ip, auth_data, port, snmp_profiles.OID_CISCO_FRU_FAN_STATUS, timeout=timeout)
                 fru_power = await _snmp_walk(engine, ip, auth_data, port, snmp_profiles.OID_CISCO_FRU_POWER_STATUS, timeout=timeout)
@@ -885,6 +910,58 @@ def _axgate_env(temp_name, temp_value, fan_name):
         temp_state[idx] = classify(temp_c)
     fan_state = {idx: '9' for idx in fan_name}
     return temp_descr, temp_value_out, temp_state, fan_state, {}
+
+
+def _foundry_chassis_env(temp_descr, temp_raw, warn_raw, shut_raw, fan_descr, fan_raw, psu_descr, psu_raw):
+    """Ruckus ICX / Brocade·Foundry FastIron (FOUNDRY-SN-AGENT-MIB, snmp_profiles.py의
+    OID_RUCKUS_* 주석 참고). 온도 raw값은 0.5도 단위라 /2 해서 정수 섭씨로.
+    온도 상태: 장비가 주는 경고/차단 온도(snChasWarning/ShutdownTemperature,
+    역시 0.5도 단위)가 있으면 그걸로 판정, 없거나 0이면 스위치 내부 센서가
+    평소 60~70도대까지 올라가는 점을 감안한 보수적인 추정치(경고 80, 위험 95)를
+    쓴다 -- 추정치로 오경보를 내는 것보다 정말 뜨거울 때만 알리는 쪽.
+    팬/전원: MIB 정의상 normal(2)=정상, failure(3)=위험, other(1)/그 밖=모름.
+    설명에 "not present"가 있는 빈 슬롯은 failure로 와도 '미장착'으로 본다
+    (전원 슬롯 하나만 꽂아 쓰는 장비가 매번 위험으로 보이지 않게)."""
+    def half_c(v):
+        n = _safe_int(v)
+        return None if n is None else round(n / 2)
+
+    warn_c, shut_c = half_c(warn_raw), half_c(shut_raw)
+    if not warn_c or warn_c <= 0:
+        warn_c = None
+    if not shut_c or shut_c <= 0:
+        shut_c = None
+    if warn_c is None and shut_c is None:
+        warn_c, shut_c = 80, 95
+    elif shut_c is None:
+        shut_c = warn_c + 15
+    elif warn_c is None or warn_c >= shut_c:
+        warn_c = shut_c - 10
+
+    temp_descr_out, temp_value_out, temp_state = {}, {}, {}
+    for idx, raw in temp_raw.items():
+        c = half_c(raw)
+        if c is None or c <= 0:
+            continue
+        temp_descr_out[idx] = str(temp_descr.get(idx) or '').strip() or f'센서 {idx}'
+        temp_value_out[idx] = c
+        temp_state[idx] = '3' if c >= shut_c else ('2' if c >= warn_c else '1')
+
+    def status_map(descr, raw):
+        out = {}
+        for idx, v in raw.items():
+            code = str(v)
+            if 'not present' in str(descr.get(idx) or '').lower():
+                out[idx] = '5'
+            elif code == '2':
+                out[idx] = '1'
+            elif code == '3':
+                out[idx] = '3'
+            else:
+                out[idx] = '9'
+        return out
+
+    return temp_descr_out, temp_value_out, temp_state, status_map(fan_descr, fan_raw), status_map(psu_descr, psu_raw)
 
 
 def _cisco_fru_env(fan_raw, power_raw):
