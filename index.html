@@ -6061,8 +6061,8 @@ function pcGroupForm(g){
         <select id="pcgrp-sev" style="margin-top:4px"><option value="warn" ${g.alertMinSeverity!=='crit'?'selected':''}>주의 이상 보냄</option><option value="crit" ${g.alertMinSeverity==='crit'?'selected':''}>위험만 보냄</option></select></div>
     </div>
     <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">IP 대역 또는 이름 패턴 중 하나만 맞아도 이 그룹에 들어갑니다. 여러 그룹에 맞으면 순서가 앞인 그룹. 그룹 이메일은 메일 서버(알림 설정 → 이메일)가 설정돼 있어야 나갑니다.</div>
-    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
-      <button type="button" class="btn primary" id="pcgrp-save">저장</button><button type="button" class="btn" id="pcgrp-preview">맞는 PC 미리보기</button><button type="button" class="btn" id="pcgrp-cancel">취소</button>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+      <button type="button" class="btn primary" id="pcgrp-save" style="white-space:nowrap">저장</button><button type="button" class="btn" id="pcgrp-preview" style="white-space:nowrap">맞는 PC 미리보기</button><button type="button" class="btn" id="pcgrp-cancel" style="white-space:nowrap">취소</button>
       <span id="pcgrp-msg" style="font-size:12px"></span></div></div>`;
   const body = () => ({name: $('#pcgrp-name').value, sort: $('#pcgrp-sort').value, note: $('#pcgrp-note').value, cidrs: $('#pcgrp-cidrs').value,
                        hostPatterns: $('#pcgrp-hosts').value, alertEmails: $('#pcgrp-emails').value, alertMinSeverity: $('#pcgrp-sev').value});
