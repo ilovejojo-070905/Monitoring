@@ -115,6 +115,14 @@ def _run_job(device_id):
         if device_row['category'] == 'server':
             ping_collector.check_service_ports(entity, device_row)
         health.record_tick_success('collector')
+        # '_collectorError'는 메모리에만 있어서, 수집 오류 장애가 열린 채로
+        # 서버가 재시작되면 복구를 기록할 계기가 사라져 장애가 계속 열려
+        # 있었다(운영 2026-12-15 HPE 5500 "database is locked"). 재시작 후
+        # 첫 성공 때 DB에 열린 수집 오류 장애가 있는지 한 번만 확인한다.
+        if '_collectorErrorChecked' not in entity:
+            entity['_collectorErrorChecked'] = True
+            if storage.has_open_incident(device_id, 'COLLECTION_ERROR'):
+                entity['_collectorError'] = True
         # Alert design section [4]/[5]: a device that was mid-outage due to a
         # collector-internal error (not a clean reachability failure) just
         # collected successfully again -- close out that alert the same way

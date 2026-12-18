@@ -11,6 +11,7 @@ Run:  python server.py   (see start.bat for a one-click launcher)
 import json
 import os
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -237,11 +238,21 @@ CSRF_METHODS = ('POST', 'PUT', 'DELETE', 'PATCH')
 # per-account lockout in storage.verify_login. In-memory only (a restart
 # clears it) -- this is a coarse net-abuse guard, not the primary defense.
 _login_attempts_by_ip = defaultdict(deque)
+# waitress는 여러 스레드로 요청을 처리한다 -- 아래 두 제한기의 dict를 한
+# 스레드가 훑는 사이 다른 스레드가 키를 넣으면 "dictionary keys changed
+# during iteration"으로 요청이 500이 됐다(운영 2026-12-03, health-public이
+# 실패해 supervisor의 먹통 판정에 한 번 더 걸림). 각자 락으로 감싼다.
+_login_attempts_lock = threading.Lock()
 IP_WINDOW_SEC = 300
 IP_MAX_ATTEMPTS = 20
 
 
 def _ip_rate_limited(ip):
+    with _login_attempts_lock:
+        return _ip_rate_limited_locked(ip)
+
+
+def _ip_rate_limited_locked(ip):
     now = time.time()
     # Code review pass, finding #2: an IP's own deque emptying out (the loop
     # below) only ever gets noticed if that same IP shows up again later --
@@ -269,11 +280,17 @@ def _ip_rate_limited(ip):
 # peg the collector thread pool that's also serving the real monitoring
 # workload.
 _public_requests_by_ip = defaultdict(deque)
+_public_requests_lock = threading.Lock()
 PUBLIC_IP_WINDOW_SEC = 60
 PUBLIC_IP_MAX_REQUESTS = 120
 
 
 def _public_rate_limited(ip):
+    with _public_requests_lock:
+        return _public_rate_limited_locked(ip)
+
+
+def _public_rate_limited_locked(ip):
     now = time.time()
     stale = [k for k, dq in _public_requests_by_ip.items() if not dq or now - dq[-1] > PUBLIC_IP_WINDOW_SEC]
     for k in stale:
@@ -1058,11 +1075,19 @@ def api_system_health():
 # 레이트리밋을 그대로 적용, collectorLastError.message(예외 텍스트가
 # 어떤 내용을 담고 있을지 확신할 수 없음)는 내려주지 않고 up/down
 # 요약만 노출 -- supervisor가 재시작 여부를 판단하는 데 필요한 전부.
+PUBLIC_HEALTH_COLLECTOR_STALE_SEC = 120
+
+
 @app.get('/api/system/health-public')
 def api_system_health_public():
     if _public_rate_limited(request.remote_addr):
         return jsonify({'error': 'rate_limited'}), 429
-    h = health.get_health()
+    # supervisor는 이 응답이 3번 연속(30초 간격) 비정상이면 백엔드를 강제로
+    # 죽인다. collector 기준을 화면용(30초)과 같게 두면 DB가 잠깐 잠기거나
+    # (새벽 보존 작업 등) PC가 잠시 느려져 수집이 30초만 밀려도 재시작돼,
+    # 재시작으로 풀리지도 않는 일시적 지연에 메모리 상태만 잃었다
+    # (운영 2026-11-22/12-03/12-15). 진짜 교착만 잡도록 여기서만 넉넉하게.
+    h = health.get_health(collector_stale_sec=PUBLIC_HEALTH_COLLECTOR_STALE_SEC)
     # 신규(2026-10-17, "마지막 정상 실행 시각과 작업 지연을 확인한다"):
     # scheduler/alerts도 같이 노출 -- supervisor.ps1의 먹통 감지가 이
     # 둘(배치 작업/알림 엔진)의 교착까지 알아채고 재시작할 수 있도록

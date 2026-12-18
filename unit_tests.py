@@ -2797,6 +2797,165 @@ def test_check_service_ports_end_to_end():
         conn.close()
 
 
+# ======================================================================
+# V. 운영 점검(2026-12-18, "모니터링시스템 전체 확인해서 문제점 있으면
+#    수정해줘")에서 찾은 문제들
+# ======================================================================
+def test_metrics_retention_per_device_commits():
+    # 새벽 보존 작업이 3일 치 raw 전체를 한 트랜잭션으로 처리해 쓰기 잠금을
+    # 15초 넘게 잡던 문제 -- 장비별로 나눠도 집계/삭제 결과가 같은지 확인.
+    test_dir = tempfile.mkdtemp(prefix='infrasight_unittest_ret_')
+    test_db = os.path.join(test_dir, 'test.db')
+    shutil.copy(storage.DB_PATH, test_db)
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = test_db
+    try:
+        storage.init_db()
+        devs = ('unittest_ret_a', 'unittest_ret_b')
+        conn = storage.get_db()
+        for t in ('metrics_raw', 'metrics_5m', 'metrics_1h'):
+            conn.execute(f"DELETE FROM {t} WHERE device_id IN (?,?)", devs)
+        conn.commit()
+        conn.close()
+        now = int(time.time() * 1000)
+        old = ((now - storage.RAW_RETENTION_MS - 2 * storage.ONE_HOUR_MS) // storage.FIVE_MIN_MS) * storage.FIVE_MIN_MS
+        new = (now // storage.FIVE_MIN_MS) * storage.FIVE_MIN_MS
+        rows = []
+        for d in devs:
+            rows += [(d, 'cpu', old + 1000, 10.0), (d, 'cpu', old + 2000, 30.0), (d, 'cpu', new + 1000, 50.0)]
+        storage.record_metrics(rows)
+
+        storage.run_metrics_retention()
+        conn = storage.get_db()
+        for d in devs:
+            raw = [r[0] for r in conn.execute("SELECT ts FROM metrics_raw WHERE device_id=?", (d,))]
+            agg_old = conn.execute("SELECT avg_value, sample_count FROM metrics_5m WHERE device_id=? AND bucket_ts=?",
+                                   (d, old)).fetchone()
+            agg_new = conn.execute("SELECT avg_value FROM metrics_5m WHERE device_id=? AND bucket_ts=?",
+                                   (d, new)).fetchone()
+            check(f'V1 {d}: samples past raw retention are rolled up before being purged',
+                  agg_old is not None and agg_old['avg_value'] == 20.0 and agg_old['sample_count'] == 2,
+                  agg_old and dict(agg_old))
+            check(f'V2 {d}: only the expired raw samples are purged, the recent one stays',
+                  raw == [new + 1000], raw)
+            check(f'V3 {d}: recent bucket is rolled up too', agg_new is not None and agg_new['avg_value'] == 50.0)
+        conn.close()
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def test_public_rate_limiter_is_thread_safe():
+    # 운영 2026-12-03: 여러 waitress 스레드가 동시에 health-public을 부르면
+    # "dictionary keys changed during iteration"으로 500이 났다.
+    import threading
+    from collections import defaultdict, deque
+    orig = server._public_requests_by_ip
+    server._public_requests_by_ip = defaultdict(deque)
+    errors = []
+
+    def worker(n):
+        try:
+            for i in range(300):
+                server._public_rate_limited(f'10.{n}.{i % 250}.{i % 7}')
+        except Exception as e:
+            errors.append(repr(e))
+    try:
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check('V4 public rate limiter survives concurrent calls from many threads', not errors, errors[:3])
+        server._public_requests_by_ip = defaultdict(deque)
+        blocked = [server._public_rate_limited('10.99.99.99') for _ in range(server.PUBLIC_IP_MAX_REQUESTS + 1)]
+        check('V5 the limit itself still applies after the locking change', blocked[-1] is True and not any(blocked[:-1]))
+    finally:
+        server._public_requests_by_ip = orig
+
+
+def test_health_public_tolerates_short_collector_gap():
+    # supervisor가 쓰는 health-public은 수집이 30초만 밀려도(DB 일시 잠금 등)
+    # 먹통으로 판정해 강제 재시작했다 -- 화면용 기준은 그대로 두고
+    # health-public만 넉넉한 기준을 쓰는지 확인.
+    from collector import health
+    orig = health._subsystems
+    health._subsystems = {}
+    try:
+        health.record_tick_success('collector')
+        health._subsystems['collector']['last_ok'] = time.time() - 60
+        health.record_tick_success('scheduler')
+        check('V6 dashboard health still reports a 60s collector gap as down', health.get_health()['collector'] == 'down')
+        h = health.get_health(collector_stale_sec=server.PUBLIC_HEALTH_COLLECTOR_STALE_SEC)
+        check('V7 health-public threshold tolerates a 60s collector gap', h['collector'] == 'up', h['collector'])
+        check('V8 the collector override does not change other subsystems', h['scheduler'] == 'up' and h['alerts'] == 'down', h)
+        health._subsystems['collector']['last_ok'] = time.time() - server.PUBLIC_HEALTH_COLLECTOR_STALE_SEC - 5
+        check('V9 a real hang beyond the health-public threshold is still reported',
+              health.get_health(collector_stale_sec=server.PUBLIC_HEALTH_COLLECTOR_STALE_SEC)['collector'] == 'down')
+    finally:
+        health._subsystems = orig
+
+
+def test_collection_error_incident_closed_after_restart():
+    # 운영 2026-12-15: 수집 오류 장애가 열린 채로 재시작되면, 복구를 기록하는
+    # '_collectorError' 표시가 메모리에서 사라져 장애가 영원히 열려 있었다.
+    from collector import scheduler, ping_collector, state
+    test_dir = tempfile.mkdtemp(prefix='infrasight_unittest_colerr_')
+    test_db = os.path.join(test_dir, 'test.db')
+    shutil.copy(storage.DB_PATH, test_db)
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = test_db
+    dev = 'unittest_colerr_dev'
+    orig_sample_ping = ping_collector.sample_ping
+    try:
+        storage.init_db()
+        now_ms = int(time.time() * 1000)
+        conn = storage.get_db()
+        conn.execute("DELETE FROM devices WHERE id=?", (dev,))
+        conn.execute("DELETE FROM incidents WHERE device_id=?", (dev,))
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,fields,created_at,monitoring_enabled) "
+                     "VALUES (?,'server','ColErrDev','ping','127.0.0.71','{}',?,1)", (dev, now_ms))
+        conn.commit()
+        conn.close()
+        storage.add_incident('crit', 'ColErrDev', '서버', 'ColErrDev 수집 중 오류가 발생했습니다 (database is locked)',
+                             device_id=dev, event_type='COLLECTION_ERROR', _no_alert=True)
+        check('V10 precondition: an open COLLECTION_ERROR incident exists', storage.has_open_incident(dev, 'COLLECTION_ERROR'))
+        with state.LOCK:
+            state.LIVE.pop(dev, None)  # 재시작 직후: 메모리 상태 없음
+        ping_collector.sample_ping = lambda entity, device_row: None
+        scheduler._run_job(dev)
+        check('V11 first successful poll after a restart closes the stale open COLLECTION_ERROR incident',
+              not storage.has_open_incident(dev, 'COLLECTION_ERROR'))
+    finally:
+        ping_collector.sample_ping = orig_sample_ping
+        with state.LOCK:
+            state.LIVE.pop(dev, None)
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def test_config_backup_reports_snmp_unknown_vendor_reason():
+    # SNMP 응답이 없는 장비는 sysDescr가 없어 'generic'으로 떨어지고, 백업이
+    # "generic 벤더는 지원되지 않습니다"라는 엉뚱한 이유로 실패했다.
+    from collector import config_backup, state
+    saved = {}
+    orig_save = storage.save_config_backup
+
+    def fake_save(device_id, **kw):
+        saved.update(kw)
+    dev = {'id': 'unittest_cfg_nosnmp', 'name': 'NoSnmp', 'vendor_profile': 'generic', 'category': 'net',
+           'ip': '127.0.0.72', 'mode': 'snmp'}
+    storage.save_config_backup = fake_save
+    try:
+        with state.LOCK:
+            state.LIVE.pop(dev['id'], None)
+        config_backup.backup_one_device(dev)
+        check('V12 backup failure says the real reason (no SNMP answer -> vendor unknown)',
+              saved.get('success') is False and 'SNMP 응답이 없어' in (saved.get('error') or ''), saved)
+    finally:
+        storage.save_config_backup = orig_save
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -2844,6 +3003,9 @@ def main():
         test_check_service_ports_end_to_end,
         test_scheduler_resolves_vendor_via_sysdescr_when_db_column_is_generic,
         test_check_remote_ports_still_live_probes_other_vendors,
+        test_metrics_retention_per_device_commits, test_public_rate_limiter_is_thread_safe,
+        test_health_public_tolerates_short_collector_gap, test_collection_error_incident_closed_after_restart,
+        test_config_backup_reports_snmp_unknown_vendor_reason,
     ):
         try:
             fn()

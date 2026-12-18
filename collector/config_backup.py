@@ -171,6 +171,13 @@ def backup_one_device(device_row):
     device_id = device_row['id']
     vendor_profile = _resolve_vendor_profile(device_row)
     try:
+        if vendor_profile == 'generic' and not (state.LIVE.get(device_id) or {}).get('sysDescr'):
+            # 벤더를 수동 지정하지 않은 장비는 SNMP sysDescr로 종류를 알아내는데,
+            # SNMP 응답이 없으면 'generic'이 돼 "generic 벤더는 지원되지 않습니다"라는
+            # 엉뚱한 이유로 실패했다(실제 원인은 SNMP 무응답).
+            raise device_control.DeviceControlError(
+                'SNMP 응답이 없어 장비 종류(벤더)를 알 수 없습니다. SNMP 수집이 되게 하거나, '
+                '장비 정보에서 벤더 프로필을 직접 지정하면 백업할 수 있습니다.')
         content = device_control.fetch_running_config(device_row, vendor_profile)
     except device_control.DeviceControlError as e:
         storage.save_config_backup(device_id, success=False, changed=False, content=None, content_hash=None, error=str(e))

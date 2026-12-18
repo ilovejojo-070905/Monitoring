@@ -147,7 +147,7 @@ def _check_disk():
         return 'unknown', None
 
 
-def get_health(stale_after_sec=None):
+def get_health(stale_after_sec=None, collector_stale_sec=None):
     """stale_after_sec: 과거 호출부(서버 시작 초기 등)와의 하위 호환을
     위해 남겨둔 전역 오버라이드 -- 넘기면 모든 틱-기반 서브시스템에
     똑같이 적용되고(과거 동작), 안 넘기면(기본) 서브시스템별
@@ -161,6 +161,8 @@ def get_health(stale_after_sec=None):
         last_ok = entry.get('last_ok')
         last_error = entry.get('last_error')
         threshold = stale_after_sec if stale_after_sec is not None else _DEFAULT_STALE_SEC.get(name, 60)
+        if name == 'collector' and collector_stale_sec is not None:
+            threshold = collector_stale_sec
         up = last_ok is not None and (now - last_ok) <= threshold
         return {
             'status': 'up' if up else 'down',

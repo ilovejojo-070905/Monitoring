@@ -1337,6 +1337,16 @@ def delete_escalation_tier(tier_id):
     conn.close()
 
 
+def has_open_incident(device_id, event_type):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT 1 FROM incidents WHERE device_id=? AND event_type=? AND status='open' LIMIT 1",
+                           (device_id, event_type)).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
 def load_open_incidents():
     conn = get_db()
     rows = conn.execute("SELECT * FROM incidents WHERE status='open'").fetchall()
@@ -2527,17 +2537,18 @@ def record_metrics(rows):
     conn.close()
 
 
-def _aggregate_into(conn, table, bucket_ms):
+def _aggregate_into(conn, table, bucket_ms, device_id=None, metric=None):
+    where = 'WHERE device_id=? AND metric=?' if device_id is not None else ''
     conn.execute(f'''
         INSERT INTO {table}(device_id, metric, bucket_ts, avg_value, min_value, max_value, sample_count)
         SELECT device_id, metric, (ts/{bucket_ms})*{bucket_ms} AS bucket_ts,
                AVG(value), MIN(value), MAX(value), COUNT(*)
-        FROM metrics_raw
+        FROM metrics_raw {where}
         GROUP BY device_id, metric, bucket_ts
         ON CONFLICT(device_id, metric, bucket_ts) DO UPDATE SET
             avg_value=excluded.avg_value, min_value=excluded.min_value,
             max_value=excluded.max_value, sample_count=excluded.sample_count
-    ''')
+    ''', (device_id, metric) if device_id is not None else ())
 
 
 # 4-3: NetFlow/sFlow flow buckets. 14 days at 1-minute resolution is enough
@@ -2825,9 +2836,20 @@ def run_metrics_retention():
     now = int(time.time() * 1000)
     conn = get_db()
     try:
-        _aggregate_into(conn, 'metrics_5m', FIVE_MIN_MS)
-        _aggregate_into(conn, 'metrics_1h', ONE_HOUR_MS)
-        conn.execute('DELETE FROM metrics_raw WHERE ts < ?', (now - RAW_RETENTION_MS,))
+        # 장비·항목별로 따로 커밋한다 -- 예전엔 3일 치 raw 전체(운영 약 80만
+        # 행)를 한 트랜잭션으로 집계/삭제해 쓰기 잠금을 15초 넘게 잡았고,
+        # 그동안 수집 스레드가 "database is locked"로 실패해 매일 03:10에
+        # 수집이 끊기고 supervisor가 백엔드를 강제 재시작하기도 했다
+        # (운영 2026-11-22). 잘게 나누면 트랜잭션마다 짧아 수집 쓰기가
+        # 그 사이사이에 들어갈 수 있다. (device_id, metric, ts) 인덱스를 탄다.
+        series = conn.execute('SELECT DISTINCT device_id, metric FROM metrics_raw').fetchall()
+        raw_cutoff = now - RAW_RETENTION_MS
+        for device_id, metric in series:
+            _aggregate_into(conn, 'metrics_5m', FIVE_MIN_MS, device_id, metric)
+            _aggregate_into(conn, 'metrics_1h', ONE_HOUR_MS, device_id, metric)
+            conn.execute('DELETE FROM metrics_raw WHERE device_id=? AND metric=? AND ts < ?',
+                         (device_id, metric, raw_cutoff))
+            conn.commit()
         conn.execute('DELETE FROM metrics_5m WHERE bucket_ts < ?', (now - FIVE_MIN_RETENTION_MS,))
         conn.execute('DELETE FROM metrics_1h WHERE bucket_ts < ?', (now - ONE_HOUR_RETENTION_MS,))
         conn.commit()

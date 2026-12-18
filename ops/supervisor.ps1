@@ -166,7 +166,9 @@ function Get-LockOwner {
 }
 
 if (-not (Try-AcquireLock)) {
-    Write-Log 'INFO' "이미 실행 중인 supervisor를 발견해 이번 실행은 종료합니다 (중복 실행 방지)."
+    # 작업 스케줄러가 1분마다 이 스크립트를 다시 띄우므로(꺼졌을 때 되살리는
+    # 용도) 이미 실행 중이면 조용히 끝낸다 -- 예전엔 매분 한 줄씩 남겨
+    # supervisor.log가 정작 중요한 경고를 찾기 어려울 만큼 불어났다.
     exit 0
 }
 Remove-Item $StopMarker -ErrorAction SilentlyContinue
