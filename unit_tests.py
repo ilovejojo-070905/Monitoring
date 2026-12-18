@@ -3665,6 +3665,61 @@ def test_pc_groups():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_agent_tray():
+    """서버 에이전트 상태 아이콘: 상태 판정/메뉴 내용/status.json 기록 -- 에이전트 동작과 분리."""
+    import agent_tray
+    now = 1_800_000_000.0
+    base = {'server': 'http://192.168.30.36:5057', 'version': '1.7.0', 'hostname': 'SRV1', 'lastOkAt': now - 3,
+            'updatedAt': now - 2, 'cpu': 10, 'mem': 50, 'disk': 60, 'disks': [{'mount': 'C:\\', 'usedPct': 60, 'freeGB': 40}]}
+    check('TR1 recent successful report -> ok (green)', agent_tray.tray_state(base, now) == 'ok')
+    check('TR2 CPU/mem/disk >= 90% -> warn (yellow)', agent_tray.tray_state(dict(base, mem=93), now) == 'warn')
+    check('TR3 no successful report for over a minute -> crit (connection lost)',
+          agent_tray.tray_state(dict(base, lastOkAt=now - 120), now) == 'crit' and agent_tray.tray_state(dict(base, lastOkAt=None), now) == 'crit')
+    check('TR4 agent stopped writing status (or no file) -> down (grey)',
+          agent_tray.tray_state(dict(base, updatedAt=now - 600), now) == 'down' and agent_tray.tray_state(None, now) == 'down')
+    lines = agent_tray.menu_lines(dict(base, lastError='timed out', lastErrorAt=now - 1, lastOkAt=now - 200), now)
+    check('TR5 menu shows state, target server, last success, current error, usage, disks, version',
+          lines[0].endswith('InfraSight 연결 끊김') and any('192.168.30.36' in l for l in lines) and any('timed out' in l for l in lines)
+          and any('CPU 10%' in l for l in lines) and any('C:' in l and '여유 40GB' in l for l in lines) and any('1.7.0' in l for l in lines), lines)
+    check('TR6 old error hidden once a later report succeeded',
+          not any('오류' in l for l in agent_tray.menu_lines(dict(base, lastError='x', lastErrorAt=now - 100), now)))
+    check('TR7 dashboard link: report port 5057 -> https :8443', agent_tray.dashboard_url('http://192.168.30.36:5057') == 'https://192.168.30.36:8443/'
+          and agent_tray.dashboard_url('') is None)
+    check('TR8 tooltip fits the 127-char tray limit', len(agent_tray.tooltip(dict(base, hostname='x' * 300), now)) <= 127)
+    dib = agent_tray.icon_dib('ok')
+    check('TR9 icon image is a 32x32 32-bit DIB with mask', len(dib) == 40 + 32 * 32 * 4 + 4 * 32 and dib[:4] == (40).to_bytes(4, 'little'))
+    # 에이전트 쪽: status.json 기록 (몇 초에 한 번, 실패해도 예외 없음)
+    d = tempfile.mkdtemp(prefix='infrasight_tray_')
+    orig_dir, orig_last = agent._agent_install_dir, agent._STATUS_LAST_WRITE
+    agent._agent_install_dir = lambda: d
+    agent._STATUS_LAST_WRITE = 0.0
+    try:
+        st = agent.status_from_payload({'server': 's'}, {'cpu': 5, 'mem': 6, 'disk': 7, 'disks': [{'mount': 'C:\\', 'total': 100, 'used': 30, 'pct': 30}]})
+        check('TR10 report reduced to what the icon shows (free GB computed)', st['disks'][0] == {'mount': 'C:\\', 'usedPct': 30, 'freeGB': 70}, st)
+        w1 = agent.write_local_status(st, now=1000.0)
+        w2 = agent.write_local_status(st, now=1002.0)
+        w3 = agent.write_local_status(st, now=1006.0)
+        saved = json.load(open(agent.local_status_path(), encoding='utf-8'))
+        check('TR11 status.json written at most every 5 s, with updatedAt', (w1, w2, w3) == (True, False, True) and saved['updatedAt'] == 1006.0)
+        check('TR12 status from a failed sample (no payload) keeps previous values', agent.status_from_payload({'cpu': 1}, None) == {'cpu': 1})
+        agent._agent_install_dir = lambda: os.path.join(d, 'no\0such')
+        agent._STATUS_LAST_WRITE = 0.0
+        check('TR13 unwritable status path never raises', agent.write_local_status({'a': 1}) is False)
+    finally:
+        agent._agent_install_dir, agent._STATUS_LAST_WRITE = orig_dir, orig_last
+        shutil.rmtree(d, ignore_errors=True)
+    check('TR14 tray copy has its own exe name -- not counted as a running agent (duplicate check is by InfraSightAgent.exe)',
+          agent.TRAY_EXE_NAME.lower() != 'infrasightagent.exe')
+    orig_mode = agent.AGENT_MODE
+    try:
+        agent.AGENT_MODE = 'pc'
+        check('TR15 PC mode installs no tray (decided separately for 500 user PCs)', agent.install_tray() is False)
+    finally:
+        agent.AGENT_MODE = orig_mode
+    r = __import__('subprocess').run([sys.executable, 'agent.py', '--help'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    check('TR16 --tray option exists', '--tray' in r.stdout)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3728,6 +3783,7 @@ def main():
         test_pc_agent_silent_install,
         test_pc_agent_version_persisted_immediately,
         test_pc_groups,
+        test_agent_tray,
     ):
         try:
             fn()

@@ -2,8 +2,8 @@
 # 백신 휴리스틱 오탐이 줄어든다(2026-12-10). 에이전트 버전을 올리면 여기도 같이 올린다.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 6, 0, 0),
-    prodvers=(1, 6, 0, 0),
+    filevers=(1, 7, 0, 0),
+    prodvers=(1, 7, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
       StringTable('041204B0', [
         StringStruct('CompanyName', 'InfraSight'),
         StringStruct('FileDescription', 'InfraSight Monitoring Agent'),
-        StringStruct('FileVersion', '1.6.0'),
+        StringStruct('FileVersion', '1.7.0'),
         StringStruct('InternalName', 'InfraSightAgent'),
         StringStruct('LegalCopyright', 'InfraSight'),
         StringStruct('OriginalFilename', 'InfraSightAgent.exe'),
         StringStruct('ProductName', 'InfraSight'),
-        StringStruct('ProductVersion', '1.6.0')
+        StringStruct('ProductVersion', '1.7.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [1042, 1200])])

@@ -59,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.6.0'
+AGENT_VERSION = '1.7.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -528,6 +528,12 @@ def _remove_startup_folder_entries():
 
 
 def install_startup(allow_elevate=False):
+    _install_startup_core(allow_elevate)
+    if IS_WINDOWS:
+        install_tray()   # 서버 모드 상태 아이콘 (실패해도 자동 시작/모니터링에는 영향 없음)
+
+
+def _install_startup_core(allow_elevate=False):
     if not IS_WINDOWS:
         install_startup_linux()
         return
@@ -586,10 +592,159 @@ def install_startup(allow_elevate=False):
         print('[agent] 자동 시작 등록 실패:', e)
 
 
+# ---------------------------------------------------------------------------
+# 상태 아이콘 (작업 표시줄 알림 영역, 1.7.0 -- 2026-12-18, 서버 모드)
+# 에이전트는 status.json에 자기 상태(InfraSight 연결, CPU/메모리/디스크)를 몇 초마다 남기기만 하고,
+# 아이콘은 같은 exe의 복사본(InfraSightTray.exe --tray, agent_tray.py)이 로그인한 화면에서 따로 띄운다.
+# 이름이 다른 별도 파일이라 에이전트의 중복 실행 검사/자동 업데이트 교체/종료 대상에 걸리지 않고,
+# 아이콘 쪽 실패는 전부 삼켜서 에이전트 보고에는 절대 영향을 주지 않는다.
+TRAY_TASK_NAME = 'InfraSight Agent Tray'
+TRAY_EXE_NAME = 'InfraSightTray.exe'
+_STATUS_LAST_WRITE = 0.0
+_REGISTER_TRAY_TASK_PS = (
+    "$ErrorActionPreference='Stop'; "
+    "$a=New-ScheduledTaskAction -Execute 'wscript.exe' -Argument {arg} -WorkingDirectory {dir}; "
+    "$t=New-ScheduledTaskTrigger -AtLogOn -User {user}; "
+    "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+    "-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
+    "$p=New-ScheduledTaskPrincipal -UserId {user} -LogonType Interactive -RunLevel Limited; "
+    "Register-ScheduledTask -TaskName {name} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null")
+
+
+def local_status_path():
+    return os.path.join(_agent_install_dir(), 'status.json')
+
+
+def tray_exe_path():
+    return os.path.join(_agent_install_dir(), TRAY_EXE_NAME)
+
+
+def tray_vbs_path():
+    return os.path.join(_agent_install_dir(), 'InfraSightTray.vbs')
+
+
+def write_local_status(data, min_interval=5.0, now=None):
+    """아이콘이 읽을 status.json을 남긴다 (min_interval초에 한 번). 실패해도 조용히 넘어간다."""
+    global _STATUS_LAST_WRITE
+    now = time.time() if now is None else now
+    if now - _STATUS_LAST_WRITE < min_interval:
+        return False
+    try:
+        path = local_status_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(dict(data, updatedAt=now), f, ensure_ascii=False)
+        os.replace(tmp, path)
+        _STATUS_LAST_WRITE = now
+        return True
+    except Exception:
+        return False
+
+
+def status_from_payload(status, payload):
+    """보고 내용에서 아이콘에 보일 값만 추린다."""
+    if not isinstance(payload, dict):
+        return status
+    disks = []
+    for d in (payload.get('disks') or [])[:6]:
+        try:
+            disks.append({'mount': d.get('mount'), 'usedPct': d.get('pct'),
+                          'freeGB': round((d.get('total') or 0) - (d.get('used') or 0), 1)})
+        except Exception:
+            pass
+    status.update(cpu=payload.get('cpu'), mem=payload.get('mem'), disk=payload.get('disk'), disks=disks)
+    return status
+
+
+def _tray_processes():
+    found = []
+    for p in psutil.process_iter(['pid', 'name']):
+        try:
+            if (p.info['name'] or '').lower() == TRAY_EXE_NAME.lower():
+                found.append(p)
+        except Exception:
+            pass
+    return found
+
+
+def _stop_tray():
+    for p in _tray_processes():
+        try:
+            p.kill()
+            p.wait(5)
+        except Exception:
+            pass
+
+
+def install_tray():
+    """서버 모드 Windows 설치본: 아이콘 복사본/실행 스크립트/로그인 시 실행 작업을 맞춰 두고, 안 떠 있으면 띄운다.
+    매 시작마다 불려도 이미 맞으면 아무것도 바꾸지 않는다. 어떤 실패도 에이전트 동작에 영향 없음."""
+    if not IS_WINDOWS or not getattr(sys, 'frozen', False) or AGENT_MODE == 'pc':
+        return False
+    try:
+        src = os.path.abspath(sys.executable)
+        dst = tray_exe_path()
+        if os.path.normcase(src) == os.path.normcase(dst):
+            return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        same = os.path.exists(dst) and exe_file_version(dst) == _ver_tuple(AGENT_VERSION) \
+            and os.path.getsize(dst) == os.path.getsize(src)
+        if not same:
+            _stop_tray()
+            shutil.copy2(src, dst)
+        vbs = f'CreateObject("WScript.Shell").Run """{dst}"" --tray", 0, False\r\n'
+        try:
+            with open(tray_vbs_path(), 'r', encoding='utf-8') as f:
+                vbs_same = f.read() == vbs
+        except OSError:
+            vbs_same = False
+        if not vbs_same:
+            with open(tray_vbs_path(), 'w', encoding='utf-8', newline='') as f:
+                f.write(vbs)
+        r = subprocess.run(['schtasks', '/Query', '/TN', TRAY_TASK_NAME, '/XML'], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        raw = r.stdout or b''
+        xml = raw.decode('utf-16', 'replace') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        if r.returncode != 0 or os.path.normcase(tray_vbs_path()) not in os.path.normcase(xml):
+            user = (os.environ.get('USERDOMAIN', '') + '\\' + os.environ.get('USERNAME', '')) if os.environ.get('USERDOMAIN') \
+                else os.environ.get('USERNAME', '')
+            cmd = _REGISTER_TRAY_TASK_PS.format(arg=_ps_literal(f'"{tray_vbs_path()}"'), dir=_ps_literal(os.path.dirname(dst)),
+                                                user=_ps_literal(user), name=_ps_literal(TRAY_TASK_NAME))
+            subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        if not _tray_processes():
+            # 로그인해 있으면 그 화면에 바로 뜬다 (로그인 안 했으면 아무 일 없음 -- 다음 로그인 때 뜸)
+            subprocess.run(['schtasks', '/Run', '/TN', TRAY_TASK_NAME], capture_output=True, timeout=30,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        return True
+    except Exception as e:
+        print('[agent] 상태 아이콘 설정 실패 (모니터링에는 영향 없음):', e)
+        return False
+
+
+def uninstall_tray():
+    if not IS_WINDOWS:
+        return
+    _stop_tray()
+    try:
+        subprocess.run(['schtasks', '/Delete', '/TN', TRAY_TASK_NAME, '/F'], capture_output=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        pass
+    for p in (tray_vbs_path(), tray_exe_path()):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
 def uninstall_startup():
     if not IS_WINDOWS:
         uninstall_startup_linux()
         return
+    uninstall_tray()
     # 로그인 없이 실행되는 예약 작업이 있으면 그것도 지운다(관리자 권한 필요 -- UAC).
     # 이 작업으로 떠 있는 에이전트는 다른 로그온 세션이라 일반 권한으로는 못 끄므로
     # 같은 관리자 단계에서 같이 종료한다.
@@ -1106,7 +1261,10 @@ def run(server, token, interval):
     time.sleep(1)
 
     global _LAST_ERROR
+    status = {'mode': 'server', 'server': server, 'version': AGENT_VERSION, 'hostname': platform.node(),
+              'pid': os.getpid(), 'startedAt': time.time(), 'lastOkAt': None, 'lastError': None, 'lastErrorAt': None}
     while True:
+        payload = None
         try:
             payload, last_net, last_net_t, last_nics, last_disk_io = sample(last_net, last_net_t, last_nics, last_disk_io)
             payload['token'] = token
@@ -1114,9 +1272,15 @@ def run(server, token, interval):
                                           headers={'Content-Type': 'application/json'}, method='POST')
             with urllib.request.urlopen(req, timeout=5) as resp:
                 resp.read()
+            status['lastOkAt'] = time.time()
         except Exception as e:
             print('[agent] report failed:', e)
             _LAST_ERROR = str(e)[:300]
+            status['lastError'], status['lastErrorAt'] = str(e)[:200], time.time()
+        try:
+            write_local_status(status_from_payload(status, payload))   # 상태 아이콘용 (실패해도 무시)
+        except Exception:
+            pass
         time.sleep(interval)
 
 
@@ -1876,7 +2040,13 @@ def main():
     ap.add_argument('--silent', action='store_true', help='(PC 설치 파일) 창·질문·관리자 권한 없이 조용히 설치 -- GPO 로그온 스크립트/일괄 배포용, 여러 번 실행해도 안전')
     ap.add_argument('--no-shortcut', action='store_true', help='바탕화면 "InfraSight 네트워크 점검" 바로가기를 만들지 않음')
     ap.add_argument('--after-update', action='store_true', help=argparse.SUPPRESS)
+    ap.add_argument('--tray', action='store_true', help='(설치본이 로그인 때 자동으로 씀) 작업 표시줄 상태 아이콘만 띄움')
     args = ap.parse_args()
+    if args.tray:
+        hide_console_window()
+        import agent_tray
+        agent_tray.run(local_status_path(), _agent_install_dir())
+        return
     global SILENT
     SILENT = args.silent
     if args.silent or args.after_update:
