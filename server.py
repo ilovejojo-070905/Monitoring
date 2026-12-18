@@ -3351,6 +3351,8 @@ def api_pc_agent_report():
     offer = pc_agents.update_offer(pc_row['id'], body.get('agentVersion'), _agent_exe_path())
     if offer:
         resp['update'] = offer
+        app_logger.info('PC 에이전트 업데이트 안내: %s(%s) %s -> %s', pc_row.get('hostname'), request.remote_addr,
+                        body.get('agentVersion'), offer['version'])
     return jsonify(resp)
 
 
@@ -3365,6 +3367,7 @@ def api_pc_agent_update_download():
     exe_path = _agent_exe_path()
     if not os.path.exists(exe_path):
         return jsonify({'error': 'no agent build'}), 404
+    app_logger.info('PC 에이전트 업데이트 파일 전송: %s(%s)', pc_row.get('hostname'), request.remote_addr)
     return send_file(exe_path, mimetype='application/octet-stream', as_attachment=True,
                      download_name='InfraSightAgent.exe', max_age=0)
 
