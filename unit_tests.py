@@ -3547,6 +3547,124 @@ def test_pc_agent_version_persisted_immediately():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_pc_groups():
+    """PC 그룹(부서·위치): IP 대역/이름 패턴 자동 배정, 직접 지정 우선, 그룹 알림, 권한."""
+    from collector import pc_groups, pc_agents
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pcgrp_')
+    orig_path = storage.DB_PATH
+    orig_dispatch, orig_group = storage._dispatch_alert, storage._dispatch_group_alert
+    sent, gsent = [], []
+    storage._dispatch_alert = lambda *a, **k: sent.append(a)
+    storage._dispatch_group_alert = lambda g, *a, **k: gsent.append((g, a, k))
+    storage.DB_PATH = os.path.join(test_dir, 'pcgrp.db')
+    pc_groups.invalidate()
+    try:
+        storage.init_db()
+        cols = {r[1] for r in storage.get_db().execute('PRAGMA table_info(pc_agents)')}
+        check('GR1 pc_agents.group_id column exists (migration)', 'group_id' in cols)
+        for bad, why in (({'name': ''}, 'empty name'), ({'name': 'a', 'cidrs': '300.1.1.0/24'}, 'bad cidr'),
+                         ({'name': 'a', 'alertEmails': 'not-an-email'}, 'bad email'), ({'name': 'a', 'hostPatterns': 'a b;c|d'}, 'bad pattern')):
+            try:
+                pc_groups.normalize(bad)
+                ok = False
+            except ValueError:
+                ok = True
+            check(f'GR2 invalid input rejected ({why})', ok)
+        n = pc_groups.normalize({'name': ' 영업팀 ', 'cidrs': '192.168.30.7/24, 192.168.30.0/24', 'hostPatterns': 'SALES-*\nsales-*',
+                                 'alertEmails': 'a@x.com; A@x.com b@y.org'})
+        check('GR3 normalized: trimmed, CIDR host bits cleared + deduped, patterns/emails deduped case-insensitively',
+              n['name'] == '영업팀' and n['cidrs'] == '192.168.30.0/24' and n['host_patterns'] == 'SALES-*'
+              and n['alert_emails'] == 'a@x.com\nb@y.org', n)
+        g_sales = storage.pc_group_save(None, n)
+        g_3f = storage.pc_group_save(None, pc_groups.normalize({'name': '본관 3층', 'cidrs': '10.1.3.0/24', 'hostPatterns': '*-3F-??', 'sort': 5}))
+        pc_groups.invalidate()
+        a = storage.enroll_pc_agent('m-a', 'SALES-01', 'aa:00:00:00:00:01', 'Windows 11', 'tok-a')
+        b = storage.enroll_pc_agent('m-b', 'HR-3F-07', 'aa:00:00:00:00:02', 'Windows 11', 'tok-b')
+        c = storage.enroll_pc_agent('m-c', 'DEV-9', 'aa:00:00:00:00:03', 'Windows 11', 'tok-c')
+        d = storage.enroll_pc_agent('m-d', 'sales-02', 'aa:00:00:00:00:04', 'Windows 11', 'tok-d')
+        items = [{'id': a, 'hostname': 'SALES-01', 'ip': '172.16.0.5'}, {'id': b, 'hostname': 'HR-3F-07', 'ip': '172.16.0.6'},
+                 {'id': c, 'hostname': 'DEV-9', 'ip': '10.1.3.44'}, {'id': d, 'hostname': 'sales-02', 'ip': '10.1.3.45'}]
+        pc_groups.annotate(items)
+        got = {i['hostname']: i['group'] for i in items}
+        check('GR4 auto: name pattern (case-insensitive) and IP range both assign',
+              got == {'SALES-01': '영업팀', 'HR-3F-07': '본관 3층', 'DEV-9': '본관 3층', 'sales-02': '영업팀'}, got)
+        check('GR5 both rules match -> lower sort order wins (sales-02 in 10.1.3.x still 영업팀)', got['sales-02'] == '영업팀')
+        storage.pc_set_group([a], g_3f)
+        storage.pc_set_group([c], 0)
+        pc_groups.annotate(items)
+        got = {i['hostname']: (i['group'], i['groupManual']) for i in items}
+        check('GR6 manual assignment beats rules; 0 = manually no group',
+              got['SALES-01'] == ('본관 3층', True) and got['DEV-9'] == (None, True), got)
+        storage.pc_set_group([a, c], None)
+        pc_groups.annotate(items)
+        check('GR7 null puts PCs back on automatic rules', items[0]['group'] == '영업팀' and items[2]['group'] == '본관 3층' and not items[0]['groupManual'])
+        storage.pc_set_group([b], g_sales)
+        storage.pc_group_delete(g_sales)
+        pc_groups.invalidate()
+        check('GR8 deleting a group returns its manually assigned PCs to auto', storage.load_pc_agent(b)['group_id'] is None)
+        g_sales = storage.pc_group_save(None, n)
+        pc_groups.invalidate()
+        # 알림: 그룹 이름이 앞에 붙고 그룹 담당자 메일로도 나간다
+        storage.add_incident('crit', 'PC 보안', 'SECURITY', 'SALES-01: 백신 꺼짐', device_id='pc:' + a, event_type='PC_SECURITY')
+        check('GR9 PC incident message is prefixed with its group', sent and sent[-1][2] == '[영업팀] SALES-01: 백신 꺼짐', sent[-1:])
+        check('GR10 group recipients get it too', gsent and gsent[-1][0]['emails'] == ['a@x.com', 'b@y.org'], gsent[-1:])
+        storage.add_incident('info', 'PC 보안', 'SECURITY', 'SALES-01: 정상', device_id='pc:' + a, event_type='PC_SECURITY')
+        check('GR11 recovery also goes to the group (forced past severity floor), prefixed once',
+              gsent[-1][2].get('force') is True and sent[-1][2] == '[영업팀] SALES-01: 정상')
+        before = len(gsent)
+        storage.add_incident('crit', 'X', 'DEVICE', 'switch down', device_id='dev-1', event_type='REACHABILITY')
+        check('GR12 non-PC incidents are untouched', len(gsent) == before and sent[-1][2] == 'switch down')
+        # 그룹 메일 기준(주의 이상/위험만) -- 실제 발송 함수
+        storage._dispatch_group_alert = orig_group
+        orig_res, orig_send, orig_rec = storage.resolve_alert_channel, storage.send_via_channel, storage.record_email_alert
+        mails = []
+        storage.resolve_alert_channel = lambda name: ('CH', 'all@x.com', 'warn')
+        storage.send_via_channel = lambda name, ch, dest, sev, src, msg: (mails.append((dest, sev)), (True, None))[1]
+        storage.record_email_alert = lambda *a, **k: None
+        try:
+            storage._dispatch_group_alert({'emails': ['a@x.com', 'b@y.org'], 'minSeverity': 'crit'}, 'warn', 's', 'm')
+            storage._dispatch_group_alert({'emails': ['a@x.com', 'b@y.org'], 'minSeverity': 'crit'}, 'crit', 's', 'm')
+            for _ in range(50):
+                if mails:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.05)
+            check('GR13 group mail honours its own floor and goes only to group addresses', mails == [('a@x.com,b@y.org', 'crit')], mails)
+        finally:
+            storage.resolve_alert_channel, storage.send_via_channel, storage.record_email_alert = orig_res, orig_send, orig_rec
+        # API + 권한
+        storage.create_user('ut_grp_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('ut_grp_op', 'Unittest-Pass-123!', 'OPERATOR')
+        storage.create_user('ut_grp_view', 'Unittest-Pass-123!', 'VIEWER')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        adm = _zt_client('ut_grp_admin', 'ADMIN', '192.168.30.36')
+        r = adm.post('/api/pc-groups', json={'name': '영업팀'}, headers=hdr)
+        check('GR14 duplicate group name -> 400', r.status_code == 400 and '이미' in r.get_json()['error'], r.status_code)
+        r = adm.post('/api/pc-groups', json={'name': '개발팀', 'hostPatterns': 'DEV-*'}, headers=hdr)
+        check('GR15 ADMIN creates a group', r.status_code == 200 and any(g['name'] == '개발팀' for g in r.get_json()['groups']), r.status_code)
+        r = adm.post('/api/pc-groups/preview', json={'cidrs': '10.1.3.0/24'}, headers=hdr)
+        check('GR16 preview counts PCs that the rule would take', r.status_code == 200 and r.get_json()['count'] >= 0, r.get_json())
+        op = _zt_client('ut_grp_op', 'OPERATOR', '192.168.30.36')
+        r = op.post('/api/pc-groups', json={'name': '운영자가 만든'}, headers=hdr)
+        check('GR17 OPERATOR cannot create groups', r.status_code == 403, r.status_code)
+        r = op.post('/api/pc-groups/assign', json={'ids': [c], 'groupId': g_sales}, headers=hdr)
+        check('GR18 OPERATOR assigns PCs', r.status_code == 200 and r.get_json()['count'] == 1 and storage.load_pc_agent(c)['group_id'] == g_sales)
+        r = op.post('/api/pc-groups/assign', json={'ids': [c], 'groupId': 99999}, headers=hdr)
+        check('GR19 unknown group -> 400', r.status_code == 400)
+        vw = _zt_client('ut_grp_view', 'VIEWER', '192.168.30.36')
+        r = vw.get('/api/pc-groups')
+        j = r.get_json()
+        check('GR20 VIEWER sees groups with PC counts', r.status_code == 200 and sum(g['total'] for g in j['groups']) + j['ungrouped']['total'] == 4, j)
+        check('GR21 VIEWER cannot assign', vw.post('/api/pc-groups/assign', json={'ids': [c], 'groupId': None}, headers=hdr).status_code == 403)
+        r = vw.get('/api/pc-security')
+        check('GR22 PC security list carries each PC\'s group', all('group' in p for p in r.get_json()['pcs']))
+    finally:
+        storage._dispatch_alert, storage._dispatch_group_alert = orig_dispatch, orig_group
+        storage.DB_PATH = orig_path
+        pc_groups.invalidate()
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3609,6 +3727,7 @@ def main():
         test_pc_agent_auto_update,
         test_pc_agent_silent_install,
         test_pc_agent_version_persisted_immediately,
+        test_pc_groups,
     ):
         try:
             fn()

@@ -781,6 +781,20 @@ def init_db():
         last_check_at INTEGER
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_agents_ip ON pc_agents(ip)')
+    # PC 그룹(부서·위치, 2026-12-18 -- 500대 규모 운영): IP 대역/PC 이름 패턴으로 자동 배정하고,
+    # 필요하면 PC별로 직접 지정(pc_agents.group_id: NULL=자동, 0=직접 "그룹 없음", >0=직접 지정).
+    # 그룹마다 알림 받을 이메일을 따로 둘 수 있다(전체 알림 채널은 그대로 + 그룹 담당자에게 추가).
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_groups(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        cidrs TEXT NOT NULL DEFAULT '',
+        host_patterns TEXT NOT NULL DEFAULT '',
+        alert_emails TEXT NOT NULL DEFAULT '',
+        alert_min_severity TEXT NOT NULL DEFAULT 'warn',
+        note TEXT NOT NULL DEFAULT '',
+        sort INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER
+    )''')
     # 에이전트별 마지막으로 받아들인 보고 시각 (collector/report_clock.py) -- key는
     # 'dev:<장비 id>' / 'pc:<PC id>'. 시계가 틀린 PC의 보고를 재전송과 구분하는 기준.
     conn.execute('''CREATE TABLE IF NOT EXISTS agent_report_clock(
@@ -924,6 +938,9 @@ def migrate_db():
     existing_access_log = {r['name'] for r in conn.execute('PRAGMA table_info(device_access_log)').fetchall()}
     if 'source_ip' not in existing_access_log:
         conn.execute('ALTER TABLE device_access_log ADD COLUMN source_ip TEXT')
+    existing_pc_agents = {r['name'] for r in conn.execute('PRAGMA table_info(pc_agents)').fetchall()}
+    if existing_pc_agents and 'group_id' not in existing_pc_agents:
+        conn.execute('ALTER TABLE pc_agents ADD COLUMN group_id INTEGER DEFAULT NULL')
     conn.commit()
     conn.close()
 
@@ -1230,6 +1247,16 @@ def add_incident(severity, source, category, message, device_id=None, event_type
     now = int(time.time() * 1000)
     is_new_or_escalated = False
     recovered_something = False
+    # PC 장애에는 그 PC의 그룹(부서·위치)을 앞에 붙이고, 그룹 담당자 이메일로도 보낸다.
+    pc_group = None
+    if device_id and str(device_id).startswith('pc:'):
+        try:
+            from collector import pc_groups
+            pc_group = pc_groups.for_device_id(device_id)
+        except Exception:
+            pc_group = None
+        if pc_group and not str(message).startswith(f"[{pc_group['name']}]"):
+            message = f"[{pc_group['name']}] {message}"
     conn = get_db()
     try:
         if device_id and event_type and severity != 'info':
@@ -1304,8 +1331,33 @@ def add_incident(severity, source, category, message, device_id=None, event_type
     # back here.
     if is_new_or_escalated and not _no_alert and not maintenance:
         _dispatch_alert(severity, source, message)
+        if pc_group:
+            _dispatch_group_alert(pc_group, severity, source, message)
     elif recovered_something and not _no_alert and not maintenance:
         _dispatch_alert(severity, source, message, force=True)
+        if pc_group:
+            _dispatch_group_alert(pc_group, severity, source, message, force=True)
+
+
+def _dispatch_group_alert(group, severity, source, message, force=False):
+    """PC 그룹 담당자 이메일(그룹 설정)로 추가 발송 -- 메일 서버(SMTP)가 설정돼 있어야 한다."""
+    emails = ','.join(group.get('emails') or [])
+    if not emails:
+        return
+    if not force and _SEVERITY_RANK.get(severity, 0) < _SEVERITY_RANK.get(group.get('minSeverity') or 'warn', 2):
+        return
+    resolved = resolve_alert_channel('email')
+    if not resolved:
+        return
+    channel = resolved[0]
+
+    def _send():
+        # 재시도 큐(enqueue_alert_retry)는 쓰지 않는다 -- 큐는 재시도 때 받는 사람을 전체 알림 주소로
+        # 다시 정하므로, 그룹 메일이 실패하면 전체 담당자에게 같은 알림이 한 번 더 가게 된다.
+        ok, err = send_via_channel('email', channel, emails, severity, source, message)
+        record_email_alert(int(time.time() * 1000), severity, source, message, emails,
+                           'success' if ok else 'failed', None if ok else err, 1)
+    threading.Thread(target=_send, daemon=True).start()
 
 
 def ack_incident(incident_id, acknowledged_by=None):
@@ -3893,10 +3945,62 @@ def insert_pc_event(pc_id, ts, type_, summary, detail_json):
 
 def list_pc_agents():
     conn = get_db()
-    rows = conn.execute('SELECT id,machine_id,hostname,mac,ip,os,username,agent_version,enrolled_at,last_seen,last_report,last_check_at '
+    rows = conn.execute('SELECT id,machine_id,hostname,mac,ip,os,username,agent_version,enrolled_at,last_seen,last_report,last_check_at,group_id '
                         'FROM pc_agents ORDER BY lower(hostname)').fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+_PC_GROUP_FIELDS = ('name', 'cidrs', 'host_patterns', 'alert_emails', 'alert_min_severity', 'note', 'sort')
+
+
+def pc_group_list():
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM pc_groups ORDER BY sort, lower(name)').fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def pc_group_save(group_id, fields):
+    """새 그룹(group_id=None)이면 id를 돌려준다. 이름이 겹치면 sqlite3.IntegrityError."""
+    vals = [fields[k] for k in _PC_GROUP_FIELDS]
+    conn = get_db()
+    try:
+        if group_id is None:
+            cur = conn.execute(f"INSERT INTO pc_groups({','.join(_PC_GROUP_FIELDS)},created_at) VALUES ({','.join('?' * len(_PC_GROUP_FIELDS))},?)",
+                               vals + [int(time.time() * 1000)])
+            group_id = cur.lastrowid
+        else:
+            conn.execute(f"UPDATE pc_groups SET {','.join(k + '=?' for k in _PC_GROUP_FIELDS)} WHERE id=?", vals + [group_id])
+        conn.commit()
+    finally:
+        conn.close()
+    return group_id
+
+
+def pc_group_delete(group_id):
+    """그룹을 지우고, 그 그룹에 직접 지정돼 있던 PC는 자동 배정으로 되돌린다."""
+    conn = get_db()
+    cur = conn.execute('DELETE FROM pc_groups WHERE id=?', (group_id,))
+    conn.execute('UPDATE pc_agents SET group_id=NULL WHERE group_id=?', (group_id,))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def pc_set_group(pc_ids, group_id):
+    """group_id: None=자동 배정으로, 0=직접 "그룹 없음", >0=직접 지정. 바뀐 PC 수."""
+    if not pc_ids:
+        return 0
+    conn = get_db()
+    n = 0
+    for i in range(0, len(pc_ids), 500):
+        chunk = pc_ids[i:i + 500]
+        cur = conn.execute(f"UPDATE pc_agents SET group_id=? WHERE id IN ({','.join('?' * len(chunk))})", [group_id] + list(chunk))
+        n += cur.rowcount
+    conn.commit()
+    conn.close()
+    return n
 
 
 def load_pc_agent(pc_id):

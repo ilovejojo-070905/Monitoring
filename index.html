@@ -5810,11 +5810,18 @@ function renderPcSecSkeleton(){
           <button type="button" class="chip-btn" data-f="good">양호</button>
           <button type="button" class="chip-btn" data-f="offline">오프라인</button>
         </div>
+        <select id="pcsec-group" title="부서·위치 그룹으로 거르기" style="max-width:220px"><option value="">전체 그룹</option></select>
         <input type="text" id="pcsec-q" placeholder="PC 이름 / 사용자 / IP / 문제 검색" style="flex:1;min-width:200px;max-width:320px">
         <span id="pcsec-bulk" style="margin-left:auto;display:flex;gap:8px;align-items:center"></span>
       </div>
       <div id="pcsec-list"><div class="empty-note">불러오는 중…</div></div>
       <div id="pcsec-pager" style="display:flex;gap:8px;justify-content:center;align-items:center;margin-top:10px;font-size:12px"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h3>PC 그룹 (부서·위치)</h3><span class="sub">IP 대역이나 PC 이름 패턴으로 자동으로 묶입니다 (PC별 직접 지정이 우선). 그룹마다 알림 받을 이메일을 정하면 그 그룹 PC의 장애가 전체 알림과 함께 담당자에게도 갑니다.</span></div>
+        <button type="button" class="btn primary" id="pcgrp-new" style="margin-left:auto;display:none">그룹 추가</button></div>
+      <div id="pcgrp-form"></div>
+      <div id="pcgrp-list"><div class="empty-note">불러오는 중…</div></div>
     </div>
     <div class="card">
       <div class="card-head"><div><h3>점검 기준</h3><span class="sub">기준을 바꾸면 저장된 점검 결과 전체가 새 기준으로 바로 다시 판정됩니다 (관리자만 변경 가능).</span></div></div>
@@ -5823,9 +5830,12 @@ function renderPcSecSkeleton(){
   $('#pcsec-refresh-btn').addEventListener('click', ()=>{ pcSecLoadedAt = 0; renderPcSec(); });
   $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ pcSecFilter = b.dataset.f; pcSecPage = 0; renderPcSecList(); }));
   $('#pcsec-q').addEventListener('input', e=>{ pcSecQuery = e.target.value.trim().toLowerCase(); pcSecPage = 0; renderPcSecList(); });
+  $('#pcsec-group').addEventListener('change', e=>{ pcSecGroup = e.target.value; pcSecPage = 0; renderPcSecList(); });
+  const nb = $('#pcgrp-new'); if(nb) nb.addEventListener('click', ()=>pcGroupForm(null));
 }
 /* 500대 규모: 문제 항목별 묶음(눌러서 거르기) + 상태 필터 + 검색 + 100대씩 페이지 + 걸러진 PC 일괄 점검 */
-let pcSecFilter = 'all', pcSecQuery = '', pcSecIssue = null, pcSecPage = 0;
+let pcSecFilter = 'all', pcSecQuery = '', pcSecIssue = null, pcSecPage = 0, pcSecGroup = '';
+let PCGROUPS = null;
 const PCSEC_PAGE = 100;
 const PCSEC_ISSUE_LABEL = {'av:crit':'백신 꺼짐', 'fw:crit':'방화벽 꺼짐', 'forbidden:crit':'금지 프로그램', 'avsig:warn':'백신 업데이트 오래됨',
   'fw:warn':'방화벽 일부 꺼짐', 'update:warn':'Windows 업데이트 오래됨', 'os:warn':'지원 종료 OS', 'bitlocker:warn':'BitLocker 미적용'};
@@ -5836,8 +5846,10 @@ function pcSecFiltered(){
     if(pcSecFilter==='offline'){ if(p.online) return false; }
     else if(pcSecFilter!=='all' && p.status!==pcSecFilter) return false;
     if(pcSecIssue && !pcSecIssueKeys(p).includes(pcSecIssue)) return false;
+    if(pcSecGroup === 'none'){ if(p.groupId) return false; }
+    else if(pcSecGroup && String(p.groupId) !== pcSecGroup) return false;
     if(pcSecQuery){
-      const hay = [p.hostname, p.user, p.ip, ...(p.findings||[]).map(f=>f.title+' '+(f.detail||''))].join(' ').toLowerCase();
+      const hay = [p.hostname, p.user, p.ip, p.group, ...(p.findings||[]).map(f=>f.title+' '+(f.detail||''))].join(' ').toLowerCase();
       if(!hay.includes(pcSecQuery)) return false;
     }
     return true;
@@ -5867,6 +5879,7 @@ async function renderPcSec(forcePolicy){
       <div style="font-size:11.5px;color:var(--text-dim)">${label}</div><div style="font-size:24px;font-weight:700;color:${color}">${val||0}</div></div>`;
   $('#pcsec-kpis').innerHTML = kpi('전체 PC', c.total, 'var(--text)') + kpi('양호', c.good, 'var(--good)') +
     kpi('주의', c.warn, 'var(--warn)') + kpi('위험', c.crit, 'var(--crit)') + kpi('미점검', c.unknown, 'var(--text-dim)');
+  await loadPcGroups();
   renderPcSecList();
   // 기준 입력칸은 처음 한 번(또는 저장 직후)만 그린다 -- 1분마다 다시 그리면 입력 중인 내용이 지워진다.
   const pol = $('#pcsec-policy');
@@ -5882,6 +5895,7 @@ function renderPcSecList(){
   const chipLabel = {all:'전체', crit:'위험', warn:'주의', unknown:'미점검', good:'양호', offline:'오프라인'};
   $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>{ b.classList.toggle('active', b.dataset.f===pcSecFilter); b.textContent = `${chipLabel[b.dataset.f]} ${chipCnt[b.dataset.f]||0}`; });
   const canCheck = CURRENT_ROLE==='ADMIN' || CURRENT_ROLE==='OPERATOR';
+  renderPcSecGroupSelect(all);
   const pager = $('#pcsec-pager'), bulk = $('#pcsec-bulk');
   if(!all.length){ el.innerHTML = '<div class="empty-note">등록된 PC 에이전트가 없습니다. PC 찾기 화면에서 에이전트를 설치하세요.</div>'; pager.innerHTML = ''; bulk.innerHTML = ''; return; }
   const pcs = pcSecFiltered();
@@ -5889,7 +5903,18 @@ function renderPcSecList(){
   if(pcSecPage >= pages) pcSecPage = pages - 1;
   const page = pcs.slice(pcSecPage * PCSEC_PAGE, (pcSecPage + 1) * PCSEC_PAGE);
   const onlineIds = pcs.filter(p=>p.online).map(p=>p.id);
-  bulk.innerHTML = canCheck && onlineIds.length ? `<button type="button" class="btn" id="pcsec-bulk-check" title="지금 목록에 걸러진 PC 중 켜져 있는 PC에 점검을 요청합니다">걸러진 PC ${onlineIds.length}대 지금 점검</button><span id="pcsec-bulk-msg" style="font-size:11.5px;color:var(--text-dim)"></span>` : '';
+  const grpOpts = pcGroupOptions();
+  bulk.innerHTML = (canCheck && onlineIds.length ? `<button type="button" class="btn" id="pcsec-bulk-check" title="지금 목록에 걸러진 PC 중 켜져 있는 PC에 점검을 요청합니다">걸러진 PC ${onlineIds.length}대 지금 점검</button>` : '')
+    + (canCheck && pcs.length && grpOpts ? `<select id="pcsec-bulk-grp" title="지금 목록에 걸러진 PC 전체의 그룹을 정합니다"><option value="-">걸러진 ${pcs.length}대 그룹 지정…</option>${grpOpts}</select>` : '')
+    + '<span id="pcsec-bulk-msg" style="font-size:11.5px;color:var(--text-dim)"></span>';
+  const bg = $('#pcsec-bulk-grp');
+  if(bg) bg.addEventListener('change', async ()=>{
+    if(bg.value === '-') return;
+    const label = bg.options[bg.selectedIndex].text;
+    if(!confirm(`걸러진 PC ${pcs.length}대를 "${label}"(으)로 지정할까요?`)){ bg.value = '-'; return; }
+    const res = await pcGroupAssign(pcs.map(p=>p.id), bg.value);
+    $('#pcsec-bulk-msg').textContent = res;
+  });
   const bb = $('#pcsec-bulk-check');
   if(bb) bb.addEventListener('click', async ()=>{
     if(onlineIds.length > 20 && !confirm(`켜져 있는 PC ${onlineIds.length}대에 보안 점검을 요청할까요? (PC마다 1~3분 걸립니다)`)) return;
@@ -5912,7 +5937,7 @@ function renderPcSecList(){
       : `<span style="color:var(--warn)">에이전트 업데이트 필요 (현재 ${escapeHtml(p.agentVersion||'-')}, 1.4.0 이상에서 점검)</span>`;
     const open = pcSecOpen.has(p.id);
     const f = p.facts || {};
-    const detail = open ? `<tr class="pcsec-detail"><td colspan="7" style="background:var(--surface-2);padding:12px 14px">
+    const detail = open ? `<tr class="pcsec-detail"><td colspan="8" style="background:var(--surface-2);padding:12px 14px">
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px 18px;font-size:12px;margin-bottom:10px">
           <div><span style="color:var(--text-dim)">OS</span> ${escapeHtml(f.os||'-')}${f.osSupportEnd?` <span style="color:var(--text-dim)">(지원 종료 ${escapeHtml(f.osSupportEnd)})</span>`:''}</div>
           <div><span style="color:var(--text-dim)">백신</span> ${escapeHtml(f.antivirus||'-')}</div>
@@ -5922,11 +5947,13 @@ function renderPcSecList(){
           <div><span style="color:var(--text-dim)">설치 프로그램</span> ${f.programCount!=null?f.programCount+'개':'-'}</div>
         </div>
         ${(p.findings||[]).length ? (p.findings||[]).map(x=>`<div style="font-size:12px;margin:3px 0"><span class="pill ${x.level==='info'?'neutral':x.level}" style="font-size:10px;padding:1px 7px">${x.level==='crit'?'위험':x.level==='warn'?'주의':'참고'}</span> <b>${escapeHtml(x.title)}</b>${x.detail?` <span style="color:var(--text-dim)">— ${escapeHtml(x.detail)}</span>`:''}</div>`).join('') : '<div style="font-size:12px;color:var(--text-dim)">발견된 문제가 없습니다.</div>'}
+        ${canCheck&&grpOpts?`<div style="margin-top:10px;font-size:12px;display:flex;gap:8px;align-items:center">그룹 <select data-pcsec-grp="${escapeHtml(p.id)}"><option value="auto" ${p.groupManual?'':'selected'}>자동 (IP·이름 규칙${!p.groupManual&&p.group?': '+escapeHtml(p.group):''})</option>${(PCGROUPS&&PCGROUPS.groups||[]).map(g=>`<option value="${g.id}" ${p.groupManual&&p.groupId===g.id?'selected':''}>${escapeHtml(g.name)}</option>`).join('')}<option value="0" ${p.groupManual&&!p.groupId?'selected':''}>그룹 없음</option></select><span class="pcsec-grp-msg" style="color:var(--text-dim)"></span></div>`:''}
         ${canCheck?`<div style="margin-top:10px"><button type="button" class="btn" data-pcsec-check="${escapeHtml(p.id)}">지금 점검</button>${CURRENT_ROLE==='ADMIN'?` <button type="button" class="btn danger" data-pcsec-quarantine="${escapeHtml(p.id)}" title="이 PC가 꽂힌 스위치 포트를 꺼서 네트워크에서 떼어냅니다">격리</button>`:''} <span class="pcsec-check-msg" style="font-size:11.5px;color:var(--text-dim)"></span></div>`:''}
       </td></tr>` : '';
     return `<tr data-pcsec-row="${escapeHtml(p.id)}" style="cursor:pointer">
         <td><span class="pill ${PCSEC_PILL[p.status]||'neutral'}"><span class="dot"></span>${PCSEC_LABEL[p.status]||p.status}</span></td>
         <td><b>${escapeHtml(p.hostname||'-')}</b>${p.online?'':' <span style="font-size:10.5px;color:var(--text-dim)">(꺼짐)</span>'}</td>
+        <td style="font-size:12px">${p.group?escapeHtml(p.group):'<span style="color:var(--text-dim)">-</span>'}${p.groupManual?' <span title="직접 지정" style="font-size:10px;color:var(--text-dim)">(직접)</span>':''}</td>
         <td>${escapeHtml(p.user||'-')}</td>
         <td class="mono">${escapeHtml(p.ip||'-')}</td>
         <td class="mono">${p.score==null?'-':p.score}</td>
@@ -5935,13 +5962,20 @@ function renderPcSecList(){
       </tr>${detail}`;
   }).join('');
   el.innerHTML = `<div class="table-wrap"><table class="data">
-    <thead><tr><th>상태</th><th>PC 이름</th><th>사용자</th><th>IP</th><th>점수</th><th>문제 항목</th><th>점검 시각</th></tr></thead>
+    <thead><tr><th>상태</th><th>PC 이름</th><th>그룹</th><th>사용자</th><th>IP</th><th>점수</th><th>문제 항목</th><th>점검 시각</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
   el.querySelectorAll('[data-pcsec-row]').forEach(tr=>tr.addEventListener('click', ()=>{
     const id = tr.dataset.pcsecRow;
     if(pcSecOpen.has(id)) pcSecOpen.delete(id); else pcSecOpen.add(id);
     renderPcSecList();
   }));
+  el.querySelectorAll('[data-pcsec-grp]').forEach(sel=>{
+    sel.addEventListener('click', ev=>ev.stopPropagation());
+    sel.addEventListener('change', async ()=>{
+      const res = await pcGroupAssign([sel.dataset.pcsecGrp], sel.value);
+      const m = sel.parentElement.querySelector('.pcsec-grp-msg'); if(m) m.textContent = res;
+    });
+  });
   el.querySelectorAll('[data-pcsec-quarantine]').forEach(b=>b.addEventListener('click', async ev=>{
     ev.stopPropagation();
     const msg = b.parentElement.querySelector('.pcsec-check-msg');
@@ -5955,6 +5989,99 @@ function renderPcSecList(){
     const j = await rr.json().catch(()=>({}));
     msg.textContent = rr.ok ? 'PC에 점검을 요청했습니다. 1~3분 뒤 [새로고침]을 누르세요.' : (j.error||'요청 실패');
   }));
+}
+/* ---- PC 그룹 (부서·위치) ---- */
+async function loadPcGroups(){
+  const r = await apiFetch('/api/pc-groups');
+  if(r.ok){ PCGROUPS = await r.json(); renderPcGroupList(); }
+}
+function pcGroupOptions(){
+  const gs = (PCGROUPS && PCGROUPS.groups) || [];
+  if(!gs.length) return '';
+  return '<option value="auto">자동 배정으로 되돌리기 (IP·이름 규칙)</option>' + gs.map(g=>`<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('') + '<option value="0">그룹 없음</option>';
+}
+function renderPcSecGroupSelect(all){
+  const sel = $('#pcsec-group'); if(!sel) return;
+  const gs = (PCGROUPS && PCGROUPS.groups) || [];
+  sel.style.display = gs.length ? '' : 'none';
+  if(!gs.length){ pcSecGroup = ''; return; }
+  const stat = {};
+  all.forEach(p=>{ const k = p.groupId ? String(p.groupId) : 'none'; const s = stat[k] || (stat[k] = {n:0, crit:0, warn:0}); s.n++; if(p.status==='crit') s.crit++; if(p.status==='warn') s.warn++; });
+  const label = (name, s) => `${name} (${(s&&s.n)||0}대${s&&s.crit?` · 위험 ${s.crit}`:''}${s&&s.warn?` · 주의 ${s.warn}`:''})`;
+  if(pcSecGroup && pcSecGroup!=='none' && !gs.some(g=>String(g.id)===pcSecGroup)) pcSecGroup = '';
+  sel.innerHTML = `<option value="">전체 그룹</option>` + gs.map(g=>`<option value="${g.id}">${escapeHtml(label(g.name, stat[String(g.id)]))}</option>`).join('')
+    + `<option value="none">${escapeHtml(label('그룹 없음', stat.none))}</option>`;
+  sel.value = pcSecGroup;
+}
+async function pcGroupAssign(ids, value){
+  const groupId = value === 'auto' ? null : Number(value);
+  const rr = await apiFetch('/api/pc-groups/assign', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids, groupId})});
+  const j = await rr.json().catch(()=>({}));
+  if(!rr.ok) return j.error || '지정 실패';
+  pcSecLoadedAt = 0; await renderPcSec();
+  return `${j.count}대 지정했습니다`;
+}
+function renderPcGroupList(){
+  const el = $('#pcgrp-list'); if(!el || !PCGROUPS) return;
+  const gs = PCGROUPS.groups || [], un = PCGROUPS.ungrouped || {total:0, online:0};
+  const admin = CURRENT_ROLE==='ADMIN';
+  const nb = $('#pcgrp-new'); if(nb) nb.style.display = admin ? '' : 'none';
+  if(!gs.length){ el.innerHTML = `<div class="empty-note">아직 그룹이 없습니다.${admin?' [그룹 추가]로 부서·층별 IP 대역이나 PC 이름 패턴을 정하면 PC가 자동으로 묶입니다.':''}</div>`; return; }
+  const rules = g => [...(g.cidrs||[]).map(c=>`<span class="mono">${escapeHtml(c)}</span>`), ...(g.hostPatterns||[]).map(h=>`<span class="mono">${escapeHtml(h)}</span>`)].join(', ') || '<span style="color:var(--text-dim)">규칙 없음 (직접 지정만)</span>';
+  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>그룹</th><th>자동 배정 규칙 (IP 대역 · PC 이름)</th><th>PC</th><th>알림 이메일</th>${admin?'<th></th>':''}</tr></thead><tbody>
+    ${gs.map(g=>`<tr><td><b>${escapeHtml(g.name)}</b>${g.note?`<div style="font-size:11px;color:var(--text-dim)">${escapeHtml(g.note)}</div>`:''}</td>
+      <td style="font-size:12px">${rules(g)}</td>
+      <td style="font-size:12px;white-space:nowrap">${g.total}대 <span style="color:var(--text-dim)">(켜짐 ${g.online}${g.manual?`, 직접 ${g.manual}`:''})</span></td>
+      <td style="font-size:12px">${(g.alertEmails||[]).length ? (g.alertEmails||[]).map(escapeHtml).join('<br>') + ` <span style="color:var(--text-dim)">(${g.alertMinSeverity==='crit'?'위험만':'주의 이상'})</span>` : '<span style="color:var(--text-dim)">-</span>'}</td>
+      ${admin?`<td style="white-space:nowrap"><button type="button" class="btn" data-pcgrp-edit="${g.id}">수정</button> <button type="button" class="btn danger" data-pcgrp-del="${g.id}">삭제</button></td>`:''}</tr>`).join('')}
+    <tr><td style="color:var(--text-dim)">그룹 없음</td><td></td><td style="font-size:12px">${un.total}대 <span style="color:var(--text-dim)">(켜짐 ${un.online})</span></td><td></td>${admin?'<td></td>':''}</tr>
+    </tbody></table></div>`;
+  el.querySelectorAll('[data-pcgrp-edit]').forEach(b=>b.addEventListener('click', ()=>pcGroupForm(gs.find(g=>g.id===Number(b.dataset.pcgrpEdit)))));
+  el.querySelectorAll('[data-pcgrp-del]').forEach(b=>b.addEventListener('click', async ()=>{
+    const g = gs.find(x=>x.id===Number(b.dataset.pcgrpDel));
+    if(!g || !confirm(`"${g.name}" 그룹을 삭제할까요? PC는 지워지지 않고, 이 그룹에 직접 지정된 PC는 자동 배정으로 돌아갑니다.`)) return;
+    const rr = await apiFetch(`/api/pc-groups/${g.id}`, {method:'DELETE'});
+    if(rr.ok){ PCGROUPS = await rr.json(); $('#pcgrp-form').innerHTML = ''; pcSecLoadedAt = 0; await renderPcSec(); }
+  }));
+}
+function pcGroupForm(g){
+  const box = $('#pcgrp-form'); if(!box) return;
+  g = g || {name:'', cidrs:[], hostPatterns:[], alertEmails:[], alertMinSeverity:'warn', note:'', sort:0};
+  box.innerHTML = `<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;background:var(--surface-2)">
+    <div style="font-weight:600;margin-bottom:8px">${g.id?`"${escapeHtml(g.name)}" 그룹 수정`:'새 그룹'}</div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap">
+      <div class="field" style="width:220px"><label>그룹 이름 (예: 영업팀, 본관 3층)</label><input type="text" id="pcgrp-name" maxlength="40" value="${escapeHtml(g.name)}"></div>
+      <div class="field" style="width:110px"><label>순서 (작을수록 먼저)</label><input type="number" id="pcgrp-sort" value="${g.sort||0}"></div>
+      <div class="field" style="flex:1;min-width:200px"><label>메모</label><input type="text" id="pcgrp-note" maxlength="200" value="${escapeHtml(g.note||'')}"></div>
+    </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px">
+      <div class="field" style="flex:1;min-width:220px"><label>IP 대역 (한 줄에 하나)</label><textarea id="pcgrp-cidrs" rows="3" placeholder="예)&#10;192.168.30.0/24&#10;10.1.3.0/25" style="width:100%;box-sizing:border-box;font-size:12.5px">${escapeHtml((g.cidrs||[]).join('\n'))}</textarea></div>
+      <div class="field" style="flex:1;min-width:220px"><label>PC 이름 패턴 (* = 아무 글자, ? = 한 글자)</label><textarea id="pcgrp-hosts" rows="3" placeholder="예)&#10;SALES-*&#10;*-3F-??" style="width:100%;box-sizing:border-box;font-size:12.5px">${escapeHtml((g.hostPatterns||[]).join('\n'))}</textarea></div>
+      <div class="field" style="flex:1;min-width:220px"><label>알림 받을 이메일 (그룹 담당자, 비워 두면 전체 알림만)</label><textarea id="pcgrp-emails" rows="3" placeholder="예)&#10;sales-it@example.com" style="width:100%;box-sizing:border-box;font-size:12.5px">${escapeHtml((g.alertEmails||[]).join('\n'))}</textarea>
+        <select id="pcgrp-sev" style="margin-top:4px"><option value="warn" ${g.alertMinSeverity!=='crit'?'selected':''}>주의 이상 보냄</option><option value="crit" ${g.alertMinSeverity==='crit'?'selected':''}>위험만 보냄</option></select></div>
+    </div>
+    <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">IP 대역 또는 이름 패턴 중 하나만 맞아도 이 그룹에 들어갑니다. 여러 그룹에 맞으면 순서가 앞인 그룹. 그룹 이메일은 메일 서버(알림 설정 → 이메일)가 설정돼 있어야 나갑니다.</div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+      <button type="button" class="btn primary" id="pcgrp-save">저장</button><button type="button" class="btn" id="pcgrp-preview">맞는 PC 미리보기</button><button type="button" class="btn" id="pcgrp-cancel">취소</button>
+      <span id="pcgrp-msg" style="font-size:12px"></span></div></div>`;
+  const body = () => ({name: $('#pcgrp-name').value, sort: $('#pcgrp-sort').value, note: $('#pcgrp-note').value, cidrs: $('#pcgrp-cidrs').value,
+                       hostPatterns: $('#pcgrp-hosts').value, alertEmails: $('#pcgrp-emails').value, alertMinSeverity: $('#pcgrp-sev').value});
+  const msg = (t, c) => { const m = $('#pcgrp-msg'); m.style.color = c || 'var(--text-dim)'; m.textContent = t; };
+  $('#pcgrp-cancel').addEventListener('click', ()=>{ box.innerHTML = ''; });
+  $('#pcgrp-preview').addEventListener('click', async ()=>{
+    const rr = await apiFetch('/api/pc-groups/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body())});
+    const j = await rr.json().catch(()=>({}));
+    if(!rr.ok) return msg(j.error || '확인 실패', 'var(--crit)');
+    msg(`규칙에 맞는 PC ${j.count}대${j.sample&&j.sample.length?': '+j.sample.join(', ')+(j.count>j.sample.length?' …':''):''} (직접 지정된 PC 제외)`);
+  });
+  $('#pcgrp-save').addEventListener('click', async ()=>{
+    msg('저장 중…');
+    const rr = await apiFetch(g.id ? `/api/pc-groups/${g.id}` : '/api/pc-groups', {method: g.id ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body())});
+    const j = await rr.json().catch(()=>({}));
+    if(!rr.ok) return msg(j.error || '저장 실패', 'var(--crit)');
+    PCGROUPS = j; box.innerHTML = ''; pcSecLoadedAt = 0; await renderPcSec();
+  });
+  box.scrollIntoView({block:'nearest'});
 }
 function renderPcSecPolicy(){
   const el = $('#pcsec-policy');

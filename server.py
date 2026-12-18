@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -45,6 +46,7 @@ from collector import pc_agents
 from collector import pc_security
 from collector import login_watch
 from collector import netsec
+from collector import pc_groups
 from collector import pc_correlate
 from collector import report_clock
 from collector import discovery
@@ -3390,8 +3392,94 @@ def api_pc_agents_auto_update():
 @app.get('/api/pc-agents')
 @require_role('VIEWER')
 def api_pc_agents_list():
-    items = pc_agents.list_summaries()
+    items = pc_groups.annotate(pc_agents.list_summaries())
     return jsonify({'items': items, 'online': sum(1 for i in items if i['online']), 'total': len(items)})
+
+
+# ---- PC 그룹 (부서·위치) -------------------------------------------------------
+@app.get('/api/pc-groups')
+@require_role('VIEWER')
+def api_pc_groups_list():
+    return jsonify(pc_groups.overview(pc_groups.annotate(pc_agents.list_summaries())))
+
+
+@app.post('/api/pc-groups/preview')
+@require_role('ADMIN')
+def api_pc_groups_preview():
+    try:
+        return jsonify(pc_groups.preview(request.get_json(force=True) or {}, pc_groups.annotate(pc_agents.list_summaries())))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+
+
+def _pc_group_save(group_id):
+    try:
+        fields = pc_groups.normalize(request.get_json(force=True) or {})
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if group_id is None and len(storage.pc_group_list()) >= pc_groups.MAX_GROUPS:
+        return jsonify({'error': f'그룹은 {pc_groups.MAX_GROUPS}개까지 만들 수 있습니다'}), 400
+    try:
+        gid = storage.pc_group_save(group_id, fields)
+    except sqlite3.IntegrityError:
+        return jsonify({'error': '같은 이름의 그룹이 이미 있습니다'}), 400
+    pc_groups.invalidate()
+    audit('PC_GROUP_CREATE' if group_id is None else 'PC_GROUP_UPDATE', target=str(gid),
+          details=f"{fields['name']} (IP 대역 {len(fields['cidrs'].split()) if fields['cidrs'] else 0}, "
+                  f"이름 패턴 {len(fields['host_patterns'].split()) if fields['host_patterns'] else 0}, "
+                  f"알림 메일 {len(fields['alert_emails'].split()) if fields['alert_emails'] else 0})")
+    return jsonify(dict(pc_groups.overview(pc_groups.annotate(pc_agents.list_summaries())), savedId=gid))
+
+
+@app.post('/api/pc-groups')
+@require_role('ADMIN')
+def api_pc_groups_create():
+    return _pc_group_save(None)
+
+
+@app.put('/api/pc-groups/<int:group_id>')
+@require_role('ADMIN')
+def api_pc_groups_update(group_id):
+    if not any(g['id'] == group_id for g in storage.pc_group_list()):
+        return jsonify({'error': 'not found'}), 404
+    return _pc_group_save(group_id)
+
+
+@app.delete('/api/pc-groups/<int:group_id>')
+@require_role('ADMIN')
+def api_pc_groups_delete(group_id):
+    g = next((g for g in storage.pc_group_list() if g['id'] == group_id), None)
+    if not g:
+        return jsonify({'error': 'not found'}), 404
+    storage.pc_group_delete(group_id)
+    pc_groups.invalidate()
+    audit('PC_GROUP_DELETE', target=str(group_id), details=g['name'])
+    return jsonify(pc_groups.overview(pc_groups.annotate(pc_agents.list_summaries())))
+
+
+@app.post('/api/pc-groups/assign')
+@require_role('OPERATOR')
+def api_pc_groups_assign():
+    """PC 그룹 직접 지정: groupId 숫자=그 그룹, 0=그룹 없음, null=자동 배정(IP/이름 규칙)으로 되돌림."""
+    body = request.get_json(force=True) or {}
+    ids = body.get('ids')
+    if not isinstance(ids, list) or not ids:
+        return jsonify({'error': '그룹을 정할 PC를 골라주세요'}), 400
+    gid = body.get('groupId')
+    if gid is not None:
+        try:
+            gid = int(gid)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'groupId가 올바르지 않습니다'}), 400
+        if gid != 0 and not any(g['id'] == gid for g in storage.pc_group_list()):
+            return jsonify({'error': '없는 그룹입니다'}), 400
+    known = {p['id'] for p in storage.list_pc_agents()}
+    targets = [str(i) for i in ids[:2000] if str(i) in known]
+    n = storage.pc_set_group(targets, gid)
+    label = '자동 배정' if gid is None else ('그룹 없음' if gid == 0 else
+                                         next(g['name'] for g in storage.pc_group_list() if g['id'] == gid))
+    audit('PC_GROUP_ASSIGN', target=label, details=f'{n}대')
+    return jsonify({'ok': True, 'count': n})
 
 
 @app.get('/api/pc-agents/setup')
@@ -3449,7 +3537,9 @@ def api_pc_agent_request_check_bulk():
 @require_role('VIEWER')
 def api_pc_security_overview():
     """PC 보안 현황 화면: PC별 보안 상태/점수/위반 항목 + 요약."""
-    return jsonify(pc_security.overview())
+    ov = pc_security.overview()
+    pc_groups.annotate(ov['pcs'])
+    return jsonify(ov)
 
 
 @app.put('/api/pc-security/policy')
