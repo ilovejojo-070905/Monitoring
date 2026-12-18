@@ -1136,7 +1136,9 @@ async function apiFetch(url, opts){
   if(r.status === 403){
     try{
       const peek = await r.clone().json();
-      if(peek && peek.error === 'totp_enrollment_required'){
+      // 이미 보안 화면에 있으면(그 화면의 관리자 전용 카드들이 같은 이유로
+      // 막힌 경우) 경고창을 또 띄우지 않는다 -- 카드 안에 사유를 보여준다.
+      if(peek && peek.error === 'totp_enrollment_required' && currentView !== 'security'){
         alert('관리자 계정은 2단계 인증(2FA) 설정이 필요합니다. 보안 화면에서 먼저 설정해주세요.');
         const nav = document.querySelector('[data-view="security"]');
         if(nav) nav.click();
@@ -5594,11 +5596,17 @@ function renderSecurity(){
     renderSecurityPolicy();
   }
 }
+async function totpBlockedNote(r){
+  // 관리자 2FA 의무화로 막힌 응답이면 그 사유 문구를, 아니면 ''.
+  if(r.status !== 403) return '';
+  try{ const j = await r.clone().json(); if(j && j.error === 'totp_enrollment_required') return '관리자 2FA 의무화가 켜져 있습니다. 위 "2단계 인증" 카드에서 2FA를 등록하면 이용할 수 있습니다.'; }catch(e){}
+  return '';
+}
 async function renderSecurityPolicy(){
   const body = $('#policy-body');
   if(!body) return;
   const r = await apiFetch('/api/security/policy');
-  if(!r.ok){ body.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  if(!r.ok){ body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; return; }
   const p = await r.json();
   const noTotp = (p.adminsWithoutTotp||[]);
   body.innerHTML = `
@@ -5637,7 +5645,7 @@ async function renderAuditLog(append){
   if(!body) return;
   const qs = append && auditLogOldestId ? `?beforeId=${auditLogOldestId}` : '';
   const r = await apiFetch(`/api/audit-log${qs}`);
-  if(!r.ok){ if(!append) body.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  if(!r.ok){ if(!append) body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; return; }
   const j = await r.json();
   const entries = j.entries || [];
   if(!append && !entries.length){ body.innerHTML = '<div class="empty-note">기록이 없습니다</div>'; moreBtn.style.display='none'; return; }
