@@ -178,8 +178,8 @@ def validate_service_ports(ports):
     return cleaned
 
 
-_SNMPV3_AUTH_PROTOCOLS = {'MD5', 'SHA'}
-_SNMPV3_PRIV_PROTOCOLS = {'DES', 'AES'}
+_SNMPV3_AUTH_PROTOCOLS = {'MD5', 'SHA', 'SHA224', 'SHA256', 'SHA384', 'SHA512'}
+_SNMPV3_PRIV_PROTOCOLS = {'DES', 'AES', 'AES192', 'AES256'}
 
 
 def validate_snmpv3_params(username, auth_protocol, auth_password, priv_protocol, priv_password,

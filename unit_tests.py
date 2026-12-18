@@ -3275,6 +3275,108 @@ def test_login_watch_alerts():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# Z. 네트워크 보안: 미등록 기기 탐지(D) / 격리(C) / SNMP 보안(E)
+# ======================================================================
+def test_netsec_unknown_devices_quarantine_snmp():
+    from collector import netsec, state as st
+    test_dir = tempfile.mkdtemp(prefix='infrasight_netsec_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'ns.db')
+    orig_server_macs = netsec.server_macs
+    orig_shut, orig_up = server.device_control.shutdown_interface, server.device_control.bring_up_interface
+    live_backup = dict(st.LIVE)
+    netsec.server_macs = lambda: {'00:11:22:33:44:55'}
+    calls = []
+    server.device_control.shutdown_interface = lambda row, prof, ifn: calls.append(('shut', row['id'], ifn)) or 'ok'
+    server.device_control.bring_up_interface = lambda row, prof, ifn: calls.append(('up', row['id'], ifn)) or 'ok'
+    try:
+        storage.init_db()
+        conn = storage.get_db()
+        for did, name, ip in (('sw1', 'SW-1F', '192.168.30.2'), ('sw2', 'SW-CORE', '192.168.30.1')):
+            conn.execute('INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES (?,?,?,?,?,?,?,?)',
+                         (did, 'network', name, 'snmp', ip, None, json.dumps({'snmpVersion': 'v2c'}), 0))
+        conn.execute("INSERT INTO pc_agents(id,hostname,mac,ip) VALUES ('pc1','SOODOGYUN','AA-AA-AA-00-00-01','192.168.30.15')")
+        conn.commit(); conn.close()
+        st.LIVE['sw1'] = {'name': 'SW-1F', 'interfaces': [{'idx': '5', 'name': '1/1/5'}, {'idx': '6', 'name': '1/1/6'}, {'idx': '49', 'name': '1/1/49'}]}
+        st.LIVE['sw2'] = {'name': 'SW-CORE', 'interfaces': [{'idx': '1', 'name': 'Gi1/0/1'}]}
+        t0 = int(time.time() * 1000)
+        e = lambda mac, idx, name: {'mac': mac, 'ifIndex': idx, 'ifName': name, 'vlanId': 30}
+        fresh = netsec.observe('sw1', [e('ba:bb:bb:00:00:01', '5', '1/1/5')], now_ms=t0)
+        check('Z1 first MAC-table snapshot starts the learning window and auto-approves what it sees',
+              fresh == [] and storage.nac_get('ba:bb:bb:00:00:01')['status'] == 'approved' and netsec.learning_state(t0)['learning'])
+        after = t0 + 25 * 3600 * 1000
+        fresh = netsec.observe('sw1', [e('ba:bb:bb:00:00:01', '5', '1/1/5'), e('cc:cc:cc:00:00:09', '6', '1/1/6'),
+                                       e('aa:aa:aa:00:00:01', '6', '1/1/6'), e('01:00:5e:00:00:fb', '6', '1/1/6')], now_ms=after)
+        check('Z2 after learning, an unknown MAC is flagged "new"', fresh == ['cc:cc:cc:00:00:09'], fresh)
+        check('Z3 a PC-agent MAC is auto-approved, multicast is ignored',
+              storage.nac_get('aa:aa:aa:00:00:01')['status'] == 'approved' and storage.nac_get('01:00:5e:00:00:fb') is None)
+        check('Z4 new device opens a SECURITY incident', storage.has_open_incident('mac:cc:cc:cc:00:00:09', netsec.EVT_UNKNOWN))
+        netsec.observe('sw2', [e('cc:cc:cc:00:00:%02x' % i, '1', 'Gi1/0/1') for i in range(10, 17)], now_ms=after)
+        conn = storage.get_db()
+        summary = conn.execute("SELECT COUNT(*) FROM incidents WHERE message LIKE '%미등록 기기 7대%'").fetchone()[0]
+        conn.close()
+        check('Z5 more than 5 new devices at once -> one summary alert, not a flood', summary == 1, summary)
+        netsec.observe('sw2', [e('cc:cc:cc:00:00:09', '1', 'Gi1/0/1')] + [e('cc:cc:cc:00:00:%02x' % i, '1', 'Gi1/0/1') for i in range(10, 17)], now_ms=after)
+        check('Z6 location stays on the access port (fewer MACs), not the core uplink',
+              storage.nac_get('cc:cc:cc:00:00:09')['device_id'] == 'sw1')
+        netsec.approve('cc:cc:cc:00:00:10', 'admin', '회의실 프린터')
+        check('Z7 approving closes its incident and keeps the note',
+              storage.nac_get('cc:cc:cc:00:00:10')['status'] == 'approved' and storage.nac_get('cc:cc:cc:00:00:10')['note'] == '회의실 프린터')
+        # mac_table 실제 저장(격리 위치 찾기용)
+        storage.replace_mac_table('sw1', [e('cc:cc:cc:00:00:09', '6', '1/1/6')] + [e('de:dd:dd:00:00:%02x' % i, '49', '1/1/49') for i in range(8)])
+        plan = netsec.quarantine_plan('CC-CC-CC-00-00-09')
+        check('Z8 quarantine plan finds the access switch port', plan['deviceId'] == 'sw1' and plan['ifName'] == '1/1/6', plan)
+        try:
+            netsec.quarantine_plan('de:dd:dd:00:00:01'); check('Z9 port shared by 8 devices is refused', False)
+        except netsec.QuarantineError as ex:
+            check('Z9 port shared by 8 devices is refused', '다른 기기' in str(ex), str(ex))
+        try:
+            netsec.quarantine_plan('00:11:22:33:44:55'); check('Z10 InfraSight server itself is refused', False)
+        except netsec.QuarantineError:
+            check('Z10 InfraSight server itself is refused', True)
+        storage.create_user('unittest_ns_admin', 'Unittest-Pass-123!', 'ADMIN')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        c0 = _zt_client('unittest_ns_admin', 'ADMIN', '192.168.30.36', stepped_up=False)
+        r = c0.post('/api/netsec/quarantine', json={'mac': 'cc:cc:cc:00:00:09'}, headers=hdr)
+        check('Z11 quarantine requires re-confirmation (step-up)', r.status_code == 403 and r.get_json().get('stepUp') and not calls, r.get_json())
+        c = _zt_client('unittest_ns_admin', 'ADMIN', '192.168.30.36')
+        r = c.post('/api/netsec/quarantine', json={'mac': 'cc:cc:cc:00:00:09', 'reason': '악성코드 의심'}, headers=hdr)
+        q = storage.quarantine_active_for(mac='cc:cc:cc:00:00:09')
+        check('Z12 quarantine shuts the port and records it',
+              r.status_code == 200 and calls == [('shut', 'sw1', '1/1/6')] and q and storage.nac_get('cc:cc:cc:00:00:09')['status'] == 'quarantined',
+              (r.status_code, r.get_json(), calls))
+        r = c.post('/api/netsec/quarantine', json={'mac': 'cc:cc:cc:00:00:09'}, headers=hdr)
+        check('Z13 quarantining twice is refused', r.status_code == 400)
+        r = c.post(f"/api/netsec/quarantine/{q['id']}/release", json={'approve': True}, headers=hdr)
+        check('Z14 release brings the port back up and (optionally) approves the device',
+              r.status_code == 200 and calls[-1] == ('up', 'sw1', '1/1/6') and storage.nac_get('cc:cc:cc:00:00:09')['status'] == 'approved'
+              and not storage.quarantine_active_for(mac='cc:cc:cc:00:00:09'), (r.get_json(), calls))
+        r = c.get('/api/netsec/devices')
+        check('Z15 device list API works', r.status_code == 200 and r.get_json()['counts']['new'] >= 1, r.get_json().get('counts'))
+        # E. SNMP 보안
+        check('Z16 v2c with "public" -> crit', netsec.snmp_assess('v2c', 'public', None, None)[0] == 'crit')
+        check('Z17 v2c with a custom community -> warn (still plaintext)', netsec.snmp_assess('v2c', 'X9-secret', None, None)[0] == 'warn')
+        check('Z18 v3 authPriv SHA/AES -> good', netsec.snmp_assess('v3', None, 'SHA', 'AES')[:2] == ('good', 'authPriv'))
+        check('Z19 v3 authNoPriv / DES -> warn', netsec.snmp_assess('v3', None, 'SHA', None)[0] == 'warn'
+              and netsec.snmp_assess('v3', None, 'SHA', 'DES')[0] == 'warn')
+        r = c.get('/api/netsec/snmp')
+        js = r.get_json()
+        check('Z20 SNMP overview lists devices without exposing community strings',
+              r.status_code == 200 and js['counts']['total'] == 2 and 'public' not in json.dumps(js['devices']), js.get('counts'))
+        check('Z21 stronger SNMPv3 algorithms accepted (SHA-256 / AES-256)',
+              validation.validate_snmpv3_params('u', 'SHA256', 'authpass123', 'AES256', 'privpass123') is None
+              and sc.build_auth_data_raw('v3', None, 'u', 'SHA512', 'authpass123', 'AES192', 'privpass123') is not None)
+        check('Z22 every SNMPv3 example vendor key is a real profile name',
+              all(k in sp.PROFILES for k in netsec.V3_EXAMPLES), [k for k in netsec.V3_EXAMPLES if k not in sp.PROFILES])
+    finally:
+        netsec.server_macs = orig_server_macs
+        server.device_control.shutdown_interface, server.device_control.bring_up_interface = orig_shut, orig_up
+        st.LIVE.clear(); st.LIVE.update(live_backup)
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3332,6 +3434,7 @@ def main():
         test_agent_version_file_matches_agent_version,
         test_step_up_reconfirmation_for_sensitive_actions,
         test_login_watch_alerts,
+        test_netsec_unknown_devices_quarantine_snmp,
     ):
         try:
             fn()

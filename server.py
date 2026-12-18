@@ -44,6 +44,7 @@ from collector import pc_locator
 from collector import pc_agents
 from collector import pc_security
 from collector import login_watch
+from collector import netsec
 from collector import pc_correlate
 from collector import report_clock
 from collector import discovery
@@ -3414,6 +3415,149 @@ def api_pc_security_set_policy():
     audit('PC_SECURITY_POLICY_CHANGED', details=_diff_str(flat(before), flat(policy), keys) or '변경 없음')
     pc_security.reassess_all()
     return jsonify({'ok': True, 'policy': policy})
+
+
+# ---- 네트워크 보안 (제로 트러스트 C/D/E, 2026-12-18) ----
+@app.get('/api/netsec/devices')
+@require_role('VIEWER')
+def api_netsec_devices():
+    return jsonify(netsec.list_devices())
+
+
+@app.post('/api/netsec/devices/<mac>/approve')
+@require_role('OPERATOR')
+def api_netsec_approve(mac):
+    body = request.get_json(silent=True) or {}
+    try:
+        m = netsec.approve(mac, _current_username(), body.get('note'))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except LookupError as e:
+        return jsonify({'error': str(e)}), 404
+    audit('NAC_DEVICE_APPROVED', target=m, details=(body.get('note') or '')[:200] or None)
+    return jsonify({'ok': True})
+
+
+@app.post('/api/netsec/devices/approve-all')
+@require_role('ADMIN')
+@require_step_up
+def api_netsec_approve_all():
+    macs = netsec.approve_all_new(_current_username())
+    audit('NAC_DEVICE_APPROVED_ALL', details=f'{len(macs)}대')
+    return jsonify({'ok': True, 'count': len(macs)})
+
+
+@app.delete('/api/netsec/devices/<mac>')
+@require_role('ADMIN')
+def api_netsec_forget(mac):
+    try:
+        ok = netsec.forget(mac)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not ok:
+        return jsonify({'error': 'not found'}), 404
+    audit('NAC_DEVICE_FORGOTTEN', target=mac)
+    return jsonify({'ok': True})
+
+
+@app.put('/api/netsec/settings')
+@require_role('ADMIN')
+@require_step_up
+def api_netsec_settings():
+    body = request.get_json(force=True) or {}
+    before = netsec.get_settings()
+    try:
+        after = netsec.normalize_settings(body, before)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    netsec.set_settings(after)
+    if body.get('restartLearning'):
+        after = netsec.restart_learning()
+    keys = ('enabled', 'alert', 'learnHours')
+    audit('NAC_SETTINGS_CHANGED', details=(_diff_str(before, after, keys) or '변경 없음') +
+          (' / 학습 기간 다시 시작' if body.get('restartLearning') else ''))
+    return jsonify({'ok': True, 'settings': after, **netsec.learning_state()})
+
+
+def _quarantine_target_mac(body):
+    if body.get('pcId'):
+        pc = storage.load_pc_agent(str(body['pcId']))
+        if not pc or not pc.get('mac'):
+            raise netsec.QuarantineError('이 PC의 MAC 주소를 모릅니다 (PC 에이전트가 MAC을 보고한 적 없음)')
+        return pc['mac']
+    return body.get('mac') or ''
+
+
+@app.get('/api/netsec/quarantine')
+@require_role('VIEWER')
+def api_netsec_quarantine_list():
+    return jsonify({'items': netsec.quarantine_list()})
+
+
+@app.post('/api/netsec/quarantine/preview')
+@require_role('ADMIN')
+def api_netsec_quarantine_preview():
+    body = request.get_json(force=True) or {}
+    try:
+        plan = netsec.quarantine_plan(_quarantine_target_mac(body))
+    except netsec.QuarantineError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify(plan)
+
+
+@app.post('/api/netsec/quarantine')
+@require_role('ADMIN')
+@require_step_up
+def api_netsec_quarantine():
+    """기기가 꽂힌 스위치 포트를 꺼서 네트워크에서 떼어낸다 (장비 화면의 포트 차단과 같은 경로)."""
+    body = request.get_json(force=True) or {}
+    reason = str(body.get('reason') or '').strip()[:200]
+    try:
+        plan = netsec.quarantine_plan(_quarantine_target_mac(body))
+    except netsec.QuarantineError as e:
+        return jsonify({'error': str(e)}), 400
+    device_row = storage.load_device(plan['deviceId'])
+    if not device_row:
+        return jsonify({'error': '스위치를 찾지 못했습니다'}), 404
+    try:
+        device_control.shutdown_interface(device_row, _control_profile_name(device_row), plan['ifName'])
+    except device_control.DeviceControlError as e:
+        audit('QUARANTINE_FAILED', target=plan['mac'], details=f"{plan['deviceName']} {plan['ifName']}: {e}")
+        return jsonify({'error': f'포트를 끄지 못했습니다: {e}'}), 400
+    _patch_interface_admin_status(plan['deviceId'], plan['ifName'], admin_up=False)
+    _force_extended_repoll(plan['deviceId'])
+    qid = netsec.record_quarantine(plan, reason, _current_username())
+    audit('QUARANTINE', target=plan['mac'], details=f"{plan['deviceName']} {plan['ifName']}" + (f' / {reason}' if reason else ''))
+    return jsonify({'ok': True, 'id': qid, **plan})
+
+
+@app.post('/api/netsec/quarantine/<int:qid>/release')
+@require_role('ADMIN')
+@require_step_up
+def api_netsec_quarantine_release(qid):
+    body = request.get_json(silent=True) or {}
+    q = storage.quarantine_get(qid)
+    if not q or q['status'] != 'active':
+        return jsonify({'error': '격리 중인 항목이 아닙니다'}), 404
+    device_row = storage.load_device(q['device_id'])
+    if device_row:
+        try:
+            device_control.bring_up_interface(device_row, _control_profile_name(device_row), q['if_name'])
+        except device_control.DeviceControlError as e:
+            audit('QUARANTINE_RELEASE_FAILED', target=q['mac'], details=f"{q['if_name']}: {e}")
+            return jsonify({'error': f'포트를 다시 켜지 못했습니다: {e}'}), 400
+        _patch_interface_admin_status(q['device_id'], q['if_name'], admin_up=True)
+        _force_extended_repoll(q['device_id'])
+    netsec.record_release(q, _current_username(), approve_after=bool(body.get('approve')))
+    audit('QUARANTINE_RELEASED', target=q['mac'], details=f"{q['if_name']}" + (' / 허용 목록에 추가' if body.get('approve') else '')
+          + ('' if device_row else ' / 스위치가 삭제돼 기록만 해제'))
+    return jsonify({'ok': True})
+
+
+@app.get('/api/netsec/snmp')
+@require_role('VIEWER')
+def api_netsec_snmp():
+    return jsonify(netsec.snmp_overview())
 
 
 @app.delete('/api/pc-agents/<pc_id>')

@@ -27,6 +27,8 @@ try:
         ObjectType, ObjectIdentity, get_cmd, bulk_walk_cmd,
         usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
         usmDESPrivProtocol, usmAesCfb128Protocol, usmNoAuthProtocol, usmNoPrivProtocol,
+        usmHMAC128SHA224AuthProtocol, usmHMAC192SHA256AuthProtocol, usmHMAC256SHA384AuthProtocol,
+        usmHMAC384SHA512AuthProtocol, usmAesCfb192Protocol, usmAesCfb256Protocol,
     )
     SNMP_AVAILABLE = True
 except Exception:
@@ -255,8 +257,14 @@ PORT_HISTORY_EVERY_SEC = 300
 
 DEFAULT_TIMEOUT_SEC = 1.5
 
-AUTH_PROTOCOLS = {'MD5': usmHMACMD5AuthProtocol, 'SHA': usmHMACSHAAuthProtocol, None: usmNoAuthProtocol} if SNMP_AVAILABLE else {}
-PRIV_PROTOCOLS = {'DES': usmDESPrivProtocol, 'AES': usmAesCfb128Protocol, None: usmNoPrivProtocol} if SNMP_AVAILABLE else {}
+# SHA-2 계열과 AES-192/256 (제로 트러스트 E, 2026-12-18) -- AES192/AES256은 Cisco 등이 쓰는
+# Reeder 키 확장 방식(pysnmp usmAesCfb192/256Protocol).
+AUTH_PROTOCOLS = {'MD5': usmHMACMD5AuthProtocol, 'SHA': usmHMACSHAAuthProtocol,
+                  'SHA224': usmHMAC128SHA224AuthProtocol, 'SHA256': usmHMAC192SHA256AuthProtocol,
+                  'SHA384': usmHMAC256SHA384AuthProtocol, 'SHA512': usmHMAC384SHA512AuthProtocol,
+                  None: usmNoAuthProtocol} if SNMP_AVAILABLE else {}
+PRIV_PROTOCOLS = {'DES': usmDESPrivProtocol, 'AES': usmAesCfb128Protocol, 'AES192': usmAesCfb192Protocol,
+                  'AES256': usmAesCfb256Protocol, None: usmNoPrivProtocol} if SNMP_AVAILABLE else {}
 
 
 def _mp_model(version):
@@ -1192,6 +1200,10 @@ def sample_snmp(entity, device_row):
             storage.replace_mac_table(device_id, result['macTable'])
         except Exception:
             pass
+        else:
+            # 미등록 기기 탐지 (제로 트러스트 D) -- 실패해도 수집에는 영향 없음(observe가 예외를 삼킴)
+            from collector import netsec
+            netsec.observe(device_id, result['macTable'])
     # 빈 결과는 반영하지 않는다 -- 응답 지연으로 walk가 비어 돌아온 경우 멀쩡한
     # ARP를 통째로 지우게 되고, ARP가 정말 0개인 L3 장비는 사실상 없다.
     if result.get('arpTable'):

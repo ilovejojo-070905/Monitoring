@@ -524,6 +524,7 @@
      버튼(.chip-btn.active)에 이어 주 작업 버튼(장비 등록/수정/저장 등
      거의 모든 .btn.primary)도 같은 단색 블루(--chip-active)로 통일. */
   .btn.primary{background:var(--chip-active);border-color:transparent;color:#fff;box-shadow:0 4px 18px var(--chip-active-shadow)}
+  .btn.danger{color:var(--crit);border-color:color-mix(in srgb, var(--crit) 45%, var(--border))}
   .btn.primary:hover{filter:brightness(1.12);box-shadow:0 6px 26px var(--chip-active-shadow);transform:translateY(-1px)}
   .btn:disabled{opacity:.4;cursor:default}
   .remote-list-btn{background:#1e3a66;border-color:#1e3a66;color:#fff}
@@ -646,6 +647,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
       PC 보안 현황 <span class="count" id="nav-count-pcsec">-</span>
     </button>
+    <button class="nav-item" data-view="netsec">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1.5"/></svg>
+      네트워크 보안 <span class="count" id="nav-count-netsec">-</span>
+    </button>
     <button class="nav-item" data-view="facility">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M6 3v18M18 3v18M6 8h4M14 16h4M6 8a2 2 0 0 1 2-2M18 16a2 2 0 0 1-2 2"/></svg>
       전산실 설비 (FMS) <span class="count" id="nav-count-fac">-</span>
@@ -740,6 +745,7 @@
     <!-- ============ PC FINDER (사용자 PC 네트워크 진단, 1단계) ============ -->
     <section class="view" data-view="pcfinder" id="view-pcfinder"></section>
     <section class="view" data-view="pcsecurity" id="view-pcsecurity"></section>
+    <section class="view" data-view="netsec" id="view-netsec"></section>
 
     <!-- ============ FLOW ANALYSIS (NetFlow/sFlow, 4-3) ============ -->
     <section class="view" data-view="flowanalysis" id="view-flowanalysis"></section>
@@ -4276,11 +4282,11 @@ function renderRegisterSkeleton(){
               </div>
             </div>
             <div class="form-grid" id="f-snmp-v3-auth-row" style="margin-top:14px">
-              <div class="field"><label>인증 프로토콜</label><select id="f-snmp-v3-authproto"><option value="SHA">SHA</option><option value="MD5">MD5</option></select></div>
+              <div class="field"><label>인증 프로토콜</label><select id="f-snmp-v3-authproto"><option value="SHA">SHA</option><option value="SHA256">SHA-256</option><option value="SHA384">SHA-384</option><option value="SHA512">SHA-512</option><option value="SHA224">SHA-224</option><option value="MD5">MD5 (약함)</option></select></div>
               <div class="field"><label id="f-snmp-v3-authpw-label">인증 비밀번호 *</label><input type="password" id="f-snmp-v3-authpw" placeholder="8자 이상" autocomplete="new-password"></div>
             </div>
             <div class="form-grid" id="f-snmp-v3-priv-row" style="margin-top:14px">
-              <div class="field"><label>개인정보 보호 프로토콜</label><select id="f-snmp-v3-privproto"><option value="AES">AES</option><option value="DES">DES</option></select></div>
+              <div class="field"><label>개인정보 보호 프로토콜</label><select id="f-snmp-v3-privproto"><option value="AES">AES-128</option><option value="AES192">AES-192</option><option value="AES256">AES-256</option><option value="DES">DES (약함)</option></select></div>
               <div class="field"><label id="f-snmp-v3-privpw-label">암호화 비밀번호 *</label><input type="password" id="f-snmp-v3-privpw" placeholder="8자 이상" autocomplete="new-password"></div>
             </div>
           </div>
@@ -5799,7 +5805,7 @@ function renderPcSecList(){
           <div><span style="color:var(--text-dim)">설치 프로그램</span> ${f.programCount!=null?f.programCount+'개':'-'}</div>
         </div>
         ${(p.findings||[]).length ? (p.findings||[]).map(x=>`<div style="font-size:12px;margin:3px 0"><span class="pill ${x.level==='info'?'neutral':x.level}" style="font-size:10px;padding:1px 7px">${x.level==='crit'?'위험':x.level==='warn'?'주의':'참고'}</span> <b>${escapeHtml(x.title)}</b>${x.detail?` <span style="color:var(--text-dim)">— ${escapeHtml(x.detail)}</span>`:''}</div>`).join('') : '<div style="font-size:12px;color:var(--text-dim)">발견된 문제가 없습니다.</div>'}
-        ${canCheck?`<div style="margin-top:10px"><button type="button" class="btn" data-pcsec-check="${escapeHtml(p.id)}">지금 점검</button> <span class="pcsec-check-msg" style="font-size:11.5px;color:var(--text-dim)"></span></div>`:''}
+        ${canCheck?`<div style="margin-top:10px"><button type="button" class="btn" data-pcsec-check="${escapeHtml(p.id)}">지금 점검</button>${CURRENT_ROLE==='ADMIN'?` <button type="button" class="btn danger" data-pcsec-quarantine="${escapeHtml(p.id)}" title="이 PC가 꽂힌 스위치 포트를 꺼서 네트워크에서 떼어냅니다">격리</button>`:''} <span class="pcsec-check-msg" style="font-size:11.5px;color:var(--text-dim)"></span></div>`:''}
       </td></tr>` : '';
     return `<tr data-pcsec-row="${escapeHtml(p.id)}" style="cursor:pointer">
         <td><span class="pill ${PCSEC_PILL[p.status]||'neutral'}"><span class="dot"></span>${PCSEC_LABEL[p.status]||p.status}</span></td>
@@ -5818,6 +5824,12 @@ function renderPcSecList(){
     const id = tr.dataset.pcsecRow;
     if(pcSecOpen.has(id)) pcSecOpen.delete(id); else pcSecOpen.add(id);
     renderPcSecList();
+  }));
+  el.querySelectorAll('[data-pcsec-quarantine]').forEach(b=>b.addEventListener('click', async ev=>{
+    ev.stopPropagation();
+    const msg = b.parentElement.querySelector('.pcsec-check-msg');
+    const res = await netSecQuarantine({pcId: b.dataset.pcsecQuarantine});
+    if(res) msg.textContent = res;
   }));
   el.querySelectorAll('[data-pcsec-check]').forEach(b=>b.addEventListener('click', async ev=>{
     ev.stopPropagation();
@@ -5855,6 +5867,220 @@ function renderPcSecPolicy(){
       await renderPcSec(true);
       const m2 = $('#pcsec-msg'); if(m2){ m2.style.color = 'var(--good)'; m2.textContent = '저장했습니다 (전체 PC 다시 판정 완료)'; }
     }catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message || '저장 실패'; }
+  });
+}
+
+/* ================= 네트워크 보안 (제로 트러스트 C/D/E) ================= */
+let NETSEC = null, NETSEC_Q = [], NETSEC_SNMP = null, netSecLoadedAt = 0, netSecFilter = 'new', netSecSearch = '';
+const netSecSnmpOpen = new Set();
+const NAC_LABEL = {new:'미등록', approved:'허용', quarantined:'격리 중'};
+const NAC_PILL = {new:'warn', approved:'good', quarantined:'crit'};
+function renderNetSecSkeleton(){
+  $('#view-netsec').innerHTML = `
+    <div class="card">
+      <div class="card-head"><div><h3>요약</h3><span class="sub">스위치 MAC 표(5분마다 SNMP 수집)에 처음 보이는 기기를 기록합니다. 허용하지 않은 기기가 새로 연결되면 이벤트/장애("SECURITY")에 기록되고 알림이 나갑니다.</span></div>
+        <button type="button" class="btn" id="netsec-refresh-btn" style="margin-left:auto">새로고침</button></div>
+      <div id="netsec-kpis" style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px"></div>
+      <div id="netsec-learn" style="margin-top:10px;font-size:12px"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h3>격리</h3><span class="sub">격리하면 그 기기가 꽂힌 스위치 포트를 끕니다(장비 화면의 포트 차단과 같음, 장비에 SSH 계정 필요). 다른 기기도 같이 끊기는 포트(업링크·허브·무선AP 아래)는 격리할 수 없습니다.</span></div></div>
+      <div id="netsec-quarantine"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h3>네트워크에 연결된 기기</h3><span class="sub">PC 에이전트가 설치된 PC, 등록된 장비, InfraSight 서버는 자동 허용됩니다.</span></div>
+        <div id="netsec-bulk" style="margin-left:auto"></div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <div class="chip-row" id="netsec-chips">
+          <button type="button" class="chip-btn" data-f="new">미등록</button>
+          <button type="button" class="chip-btn" data-f="quarantined">격리 중</button>
+          <button type="button" class="chip-btn" data-f="approved">허용</button>
+          <button type="button" class="chip-btn" data-f="all">전체</button>
+        </div>
+        <input type="text" id="netsec-search" placeholder="MAC / IP / PC 이름 / 스위치 검색" style="flex:1;min-width:200px;max-width:340px">
+      </div>
+      <div id="netsec-list"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h3>장비 SNMP 보안</h3><span class="sub">평문 SNMP(v1/v2c)는 community와 수집 데이터가 암호화 없이 오갑니다. 장비에 SNMPv3 사용자를 만든 뒤, 장비 목록 → 편집에서 SNMP 버전을 v3로 바꾸세요. 행을 누르면 벤더별 설정 예시가 보입니다.</span></div></div>
+      <div id="netsec-snmp"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card" id="netsec-settings-card" style="display:none">
+      <div class="card-head"><div><h3>미등록 기기 탐지 설정</h3><span class="sub">관리자만 변경할 수 있습니다.</span></div></div>
+      <div id="netsec-settings"></div>
+    </div>`;
+  $('#netsec-refresh-btn').addEventListener('click', ()=>{ netSecLoadedAt = 0; renderNetSec(); });
+  $('#netsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ netSecFilter = b.dataset.f; renderNetSecList(); }));
+  $('#netsec-search').addEventListener('input', e=>{ netSecSearch = e.target.value.trim().toLowerCase(); renderNetSecList(); });
+}
+async function renderNetSec(force){
+  if(!force && Date.now() - netSecLoadedAt < 30000) return;
+  netSecLoadedAt = Date.now();
+  const [r1, r2, r3] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp')]);
+  if(!r1.ok){ $('#netsec-list').innerHTML = '<div class="empty-note">불러오기 실패</div>'; netSecLoadedAt = 0; return; }
+  NETSEC = await r1.json();
+  NETSEC_Q = r2.ok ? ((await r2.json()).items||[]) : [];
+  NETSEC_SNMP = r3.ok ? await r3.json() : null;
+  const c = NETSEC.counts || {}, sc = (NETSEC_SNMP && NETSEC_SNMP.counts) || {};
+  const nav = $('#nav-count-netsec'); if(nav) nav.textContent = (c.new||0) + (c.quarantined||0) || '0';
+  const kpi = (label, val, color) => `<div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2)">
+      <div style="font-size:11.5px;color:var(--text-dim)">${label}</div><div style="font-size:24px;font-weight:700;color:${color}">${val||0}</div></div>`;
+  $('#netsec-kpis').innerHTML = kpi('미등록 기기', c.new, 'var(--warn)') + kpi('격리 중', c.quarantined, 'var(--crit)') +
+    kpi('허용된 기기', c.approved, 'var(--good)') + kpi('SNMP 위험 장비', sc.crit, 'var(--crit)') + kpi('SNMP 주의 장비', sc.warn, 'var(--warn)');
+  const st = NETSEC.settings || {};
+  $('#netsec-learn').innerHTML = !st.enabled ? '<span style="color:var(--text-dim)">미등록 기기 탐지가 꺼져 있습니다.</span>'
+    : !NETSEC.started ? '<span style="color:var(--text-dim)">아직 스위치 MAC 표가 수집되지 않았습니다. 스위치 SNMP 응답이 들어오면 그때부터 학습 기간이 시작됩니다.</span>'
+    : NETSEC.learning ? `<span class="pill neutral" style="font-size:10.5px">학습 중</span> ${escapeHtml(fmtWhen(NETSEC.learnUntil))}까지 보이는 기기는 기존 기기로 자동 허용합니다. 그 뒤로 새로 보이는 기기부터 "미등록"으로 알립니다.`
+    : '<span class="pill good" style="font-size:10.5px">감시 중</span> 허용 목록에 없는 기기가 새로 보이면 알립니다.';
+  renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp();
+  const card = $('#netsec-settings-card');
+  if(CURRENT_ROLE==='ADMIN'){ card.style.display = ''; if(force || !card.dataset.rendered){ renderNetSecSettings(); card.dataset.rendered = '1'; } }
+}
+function renderNetSecQuarantine(){
+  const el = $('#netsec-quarantine');
+  if(!NETSEC_Q.length){ el.innerHTML = '<div class="empty-note">격리 기록이 없습니다. 아래 기기 목록이나 PC 보안 현황에서 [격리]를 누르면 됩니다.</div>'; return; }
+  const admin = CURRENT_ROLE==='ADMIN';
+  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>기기</th><th>MAC</th><th>스위치 / 포트</th><th>사유</th><th>격리</th><th>해제</th><th></th></tr></thead><tbody>
+    ${NETSEC_Q.map(q=>`<tr>
+      <td><span class="pill ${q.status==='active'?'crit':'neutral'}"><span class="dot"></span>${q.status==='active'?'격리 중':'해제됨'}</span></td>
+      <td><b>${escapeHtml(q.label||'-')}</b></td><td class="mono">${escapeHtml(q.mac)}</td>
+      <td>${escapeHtml(q.deviceName||'-')} <span class="mono">${escapeHtml(q.ifName||'')}</span></td>
+      <td style="font-size:12px">${escapeHtml(q.reason||'-')}</td>
+      <td style="font-size:11px;white-space:nowrap">${escapeHtml(q.createdBy||'-')}<br>${fmtWhen(q.createdAt)}</td>
+      <td style="font-size:11px;white-space:nowrap">${q.releasedAt?escapeHtml(q.releasedBy||'-')+'<br>'+fmtWhen(q.releasedAt):'-'}</td>
+      <td style="white-space:nowrap">${admin && q.status==='active'?`<button type="button" class="btn" data-q-release="${q.id}">해제</button> <button type="button" class="btn" data-q-release-approve="${q.id}" title="포트를 다시 켜고 이 기기를 허용 목록에 넣습니다">해제 + 허용</button>`:''}</td>
+    </tr>`).join('')}</tbody></table></div><div id="netsec-q-msg" style="font-size:12px;margin-top:6px"></div>`;
+  const release = async (id, approve) => {
+    if(!confirm(approve ? '포트를 다시 켜고 이 기기를 허용 목록에 넣을까요?' : '포트를 다시 켜서 격리를 해제할까요? (기기는 "미등록"으로 돌아갑니다)')) return;
+    const msg = $('#netsec-q-msg'); msg.style.color = 'var(--text-dim)'; msg.textContent = '스위치에 접속하는 중…';
+    const r = await apiFetch(`/api/netsec/quarantine/${id}/release`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({approve})});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok){ msg.style.color = 'var(--crit)'; msg.textContent = j.error || '해제 실패'; return; }
+    netSecLoadedAt = 0; await renderNetSec(true);
+  };
+  el.querySelectorAll('[data-q-release]').forEach(b=>b.addEventListener('click', ()=>release(b.dataset.qRelease, false)));
+  el.querySelectorAll('[data-q-release-approve]').forEach(b=>b.addEventListener('click', ()=>release(b.dataset.qReleaseApprove, true)));
+}
+/* 격리 공통 흐름: 미리보기(어느 포트가 꺼지는지) -> 확인 -> 사유 -> 실행(본인 확인 창은 apiFetch가 띄움). 결과 문구를 돌려준다. */
+async function netSecQuarantine(target){
+  const pr = await apiFetch('/api/netsec/quarantine/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(target)});
+  const plan = await pr.json().catch(()=>({}));
+  if(!pr.ok){ alert(plan.error || '격리 준비 실패'); return null; }
+  const others = (plan.otherMacs||[]).length ? `\n\n※ 이 포트에 같이 연결된 다른 기기 ${plan.otherMacs.length}대도 끊깁니다 (IP 전화기 등):\n${plan.otherMacs.join(', ')}` : '';
+  if(!confirm(`이 기기를 격리할까요?\n\n기기: ${plan.hostname||plan.ip||plan.mac} (${plan.mac})\n끄는 포트: ${plan.deviceName} ${plan.ifName}${plan.vlan?' (VLAN '+plan.vlan+')':''}${others}\n\n해제는 네트워크 보안 화면의 [해제]로 합니다.`)) return null;
+  const reason = prompt('격리 사유 (선택, 감사 로그와 알림에 남습니다)', '') ;
+  if(reason === null) return null;
+  const r = await apiFetch('/api/netsec/quarantine', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(Object.assign({}, target, {reason}))});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ alert(j.error || '격리 실패'); return null; }
+  netSecLoadedAt = 0;
+  return `격리했습니다: ${j.deviceName} ${j.ifName} 포트를 껐습니다.`;
+}
+function renderNetSecList(){
+  const el = $('#netsec-list');
+  if(!NETSEC) return;
+  $('#netsec-chips').querySelectorAll('[data-f]').forEach(b=>b.classList.toggle('active', b.dataset.f===netSecFilter));
+  const admin = CURRENT_ROLE==='ADMIN', op = admin || CURRENT_ROLE==='OPERATOR';
+  const bulk = $('#netsec-bulk');
+  bulk.innerHTML = admin && (NETSEC.counts||{}).new ? '<button type="button" class="btn" id="netsec-approve-all">미등록 모두 허용</button>' : '';
+  const ab = $('#netsec-approve-all');
+  if(ab) ab.addEventListener('click', async ()=>{
+    if(!confirm(`미등록 기기 ${(NETSEC.counts||{}).new}대를 모두 허용할까요?`)) return;
+    const r = await apiFetch('/api/netsec/devices/approve-all', {method:'POST'});
+    if(r.ok){ netSecLoadedAt = 0; renderNetSec(true); } else { const j = await r.json().catch(()=>({})); alert(j.error||'실패'); }
+  });
+  let rows = (NETSEC.devices||[]).filter(d=> netSecFilter==='all' || d.status===netSecFilter);
+  if(netSecSearch) rows = rows.filter(d=>[d.mac,d.ip,d.pcName,d.switchName,d.ifName,d.note].some(v=>String(v||'').toLowerCase().includes(netSecSearch)));
+  if(!rows.length){
+    el.innerHTML = `<div class="empty-note">${netSecFilter==='new' ? '미등록 기기가 없습니다.' : '해당하는 기기가 없습니다.'}${!(NETSEC.devices||[]).length ? ' (스위치 MAC 표가 아직 수집되지 않았습니다 -- 스위치 SNMP 응답 확인 필요)' : ''}</div>`;
+    return;
+  }
+  const shown = rows.slice(0, 300);
+  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>MAC</th><th>IP</th><th>PC / 메모</th><th>스위치 / 포트</th><th>처음 발견</th><th>마지막</th><th></th></tr></thead><tbody>
+    ${shown.map(d=>`<tr>
+      <td><span class="pill ${NAC_PILL[d.status]||'neutral'}"><span class="dot"></span>${NAC_LABEL[d.status]||d.status}</span></td>
+      <td class="mono">${escapeHtml(d.mac)}</td><td class="mono">${escapeHtml(d.ip||'-')}</td>
+      <td style="font-size:12px">${d.pcName?'<b>'+escapeHtml(d.pcName)+'</b><br>':''}<span style="color:var(--text-dim)">${escapeHtml(d.note||'')}</span></td>
+      <td style="font-size:12px">${escapeHtml(d.switchName||'-')} <span class="mono">${escapeHtml(d.ifName||'')}</span>${d.vlan?` <span style="color:var(--text-dim)">VLAN ${d.vlan}</span>`:''}${(d.portMacCount||0)>4?` <span style="color:var(--text-dim)">(포트에 ${d.portMacCount}대)</span>`:''}</td>
+      <td style="font-size:11px;white-space:nowrap">${fmtWhen(d.firstSeen)}</td><td style="font-size:11px;white-space:nowrap">${fmtWhen(d.lastSeen)}</td>
+      <td style="white-space:nowrap">
+        ${op && d.status==='new'?`<button type="button" class="btn" data-nac-approve="${escapeHtml(d.mac)}">허용</button>`:''}
+        ${admin && d.status!=='quarantined'?`<button type="button" class="btn danger" data-nac-q="${escapeHtml(d.mac)}">격리</button>`:''}
+        ${admin && d.status!=='quarantined'?`<button type="button" class="btn" data-nac-del="${escapeHtml(d.mac)}" title="목록에서 지웁니다. 다시 보이면 미등록으로 잡힙니다">삭제</button>`:''}
+      </td></tr>`).join('')}</tbody></table></div>
+    ${rows.length>shown.length?`<div class="empty-note">${rows.length}대 중 ${shown.length}대만 표시 -- 검색으로 좁혀주세요</div>`:''}
+    <div id="netsec-list-msg" style="font-size:12px;margin-top:6px"></div>`;
+  const msg = () => $('#netsec-list-msg');
+  el.querySelectorAll('[data-nac-approve]').forEach(b=>b.addEventListener('click', async ()=>{
+    const note = prompt('메모 (선택, 예: 회의실 프린터)', '');
+    if(note === null) return;
+    const r = await apiFetch(`/api/netsec/devices/${encodeURIComponent(b.dataset.nacApprove)}/approve`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({note})});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok){ msg().style.color='var(--crit)'; msg().textContent = j.error||'실패'; return; }
+    netSecLoadedAt = 0; renderNetSec(true);
+  }));
+  el.querySelectorAll('[data-nac-q]').forEach(b=>b.addEventListener('click', async ()=>{
+    const res = await netSecQuarantine({mac: b.dataset.nacQ});
+    if(res){ await renderNetSec(true); const m = msg(); if(m){ m.style.color='var(--good)'; m.textContent = res; } }
+  }));
+  el.querySelectorAll('[data-nac-del]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!confirm('목록에서 지울까요? 이 기기가 다시 보이면 "미등록"으로 다시 잡힙니다.')) return;
+    const r = await apiFetch(`/api/netsec/devices/${encodeURIComponent(b.dataset.nacDel)}`, {method:'DELETE'});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok){ msg().style.color='var(--crit)'; msg().textContent = j.error||'실패'; return; }
+    netSecLoadedAt = 0; renderNetSec(true);
+  }));
+}
+const SNMP_LEVEL_LABEL = {noAuthNoPriv:'인증·암호화 없음', authNoPriv:'인증만', authPriv:'인증+암호화'};
+function renderNetSecSnmp(){
+  const el = $('#netsec-snmp');
+  const d = NETSEC_SNMP;
+  if(!d){ el.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  if(!(d.devices||[]).length){ el.innerHTML = '<div class="empty-note">SNMP로 등록된 장비가 없습니다.</div>'; return; }
+  const ex = d.examples || {};
+  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>장비</th><th>IP</th><th>SNMP</th><th>보안 수준</th><th>문제</th></tr></thead><tbody>
+    ${d.devices.map(x=>{
+      const open = netSecSnmpOpen.has(x.id);
+      const e = ex[x.profile];
+      const detail = open ? `<tr><td colspan="6" style="background:var(--surface-2);padding:12px 14px;font-size:12px">
+        ${(x.findings||[]).map(f=>`<div style="margin:3px 0"><span class="pill ${f.level==='info'?'neutral':f.level}" style="font-size:10px;padding:1px 7px">${f.level==='crit'?'위험':f.level==='warn'?'주의':'참고'}</span> <b>${escapeHtml(f.title)}</b> <span style="color:var(--text-dim)">— ${escapeHtml(f.detail||'')}</span></div>`).join('') || '<div style="color:var(--text-dim)">문제 없음</div>'}
+        ${x.version!=='v3' || x.status!=='good' ? (e ? `<div style="margin-top:10px"><b>${escapeHtml(e.title)} SNMPv3 설정 예시</b> <span style="color:var(--text-dim)">(장비 펌웨어마다 문법이 조금 다를 수 있으니 매뉴얼로 확인하세요. &lt;...&gt;는 8자 이상 비밀번호로 바꿉니다)</span>
+            <pre style="margin:6px 0 0;padding:10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;font-size:11.5px">${escapeHtml(e.lines.join('\n'))}</pre>
+            <div style="margin-top:6px;color:var(--text-dim)">장비에 설정한 뒤 장비 목록 → 이 장비 편집 → SNMP 버전 v3, 사용자명 infrasight, 보안 수준 authPriv, SHA / AES로 바꾸고 저장하세요. 저장할 때 연결 시험을 하므로 틀리면 바뀌지 않습니다.</div></div>`
+          : '<div style="margin-top:10px;color:var(--text-dim)">이 장비 벤더의 설정 예시는 아직 없습니다. 장비 매뉴얼에서 "SNMPv3 user" 설정을 찾아 authPriv(SHA + AES)로 만드세요.</div>') : ''}
+      </td></tr>` : '';
+      return `<tr data-snmp-row="${escapeHtml(x.id)}" style="cursor:pointer">
+        <td><span class="pill ${x.status}"><span class="dot"></span>${x.status==='crit'?'위험':x.status==='warn'?'주의':'양호'}</span></td>
+        <td><b>${escapeHtml(x.name)}</b>${x.reachable===false?' <span style="color:var(--text-dim);font-size:11px">(응답 없음)</span>':''}</td>
+        <td class="mono">${escapeHtml(x.ip||'-')}</td>
+        <td class="mono">${escapeHtml(x.version)}${x.version==='v3'?` <span style="color:var(--text-dim)">${escapeHtml([x.authProtocol,x.privProtocol].filter(Boolean).join('/'))}</span>`:''}</td>
+        <td style="font-size:12px">${SNMP_LEVEL_LABEL[x.secLevel]||x.secLevel}</td>
+        <td style="font-size:12px">${(x.findings||[]).filter(f=>f.level!=='info').map(f=>escapeHtml(f.title)).join('<br>') || '<span style="color:var(--text-dim)">문제 없음</span>'}</td>
+      </tr>${detail}`;
+    }).join('')}</tbody></table></div>`;
+  el.querySelectorAll('[data-snmp-row]').forEach(tr=>tr.addEventListener('click', ()=>{
+    const id = tr.dataset.snmpRow;
+    if(netSecSnmpOpen.has(id)) netSecSnmpOpen.delete(id); else netSecSnmpOpen.add(id);
+    renderNetSecSnmp();
+  }));
+}
+function renderNetSecSettings(){
+  const el = $('#netsec-settings');
+  const s = (NETSEC && NETSEC.settings) || {};
+  el.innerHTML = `
+    <label style="display:flex;gap:8px;align-items:center;font-size:12.5px"><input type="checkbox" id="nac-enabled" ${s.enabled?'checked':''}> 미등록 기기 탐지 사용</label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px"><input type="checkbox" id="nac-alert" ${s.alert?'checked':''}> 미등록 기기가 새로 보이면 이벤트/장애 기록 + 알림 (한 번에 6대 이상이면 1건으로 묶음)</label>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12.5px;flex-wrap:wrap">학습 기간 <input type="number" id="nac-learn" min="0" max="720" value="${s.learnHours??24}" style="width:70px"> 시간
+      <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="nac-relearn"> 저장하면서 학습 기간을 지금부터 다시 시작 (그동안 새로 보이는 기기는 자동 허용)</label></div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button type="button" class="btn primary" id="nac-save">저장</button><span id="nac-msg" style="font-size:11.5px"></span></div>`;
+  $('#nac-save').addEventListener('click', async ()=>{
+    const msg = $('#nac-msg'); msg.style.color = 'var(--text-dim)'; msg.textContent = '저장 중…';
+    const body = {enabled: $('#nac-enabled').checked, alert: $('#nac-alert').checked, learnHours: parseInt($('#nac-learn').value), restartLearning: $('#nac-relearn').checked};
+    const r = await apiFetch('/api/netsec/settings', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok){ msg.style.color = 'var(--crit)'; msg.textContent = j.error || '저장 실패'; return; }
+    netSecLoadedAt = 0; await renderNetSec(true);
+    const m2 = $('#nac-msg'); if(m2){ m2.style.color = 'var(--good)'; m2.textContent = '저장했습니다'; }
   });
 }
 
@@ -8557,6 +8783,7 @@ const VIEWS = {
   database: {skeleton:renderDatabaseSkeleton, render:renderDatabase, title:'데이터베이스 관리 (DBMS)', sub:'RDBMS / NoSQL 성능 및 세션 모니터링'},
   network: {skeleton:renderNetworkSkeleton, render:renderNetwork, title:'네트워크 관리 (NMS)', sub:'스위치 · 라우터 트래픽 및 포트 상태'},
   pcfinder: {skeleton:renderPcFinderSkeleton, render:renderPcFinder, title:'PC 찾기', sub:'사용자 PC의 연결 위치(스위치·포트)와 네트워크 구간 상태 진단'},
+  netsec: {skeleton:renderNetSecSkeleton, render:renderNetSec, title:'네트워크 보안', sub:'미등록 기기 탐지 · 기기 격리(스위치 포트 차단) · 장비 SNMP 보안 점검 (제로 트러스트)'},
   pcsecurity: {skeleton:renderPcSecSkeleton, render:renderPcSec, title:'PC 보안 현황', sub:'사용자 PC의 백신·방화벽·Windows 업데이트·암호화·OS 지원·금지 프로그램 점검 (제로 트러스트)'},
   flowanalysis: {skeleton:renderFlowSkeleton, render:renderFlow, title:'트래픽 분석 (NetFlow/sFlow)', sub:'흐름(flow) 기반 대역폭·상위 트래픽·프로토콜 분석'},
   facility: {skeleton:renderFacilitySkeleton, render:renderFacility, title:'전산실 설비 관리 (FMS)', sub:'UPS · 항온항습기 · 전원 설비 모니터링'},

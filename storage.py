@@ -714,6 +714,38 @@ def init_db():
     # MAC으로 "어느 스위치 어느 포트"를 찾는 PC 찾기(2026-12-10)용 -- 장비별
     # 조회만 있던 테이블이라 MAC 기준 인덱스가 없었음.
     conn.execute('CREATE INDEX IF NOT EXISTS idx_mac_table_mac ON mac_table(mac)')
+    # 네트워크 접근 통제 (제로 트러스트 C/D, 2026-12-18): 스위치 MAC 표에 한 번이라도 보인
+    # 기기 목록과 허용 여부. status: new(미등록, 확인 필요) / approved(허용) / quarantined(격리 중).
+    # 위치(device_id/if_index...)는 그 MAC을 학습한 포트 중 MAC 수가 가장 적은(=PC가 직접
+    # 꽂힌 쪽일 가능성이 큰) 포트로 갱신한다.
+    conn.execute('''CREATE TABLE IF NOT EXISTS nac_devices(
+        mac TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        first_seen INTEGER,
+        last_seen INTEGER,
+        device_id TEXT,
+        if_index TEXT,
+        if_name TEXT,
+        vlan_id INTEGER,
+        port_mac_count INTEGER,
+        note TEXT,
+        decided_by TEXT,
+        decided_at INTEGER
+    )''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS quarantine(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mac TEXT NOT NULL,
+        label TEXT,
+        device_id TEXT NOT NULL,
+        if_index TEXT,
+        if_name TEXT NOT NULL,
+        reason TEXT,
+        status TEXT NOT NULL,
+        created_by TEXT,
+        created_at INTEGER,
+        released_by TEXT,
+        released_at INTEGER
+    )''')
     # ARP(IP <-> MAC) -- 사용자 요청("일반 사용자 PC가 네트워크가 느려지고 안
     # 되는 원인을 찾을 수 있게", 1단계): 스위치 MAC 테이블은 MAC만 알아서, 사용자가
     # 아는 PC의 IP로 찾으려면 L3 장비(게이트웨이/코어)의 ARP가 필요하다. MAC
@@ -3572,6 +3604,127 @@ def replace_mac_table(device_id, entries):
         conn.execute('DELETE FROM mac_table WHERE device_id=?', (device_id,))
     conn.commit()
     conn.close()
+
+
+def nac_load_all():
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM nac_devices').fetchall()
+    conn.close()
+    return {r['mac']: dict(r) for r in rows}
+
+
+def nac_get(mac):
+    conn = get_db()
+    row = conn.execute('SELECT * FROM nac_devices WHERE mac=?', (mac,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def nac_observe(rows, now_ms):
+    """rows: [{mac, status, note, device_id, if_index, if_name, vlan_id, port_mac_count, new: bool, move: bool}]
+    new=True면 새로 넣고, 아니면 last_seen(그리고 move=True면 위치)만 갱신한다."""
+    conn = get_db()
+    try:
+        for r in rows:
+            if r.get('new'):
+                conn.execute('INSERT OR IGNORE INTO nac_devices(mac,status,first_seen,last_seen,device_id,if_index,if_name,vlan_id,'
+                             'port_mac_count,note,decided_by,decided_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                             (r['mac'], r['status'], now_ms, now_ms, r.get('device_id'), r.get('if_index'), r.get('if_name'),
+                              r.get('vlan_id'), r.get('port_mac_count'), r.get('note'), r.get('decided_by'),
+                              now_ms if r.get('decided_by') else None))
+            elif r.get('move'):
+                conn.execute('UPDATE nac_devices SET last_seen=?, device_id=?, if_index=?, if_name=?, vlan_id=?, port_mac_count=? WHERE mac=?',
+                             (now_ms, r.get('device_id'), r.get('if_index'), r.get('if_name'), r.get('vlan_id'),
+                              r.get('port_mac_count'), r['mac']))
+            else:
+                conn.execute('UPDATE nac_devices SET last_seen=? WHERE mac=?', (now_ms, r['mac']))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def nac_set_status(mac, status, by, note=None):
+    conn = get_db()
+    if note is None:
+        cur = conn.execute('UPDATE nac_devices SET status=?, decided_by=?, decided_at=? WHERE mac=?',
+                           (status, by, int(time.time() * 1000), mac))
+    else:
+        cur = conn.execute('UPDATE nac_devices SET status=?, decided_by=?, decided_at=?, note=? WHERE mac=?',
+                           (status, by, int(time.time() * 1000), note, mac))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def nac_approve_all_new(by, note):
+    conn = get_db()
+    macs = [r[0] for r in conn.execute("SELECT mac FROM nac_devices WHERE status='new'")]
+    conn.execute("UPDATE nac_devices SET status='approved', decided_by=?, decided_at=?, note=COALESCE(note, ?) WHERE status='new'",
+                 (by, int(time.time() * 1000), note))
+    conn.commit()
+    conn.close()
+    return macs
+
+
+def nac_delete(mac):
+    conn = get_db()
+    cur = conn.execute('DELETE FROM nac_devices WHERE mac=?', (mac,))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def latest_ip_by_mac():
+    """ARP 표 전체에서 MAC별 가장 최근 IP."""
+    conn = get_db()
+    rows = conn.execute('SELECT mac, ip, MAX(last_seen) AS ls FROM arp_table GROUP BY mac').fetchall()
+    conn.close()
+    return {r['mac']: r['ip'] for r in rows}
+
+
+def quarantine_add(mac, label, device_id, if_index, if_name, reason, by):
+    conn = get_db()
+    cur = conn.execute('INSERT INTO quarantine(mac,label,device_id,if_index,if_name,reason,status,created_by,created_at) '
+                       "VALUES (?,?,?,?,?,?,'active',?,?)",
+                       (mac, label, device_id, if_index, if_name, reason, by, int(time.time() * 1000)))
+    conn.commit()
+    qid = cur.lastrowid
+    conn.close()
+    return qid
+
+
+def quarantine_get(qid):
+    conn = get_db()
+    row = conn.execute('SELECT * FROM quarantine WHERE id=?', (qid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def quarantine_list(limit=100):
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM quarantine ORDER BY (status='active') DESC, created_at DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def quarantine_active_for(mac=None, device_id=None, if_name=None):
+    conn = get_db()
+    if mac:
+        row = conn.execute("SELECT * FROM quarantine WHERE status='active' AND mac=?", (mac,)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM quarantine WHERE status='active' AND device_id=? AND if_name=?",
+                           (device_id, if_name)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def quarantine_release(qid, by):
+    conn = get_db()
+    cur = conn.execute("UPDATE quarantine SET status='released', released_by=?, released_at=? WHERE id=? AND status='active'",
+                       (by, int(time.time() * 1000), qid))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
 
 
 def load_mac_table(device_id):
