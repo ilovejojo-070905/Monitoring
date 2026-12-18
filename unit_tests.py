@@ -3155,6 +3155,18 @@ def test_pc_security_ingest_and_incident_lifecycle():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_agent_version_file_matches_agent_version():
+    # 1.4.0 배포 때 agent.py만 올리고 InfraSightAgent.version.txt(exe 파일 속성의 버전)는
+    # 1.3.1로 남아 있었다 -- 둘이 어긋나면 탐색기/백신 화면의 버전이 실제와 달라진다.
+    import re
+    import agent
+    txt = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'InfraSightAgent.version.txt'), encoding='utf-8').read()
+    vers = set(re.findall(r"'(?:FileVersion|ProductVersion)', '([0-9.]+)'", txt))
+    tup = '(' + ', '.join(agent.AGENT_VERSION.split('.') + ['0']) + ')'
+    check('X27 exe version info matches AGENT_VERSION', vers == {agent.AGENT_VERSION} and txt.count(tup) == 2,
+          (vers, agent.AGENT_VERSION))
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3209,6 +3221,7 @@ def main():
         test_security_policy_admin_ip_and_totp_enforcement,
         test_pc_security_assessment_rules,
         test_pc_security_ingest_and_incident_lifecycle,
+        test_agent_version_file_matches_agent_version,
     ):
         try:
             fn()
