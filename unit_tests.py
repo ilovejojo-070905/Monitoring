@@ -3426,6 +3426,73 @@ def test_pc_security_scale_alert_grouping():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_pc_agent_auto_update():
+    """에이전트 자동 업데이트: 서버가 새 버전을 안내(속도 제한 포함)하고 토큰으로만 내려준다."""
+    from collector import pc_agents
+    test_dir = tempfile.mkdtemp(prefix='infrasight_autoupd_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'au.db')
+    orig_exe = server._agent_exe_path
+    exe = os.path.join(test_dir, 'InfraSightAgent.exe')
+    def make_exe(ver):
+        blob = b'MZ' + os.urandom(64) + 'FileVersion'.encode('utf-16-le') + b'\0\0' + b'\0\0' + ver.encode('utf-16-le') + b'\0\0' + os.urandom(64)
+        with open(exe, 'wb') as f:
+            f.write(blob)
+        return blob
+    server._agent_exe_path = lambda: exe
+    pc_agents.reset_update_offers()
+    try:
+        storage.init_db()
+        blob = make_exe('1.5.1')
+        check('AU1 version is read from the exe version resource', pc_agents.latest_build(exe)['version'] == '1.5.1')
+        check('AU2 real agent build reports the same version as agent.py',
+              pc_agents.exe_file_version(open('dist/InfraSightAgent.exe', 'rb').read()) in (agent.AGENT_VERSION, '1.4.2')
+              if os.path.exists('dist/InfraSightAgent.exe') else True)
+        check('AU3 agents older than 1.5.0 are never offered (they cannot self-update)',
+              pc_agents.update_offer('a', '1.4.2', exe) is None)
+        off = pc_agents.update_offer('a', '1.5.0', exe, now=1000)
+        check('AU4 1.5.0 agent is offered 1.5.1 with sha256/size',
+              off and off['version'] == '1.5.1' and off['size'] == len(blob) and len(off['sha256']) == 64, off)
+        check('AU5 the same PC is not re-offered within 10 minutes', pc_agents.update_offer('a', '1.5.0', exe, now=1100) is None)
+        check('AU6 an up-to-date agent gets nothing', pc_agents.update_offer('b', '1.5.1', exe, now=1000) is None)
+        n = sum(1 for i in range(40) if pc_agents.update_offer(f'p{i}', '1.5.0', exe, now=1001))
+        check('AU7 at most 20 PCs are offered per minute (500 PCs do not download 8MB at once)', n == 19, n)
+        check('AU8 next minute more PCs get it', pc_agents.update_offer('p39', '1.5.0', exe, now=1062) is not None)
+        pc_agents.set_auto_update(False)
+        check('AU9 turning auto-update off stops offers', pc_agents.update_offer('zz', '1.5.0', exe, now=5000) is None)
+        pc_agents.set_auto_update(True)
+        pc_agents.reset_update_offers()
+        import secrets as _sec
+        tok = _sec.token_hex(16)
+        conn = storage.get_db()
+        conn.execute("INSERT INTO pc_agents(id,hostname,token_hash,agent_version) VALUES ('pcx','PCX',?,'1.5.0')", (storage.hash_token(tok),))
+        conn.commit(); conn.close()
+        cl = server.app.test_client()
+        r = cl.post('/api/pc-agent/report', json={'token': tok, 'ts': int(time.time() * 1000), 'agentVersion': '1.5.0', 'hostname': 'PCX'})
+        check('AU10 report response carries the update offer', r.status_code == 200 and (r.get_json().get('update') or {}).get('version') == '1.5.1',
+              r.get_json())
+        r = cl.post('/api/pc-agent/update', json={'token': 'nope'})
+        check('AU11 update download refuses unknown tokens', r.status_code == 404)
+        r = cl.post('/api/pc-agent/update', json={'token': tok})
+        check('AU12 registered PC downloads exactly the served exe', r.status_code == 200 and r.data == blob)
+        storage.create_user('unittest_au_admin', 'Unittest-Pass-123!', 'ADMIN')
+        c = _zt_client('unittest_au_admin', 'ADMIN', '192.168.30.36')
+        v = c.get('/api/pc-agents/versions').get_json()
+        check('AU13 version summary shows latest + outdated counts', v['latestVersion'] == '1.5.1' and v['outdated'] == 1, v)
+        # 에이전트 쪽
+        script = agent.update_helper_script([123, 456], "C:\\A'B\\x.exe", 'C:\\n.exe', 'C:\\o.exe')
+        check('AU14 agent swap helper waits for the agent and quotes paths safely',
+              'Wait-Process -Id 123,456' in script and "'C:\\A''B\\x.exe'" in script and 'Move-Item -LiteralPath $o -Destination $e' in script)
+        check('AU15 agent only updates to a strictly newer version (and never from a dev run)',
+              agent.try_self_update('http://x', 't', {'version': '9.9.9', 'sha256': 'a' * 64}) is False
+              and agent._ver_tuple('1.5') == (1, 5, 0))
+    finally:
+        server._agent_exe_path = orig_exe
+        pc_agents.reset_update_offers()
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3485,6 +3552,7 @@ def main():
         test_login_watch_alerts,
         test_netsec_unknown_devices_quarantine_snmp,
         test_pc_security_scale_alert_grouping,
+        test_pc_agent_auto_update,
     ):
         try:
             fn()

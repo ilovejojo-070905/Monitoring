@@ -3347,7 +3347,41 @@ def api_pc_agent_report():
         return jsonify({'error': 'stale_report', 'serverTime': int(time.time() * 1000)}), 400
     body.pop('token', None)
     body['_clockSkewMs'] = skew
-    return jsonify(pc_agents.ingest_report(pc_row, body, request.remote_addr))
+    resp = pc_agents.ingest_report(pc_row, body, request.remote_addr)
+    offer = pc_agents.update_offer(pc_row['id'], body.get('agentVersion'), _agent_exe_path())
+    if offer:
+        resp['update'] = offer
+    return jsonify(resp)
+
+
+@app.post('/api/pc-agent/update')
+def api_pc_agent_update_download():
+    """에이전트 자동 업데이트용 exe (설정 내장 없음 -- 설치된 PC는 config.json을 이미 갖고 있다).
+    등록된 PC 토큰으로만 받을 수 있다."""
+    body = request.get_json(silent=True) or {}
+    pc_row = storage.find_pc_by_token(body.get('token'))
+    if not pc_row:
+        return jsonify({'error': 'unknown token'}), 404
+    exe_path = _agent_exe_path()
+    if not os.path.exists(exe_path):
+        return jsonify({'error': 'no agent build'}), 404
+    return send_file(exe_path, mimetype='application/octet-stream', as_attachment=True,
+                     download_name='InfraSightAgent.exe', max_age=0)
+
+
+@app.get('/api/pc-agents/versions')
+@require_role('VIEWER')
+def api_pc_agents_versions():
+    return jsonify(pc_agents.version_summary(_agent_exe_path()))
+
+
+@app.put('/api/pc-agents/auto-update')
+@require_role('ADMIN')
+def api_pc_agents_auto_update():
+    enabled = bool((request.get_json(force=True) or {}).get('enabled'))
+    pc_agents.set_auto_update(enabled)
+    audit('PC_AGENT_AUTO_UPDATE', details='켬' if enabled else '끔')
+    return jsonify(pc_agents.version_summary(_agent_exe_path()))
 
 
 @app.get('/api/pc-agents')

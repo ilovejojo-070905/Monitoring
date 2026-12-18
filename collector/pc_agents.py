@@ -27,6 +27,125 @@ _LATEST = {}          # pc_id -> {'report': dict, 'ts': ms, 'ip': str}
 _LAST_HISTORY = {}    # pc_id -> ms
 _CHECK_REQ = {}       # pc_id -> ms (요청 시각)
 
+# ---- 에이전트 자동 업데이트 (2026-12-18, 500대 규모) ----
+# 서버의 dist\InfraSightAgent.exe(패치/셋업이 갱신) 버전이 PC가 보고한 agentVersion보다 높으면,
+# 1분 보고 응답에 update={version, sha256, size}를 실어 준다. 에이전트(1.5.0 이상)는
+# POST /api/pc-agent/update로 받아 sha256을 확인한 뒤 스스로 교체한다. 500대가 한꺼번에
+# 8MB씩 받지 않게 1분에 UPDATE_OFFERS_PER_MIN대까지만 안내하고, 안내한 PC는
+# UPDATE_REOFFER_SEC 동안 다시 안내하지 않는다(그 사이 교체·재시작이 끝남).
+AUTO_UPDATE_KEY = 'pc_agent_auto_update'
+UPDATE_OFFERS_PER_MIN = 20
+UPDATE_REOFFER_SEC = 600
+AUTO_UPDATE_MIN_AGENT = (1, 5, 0)   # 이 버전부터 에이전트가 자동 업데이트를 이해한다
+_BUILD_CACHE = {}
+_OFFERED = {}         # pc_id -> 안내한 시각(초)
+_OFFER_TIMES = []     # 최근 1분 안내 시각들
+
+
+def parse_version(v):
+    try:
+        parts = [int(x) for x in str(v or '').strip().split('.')[:3]]
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def exe_file_version(data):
+    """PyInstaller exe의 버전 리소스(VS_VERSIONINFO)에서 FileVersion 문자열을 읽는다."""
+    key = 'FileVersion'.encode('utf-16-le') + b'\0\0'
+    i = data.find(key)
+    if i < 0:
+        return None
+    p = i + len(key)
+    while data[p:p + 2] == b'\0\0' and p < i + len(key) + 8:
+        p += 2
+    j = p
+    while j < p + 64 and data[j:j + 2] != b'\0\0':
+        j += 2
+    try:
+        return data[p:j].decode('utf-16-le').strip() or None
+    except UnicodeDecodeError:
+        return None
+
+
+def latest_build(exe_path):
+    """서버가 배포 중인 에이전트 exe의 {version, sha256, size} -- 파일이 바뀔 때만 다시 계산."""
+    import hashlib
+    import os
+    try:
+        st = os.stat(exe_path)
+    except OSError:
+        return None
+    sig = (exe_path, st.st_mtime_ns, st.st_size)
+    cached = _BUILD_CACHE.get('v')
+    if cached and cached[0] == sig:
+        return cached[1]
+    with open(exe_path, 'rb') as f:
+        data = f.read()
+    ver = exe_file_version(data)
+    info = {'version': ver, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)} if parse_version(ver) else None
+    _BUILD_CACHE['v'] = (sig, info)
+    return info
+
+
+def auto_update_enabled():
+    return (storage.get_setting(AUTO_UPDATE_KEY) or '1') == '1'
+
+
+def set_auto_update(enabled):
+    storage.set_setting(AUTO_UPDATE_KEY, '1' if enabled else '0')
+
+
+def update_offer(pc_id, agent_version, exe_path, now=None):
+    """이 PC에게 지금 업데이트를 안내할지 -> {version, sha256, size} 또는 None."""
+    if not auto_update_enabled():
+        return None
+    mine = parse_version(agent_version)
+    if not mine or mine < AUTO_UPDATE_MIN_AGENT:
+        return None
+    build = latest_build(exe_path)
+    if not build or parse_version(build['version']) <= mine:
+        return None
+    now = now or time.time()
+    with _LOCK:
+        if now - _OFFERED.get(pc_id, 0) < UPDATE_REOFFER_SEC:
+            return None
+        _OFFER_TIMES[:] = [t for t in _OFFER_TIMES if now - t < 60]
+        if len(_OFFER_TIMES) >= UPDATE_OFFERS_PER_MIN:
+            return None
+        _OFFER_TIMES.append(now)
+        _OFFERED[pc_id] = now
+    return dict(build)
+
+
+def reset_update_offers():
+    with _LOCK:
+        _OFFERED.clear()
+        _OFFER_TIMES.clear()
+
+
+def version_summary(exe_path):
+    """화면용: 배포 중인 버전, 버전별 PC 수, 자동 업데이트를 못 받는(1.5.0 미만) PC 수."""
+    build = latest_build(exe_path)
+    latest = parse_version(build['version']) if build else None
+    counts, outdated, manual = {}, 0, 0
+    for pc in storage.list_pc_agents():
+        with _LOCK:
+            rep = (_LATEST.get(pc['id']) or {}).get('report') or {}
+        v = rep.get('agentVersion') or pc.get('agent_version') or '알 수 없음'
+        counts[v] = counts.get(v, 0) + 1
+        pv = parse_version(v)
+        if latest and pv and pv < latest:
+            outdated += 1
+            if pv < AUTO_UPDATE_MIN_AGENT:
+                manual += 1
+    return {'latestVersion': build['version'] if build else None, 'autoUpdate': auto_update_enabled(),
+            'versions': dict(sorted(counts.items(), key=lambda kv: parse_version(kv[0]) or (0,), reverse=True)),
+            'outdated': outdated, 'needsManual': manual,
+            'minAutoVersion': '.'.join(map(str, AUTO_UPDATE_MIN_AGENT))}
+
 
 def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None

@@ -3431,12 +3431,32 @@ async function loadPcfSetup(){
         <a class="btn primary" href="${escapeHtml(j.installerPath)}" download style="text-decoration:none;font-size:12px;padding:6px 12px">⬇ 설치 파일 받기</a>
         <button type="button" class="btn" id="pcf-rotate-btn" style="font-size:12px;padding:6px 12px">설치 주소(등록 키) 새로 만들기</button>
       </div>
-      <div style="font-size:11px;color:var(--text-faint);margin-top:8px">이 주소를 아는 사람은 PC를 등록할 수 있습니다. 외부로 퍼졌다면 "새로 만들기"를 누르세요 -- 이미 설치된 PC는 영향 없고, 앞으로 설치할 PC만 새 파일을 받으면 됩니다.</div>`;
+      <div style="font-size:11px;color:var(--text-faint);margin-top:8px">이 주소를 아는 사람은 PC를 등록할 수 있습니다. 외부로 퍼졌다면 "새로 만들기"를 누르세요 -- 이미 설치된 PC는 영향 없고, 앞으로 설치할 PC만 새 파일을 받으면 됩니다.</div>
+      <div id="pcf-ver" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);font-size:12.5px"></div>`;
+    loadPcfVersions();
     $('#pcf-rotate-btn').addEventListener('click', async ()=>{
       if(!confirm('설치 주소(등록 키)를 새로 만들까요? 예전에 받아 둔 설치 파일로는 더 이상 새 PC를 등록할 수 없습니다.')) return;
       try{ const r2 = await apiFetch('/api/pc-agents/rotate-key', {method:'POST'}); if(!r2.ok) throw new Error(); PCF_SETUP_LOADED = false; loadPcfSetup(); }catch(e){ alert('변경에 실패했습니다.'); }
     });
   }catch(e){ $('#pcf-setup-body').textContent = '설치 정보를 불러오지 못했습니다.'; }
+}
+/* 에이전트 자동 업데이트 (1.5.0+): 서버의 최신 에이전트로 PC들이 스스로 교체 */
+async function loadPcfVersions(){
+  const box = $('#pcf-ver'); if(!box) return;
+  try{
+    const r = await apiFetch('/api/pc-agents/versions'); if(!r.ok) throw new Error();
+    const v = await r.json();
+    const vers = Object.entries(v.versions||{}).map(([k,n])=>`<span class="pill ${k===v.latestVersion?'good':'neutral'}" style="font-size:11px">${escapeHtml(k)} · ${n}대</span>`).join(' ');
+    box.innerHTML = `<b>에이전트 자동 업데이트</b>
+      <label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="pcf-autoupd" ${v.autoUpdate?'checked':''}> 서버에 새 에이전트가 올라오면 PC들이 스스로 업데이트 (1분에 20대씩, 관리자 권한 불필요)</label>
+      <div>서버의 최신 에이전트: <b class="mono">${escapeHtml(v.latestVersion||'알 수 없음')}</b> &nbsp; PC 버전: ${vers||'-'}</div>
+      ${v.outdated ? `<div style="margin-top:4px;color:var(--warn)">업데이트 대상 ${v.outdated}대${v.needsManual?` (그중 ${v.needsManual}대는 ${escapeHtml(v.minAutoVersion)} 미만이라 자동 업데이트를 못 받습니다 -- 위 설치 파일로 한 번만 다시 설치하면 그 뒤로는 자동)`:''}</div>` : '<div style="margin-top:4px;color:var(--text-dim)">모든 PC가 최신입니다.</div>'}`;
+    $('#pcf-autoupd').addEventListener('change', async e=>{
+      const rr = await apiFetch('/api/pc-agents/auto-update', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: e.target.checked})});
+      if(!rr.ok){ alert('변경에 실패했습니다.'); }
+      loadPcfVersions();
+    });
+  }catch(e){ box.textContent = '에이전트 버전 정보를 불러오지 못했습니다.'; }
 }
 async function pcFinderSearch(q){
   q = (q||'').trim();
