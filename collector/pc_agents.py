@@ -36,7 +36,9 @@ _CHECK_REQ = {}       # pc_id -> ms (요청 시각)
 AUTO_UPDATE_KEY = 'pc_agent_auto_update'
 UPDATE_OFFERS_PER_MIN = 20
 UPDATE_REOFFER_SEC = 600
-AUTO_UPDATE_MIN_AGENT = (1, 5, 0)   # 이 버전부터 에이전트가 자동 업데이트를 이해한다
+# 이 버전부터 에이전트가 자동 업데이트를 실제로 해낸다. 1.5.0/1.5.1은 교체 도우미가 예약 작업
+# 종료와 함께 죽어 새 파일만 받고 끝나므로(30.15 실측) 안내하지 않는다 -- 10분마다 8MB만 헛받음.
+AUTO_UPDATE_MIN_AGENT = (1, 5, 2)
 _BUILD_CACHE = {}
 _OFFERED = {}         # pc_id -> 안내한 시각(초)
 _OFFER_TIMES = []     # 최근 1분 안내 시각들

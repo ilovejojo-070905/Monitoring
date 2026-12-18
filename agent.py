@@ -59,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.5.1'
+AGENT_VERSION = '1.5.2'
 
 _START_TIME = time.time()
 _LAST_ERROR = None  # most recent local exception message, if any (sample() or the report request itself)
@@ -1587,10 +1587,13 @@ def print_check_summary(c):
 
 # ---- 자동 업데이트 (1.5.0, 2026-12-18 -- PC 500대 규모) ----
 # 서버가 1분 보고 응답에 update={version, sha256, size}를 주면 새 exe를 받아(같은 폴더의
-# InfraSightAgent.new.exe) sha256을 확인하고, 이 프로세스가 끝나기를 기다렸다가 파일을
-# 바꿔치기하는 작은 PowerShell 도우미를 띄운 뒤 종료한다. 실행 중인 exe는 잠겨 있어 직접
-# 덮어쓸 수 없기 때문. 재시작은 예약 작업(1분마다 "안 돌고 있으면 실행")이 맡는다.
-# 설치 폴더가 사용자 프로필(%LOCALAPPDATA%) 아래라 관리자 권한(UAC)이 필요 없다.
+# InfraSightAgent.new.exe) sha256을 확인한 뒤, 실행 중인 자기 exe의 이름을 .old.exe로 바꾸고
+# 새 파일을 그 자리에 놓고 종료한다. 재시작은 예약 작업(1분마다 "안 돌고 있으면 실행")이
+# 맡는다. 설치 폴더가 사용자 프로필(%LOCALAPPDATA%) 아래라 관리자 권한(UAC)이 필요 없다.
+# 1.5.2(2026-12-18, 192.168.30.15 실측): 1.5.0/1.5.1은 "종료를 기다렸다가 바꿔치기하는
+# PowerShell 도우미"를 띄웠는데, 예약 작업이 끝날 때 작업 스케줄러가 그 도우미까지 같이 죽여
+# 새 파일(.new.exe)만 받아 두고 교체는 한 번도 안 됐다. 실행 중인 exe도 이름 바꾸기는 되므로
+# (PyInstaller onefile 실측 확인) 도우미 없이 이 프로세스 안에서 바로 바꾼다.
 UPDATE_NEW_NAME = 'InfraSightAgent.new.exe'
 UPDATE_OLD_NAME = 'InfraSightAgent.old.exe'
 UPDATE_MAX_BYTES = 200 * 1024 * 1024
@@ -1604,19 +1607,26 @@ def _ver_tuple(v):
     return tuple(parts + [0] * (3 - len(parts))) if parts else None
 
 
-def _ps_quote(path):
-    return "'" + str(path).replace("'", "''") + "'"
-
-
 def cleanup_update_leftovers():
-    """지난 업데이트가 남긴 .old.exe(교체 전 파일), 오래된 .new.exe(중간에 실패한 다운로드)를 지운다."""
+    """지난 업데이트가 남긴 .old*.exe(교체 전 파일), 오래된 .new.exe(중간에 실패한 다운로드)를 지운다."""
     if not (IS_WINDOWS and getattr(sys, 'frozen', False)):
         return
     d = os.path.dirname(installed_exe_path())
-    for name, min_age in ((UPDATE_OLD_NAME, 0), (UPDATE_NEW_NAME, 600)):
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for name in names:
+        low = name.lower()
+        if low.startswith('infrasightagent.old') and low.endswith('.exe'):
+            min_age = 0
+        elif low == UPDATE_NEW_NAME.lower():
+            min_age = 600
+        else:
+            continue
         p = os.path.join(d, name)
         try:
-            if os.path.exists(p) and time.time() - os.path.getmtime(p) >= min_age:
+            if time.time() - os.path.getmtime(p) >= min_age:
                 os.remove(p)
         except OSError:
             pass
@@ -1641,18 +1651,26 @@ def _download_update(server, token, dest, expect_size):
     return total, h.hexdigest()
 
 
-def update_helper_script(pids, exe, new, old):
-    """이 프로세스(들)가 끝나면 exe -> old, new -> exe로 바꾸는 PowerShell. 실패하면 원래대로 되돌린다."""
-    return ("$ErrorActionPreference='SilentlyContinue'; "
-            f"Wait-Process -Id {','.join(str(p) for p in pids)} -Timeout 90; Start-Sleep -Seconds 1; "
-            f"$e={_ps_quote(exe)}; $n={_ps_quote(new)}; $o={_ps_quote(old)}; "
-            "Remove-Item -LiteralPath $o -Force; $m=$false; "
-            "for($i=0;$i -lt 60;$i++){ try{ Move-Item -LiteralPath $e -Destination $o -Force -ErrorAction Stop; $m=$true; break } catch { Start-Sleep -Seconds 1 } }; "
-            "if($m){ try{ Move-Item -LiteralPath $n -Destination $e -Force -ErrorAction Stop } catch { Move-Item -LiteralPath $o -Destination $e -Force } }")
+def swap_in_new_exe(exe, new):
+    """exe(실행 중이어도 됨)를 .old로 이름 바꾸고 new를 exe 자리에 놓는다. 실패하면 원래대로 되돌린다."""
+    d = os.path.dirname(exe)
+    old = os.path.join(d, UPDATE_OLD_NAME)
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError:   # 예전 .old가 아직 잡혀 있으면 다른 이름으로
+        old = os.path.join(d, f'InfraSightAgent.old-{int(time.time())}.exe')
+    os.rename(exe, old)
+    try:
+        os.rename(new, exe)
+    except OSError:
+        os.rename(old, exe)
+        raise
+    return old
 
 
 def try_self_update(server, token, info):
-    """새 버전을 받아 교체 도우미를 띄웠으면 True(호출한 쪽은 바로 종료해야 함)."""
+    """새 버전을 받아 exe를 바꿔 놓았으면 True(호출한 쪽은 바로 종료해야 함)."""
     if not (IS_WINDOWS and getattr(sys, 'frozen', False)) or not isinstance(info, dict):
         return False
     exe = installed_exe_path()
@@ -1662,40 +1680,23 @@ def try_self_update(server, token, info):
     sha = str(info.get('sha256') or '').lower()
     if not want or not mine or want <= mine or len(sha) != 64:
         return False
-    d = os.path.dirname(exe)
-    new, old = os.path.join(d, UPDATE_NEW_NAME), os.path.join(d, UPDATE_OLD_NAME)
+    new = os.path.join(os.path.dirname(exe), UPDATE_NEW_NAME)
     try:
         size, digest = _download_update(server, token, new, int(info.get('size') or 0))
         if digest != sha or (info.get('size') and size != int(info['size'])):
             raise RuntimeError('업데이트 파일 검증(sha256) 실패')
+        swap_in_new_exe(exe, new)
     except Exception as e:
-        print('[agent] 자동 업데이트 다운로드 실패:', e)
+        print('[agent] 자동 업데이트 실패:', e)
+        global _LAST_ERROR
+        _LAST_ERROR = f'자동 업데이트 실패: {e}'[:300]
         try:
             os.remove(new)
         except OSError:
             pass
         return False
-    pids = [os.getpid()]
-    try:
-        parent = psutil.Process(os.getppid())
-        if (parent.name() or '').lower() == 'infrasightagent.exe':   # PyInstaller onefile 부트로더
-            pids.append(parent.pid)
-    except Exception:
-        pass
-    cmd = ['powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-Command', update_helper_script(pids, exe, new, old)]
-    base = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    for flags in (base | 0x01000000, base):   # 예약 작업의 job 밖으로(CREATE_BREAKAWAY_FROM_JOB), 안 되면 그냥
-        try:
-            subprocess.Popen(cmd, creationflags=flags, close_fds=True)
-            print(f"[agent] {info.get('version')} 업데이트를 받았습니다. 교체 후 1분 안에 다시 시작합니다.")
-            return True
-        except OSError:
-            continue
-    try:
-        os.remove(new)
-    except OSError:
-        pass
-    return False
+    print(f"[agent] {info.get('version')}(으)로 교체했습니다. 1분 안에 새 버전으로 다시 시작합니다.")
+    return True
 
 
 def run_pc(server, token):
@@ -1721,7 +1722,7 @@ def run_pc(server, token):
                     mon.posture = None
                 if resp.get('update') and try_self_update(server, token, resp['update']):
                     sys.stdout.flush()
-                    os._exit(0)   # 도우미가 이 프로세스 종료를 기다렸다가 exe를 바꾼다
+                    os._exit(0)   # 예약 작업이 1분 안에 새 exe로 다시 띄운다
                 if resp.get('runCheck'):
                     mon.maybe_start_posture(force=True)   # "지금 점검"이면 보안 상태도 새로
                     chk = run_full_check(server)
