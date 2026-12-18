@@ -27,6 +27,7 @@ HIGH_PCT = 90
 REFRESH_MS = 5000
 COLORS = {'ok': (34, 160, 90), 'warn': (230, 160, 20), 'crit': (215, 55, 55), 'down': (120, 120, 120)}
 LABELS = {'ok': '정상', 'warn': '사용률 높음', 'crit': 'InfraSight 연결 끊김', 'down': '에이전트 멈춤'}
+SEV_KO = {'crit': '위험', 'warn': '주의'}
 
 
 # ---------------------------------------------------------------- 순수 로직 (테스트 대상) --
@@ -38,15 +39,36 @@ def load_status(path):
         return None
 
 
+def _connected(st, now):
+    return bool(st.get('lastOkAt')) and now - st['lastOkAt'] <= (st.get('failSec') or FAIL_SEC)
+
+
 def tray_state(st, now=None):
     now = time.time() if now is None else now
     if not st or now - (st.get('updatedAt') or 0) > STALE_SEC:
         return 'down'
-    if not st.get('lastOkAt') or now - st['lastOkAt'] > FAIL_SEC:
+    if not _connected(st, now):
         return 'crit'
-    if any((st.get(k) or 0) >= HIGH_PCT for k in ('cpu', 'mem', 'disk')):
+    sec = (st.get('security') or {}).get('status')
+    if sec == 'crit':
+        return 'crit'
+    if sec == 'warn' or any((st.get(k) or 0) >= HIGH_PCT for k in ('cpu', 'mem', 'disk')):
         return 'warn'
     return 'ok'
+
+
+def state_label(st, now=None):
+    now = time.time() if now is None else now
+    state = tray_state(st, now)
+    if state in ('ok', 'down'):
+        return LABELS[state]
+    if not _connected(st, now):
+        return LABELS['crit']
+    sec = (st.get('security') or {}).get('status')
+    if sec in ('crit', 'warn'):
+        n = len((st.get('security') or {}).get('findings') or [])
+        return f"보안 점검 {SEV_KO[sec]}" + (f' {n}건' if n else '')
+    return LABELS['warn']
 
 
 def _ago(ts, now):
@@ -79,10 +101,21 @@ def menu_lines(st, now=None):
     """메뉴에 보일 정보 줄 (선택 불가 항목)."""
     now = time.time() if now is None else now
     state = tray_state(st, now)
-    lines = [f'InfraSight 에이전트: {LABELS[state]}']
+    lines = [f'InfraSight 에이전트: {state_label(st, now)}']
     if not st:
         lines.append('에이전트 상태 정보가 아직 없습니다')
         return lines
+    if st.get('mode') == 'pc':
+        sec = st.get('security')
+        if sec and sec.get('status') in ('crit', 'warn'):
+            for f in (sec.get('findings') or [])[:6]:
+                lines.append(f"  [{SEV_KO.get(f.get('level'), '')}] {f.get('title')}")
+        elif sec and sec.get('status') == 'good':
+            lines.append('보안 점검: 문제 없음')
+        else:
+            lines.append('보안 점검: 아직 결과 없음')
+        if sec and sec.get('checkedAt'):
+            lines.append(f"  마지막 보안 점검 {_ago(sec['checkedAt'] / 1000, now)}")
     lines.append(f"보고 대상: {st.get('server') or '-'}")
     if st.get('lastOkAt'):
         lines.append(f"마지막 보고 성공: {_ago(st['lastOkAt'], now)} ({datetime.fromtimestamp(st['lastOkAt']):%H:%M:%S})")
@@ -95,13 +128,25 @@ def menu_lines(st, now=None):
     lines.append(f"CPU {st.get('cpu', '-')}% · 메모리 {st.get('mem', '-')}% · 디스크 {st.get('disk', '-')}%")
     for d in (st.get('disks') or [])[:4]:
         lines.append(f"  {d.get('mount', '?')}  {d.get('usedPct', '-')}% 사용 (여유 {d.get('freeGB', '-')}GB)")
+    net = st.get('net') or {}
+    if net:
+        parts = [str(net.get('adapter') or '네트워크')]
+        if net.get('wifiSignal') is not None:
+            parts.append(f"신호 {net['wifiSignal']}%")
+        if net.get('gwMs') is not None:
+            parts.append(f"게이트웨이 {net['gwMs']}ms" + (f" (손실 {net['gwLoss']}%)" if net.get('gwLoss') else ''))
+        if net.get('inetOk') is False:
+            parts.append('인터넷 응답 없음')
+        elif net.get('inetMs') is not None:
+            parts.append(f"인터넷 {net['inetMs']}ms")
+        lines.append(' · '.join(parts))
     lines.append(f"에이전트 {st.get('version') or '-'} · {st.get('hostname') or ''}")
     return lines
 
 
 def tooltip(st, now=None):
     state = tray_state(st, now)
-    t = f'InfraSight 에이전트: {LABELS[state]}'
+    t = f'InfraSight 에이전트: {state_label(st, now)}'
     if st and state != 'down':
         t += f"\nCPU {st.get('cpu', '-')}% · 메모리 {st.get('mem', '-')}% · 디스크 {st.get('disk', '-')}%"
     return t[:127]
@@ -144,7 +189,7 @@ NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 0x10
 MF_STRING, MF_GRAYED, MF_SEPARATOR = 0, 1, 0x800
 TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_NONOTIFY = 0x100, 0x2, 0x80
-CMD_DASHBOARD, CMD_FOLDER, CMD_CLOSE = 1001, 1002, 1003
+CMD_DASHBOARD, CMD_FOLDER, CMD_CLOSE, CMD_CHECK = 1001, 1002, 1003, 1004
 CALLBACK_MSG = WM_APP + 1
 
 LRESULT = ctypes.c_ssize_t
@@ -237,14 +282,19 @@ class AgentTray:
 
     def refresh(self):
         st = load_status(self.status_path)
+        if st and st.get('tray') is False:     # 관리자가 이 PC(그룹)의 아이콘을 끔
+            self.u.DestroyWindow(self.hwnd)
+            return
         state = tray_state(st)
         prev = self.state
         self.st, self.state = st, state
         self.nid.uFlags = NIF_ICON | NIF_TIP
         self.nid.hIcon = self._icon(state)
         self.nid.szTip = tooltip(st)
-        # 연결 끊김/복구는 풍선 알림 (처음 띄울 때는 안 함)
-        if prev in ('ok', 'warn') and state in ('crit', 'down'):
+        # 연결 끊김/복구는 풍선 알림 (서버 모드만 -- PC 사용자 화면에는 알림을 띄우지 않는다)
+        if st and st.get('mode') == 'pc':
+            pass
+        elif prev in ('ok', 'warn') and state in ('crit', 'down'):
             self._balloon('InfraSight 연결 끊김' if state == 'crit' else 'InfraSight 에이전트 멈춤',
                           '이 서버의 상태 보고가 InfraSight에 들어가지 않고 있습니다.')
         elif prev in ('crit', 'down') and state in ('ok', 'warn'):
@@ -265,9 +315,13 @@ class AgentTray:
             if i == 0:
                 self.u.AppendMenuW(h, MF_SEPARATOR, 0, None)
         self.u.AppendMenuW(h, MF_SEPARATOR, 0, None)
-        if dashboard_url((self.st or {}).get('server')):
-            self.u.AppendMenuW(h, MF_STRING, CMD_DASHBOARD, 'InfraSight 대시보드 열기')
-        self.u.AppendMenuW(h, MF_STRING, CMD_FOLDER, '에이전트 폴더 열기')
+        if (self.st or {}).get('mode') == 'pc':
+            if (self.st or {}).get('agentExe'):
+                self.u.AppendMenuW(h, MF_STRING, CMD_CHECK, '지금 점검 (네트워크·PC 상태)')
+        else:
+            if dashboard_url((self.st or {}).get('server')):
+                self.u.AppendMenuW(h, MF_STRING, CMD_DASHBOARD, 'InfraSight 대시보드 열기')
+            self.u.AppendMenuW(h, MF_STRING, CMD_FOLDER, '에이전트 폴더 열기')
         self.u.AppendMenuW(h, MF_SEPARATOR, 0, None)
         self.u.AppendMenuW(h, MF_STRING, CMD_CLOSE, '아이콘 닫기 (에이전트 보고는 계속됩니다)')
         pt = wintypes.POINT()
@@ -279,6 +333,17 @@ class AgentTray:
         self._command(cmd)
 
     def _command(self, cmd):
+        if cmd == CMD_CHECK:
+            exe = (self.st or {}).get('agentExe')
+            if exe and os.path.exists(exe):
+                try:
+                    import subprocess
+                    subprocess.Popen([exe, '--check'], creationflags=0x00000010)   # CREATE_NEW_CONSOLE: 점검 결과 창
+                except Exception:
+                    pass
+            return
+        if cmd == CMD_DASHBOARD and (self.st or {}).get('mode') == 'pc':
+            return
         if cmd == CMD_DASHBOARD:
             url = dashboard_url((self.st or {}).get('server'))
             if url:

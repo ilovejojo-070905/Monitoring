@@ -59,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.7.0'
+AGENT_VERSION = '1.8.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -677,10 +677,11 @@ def _stop_tray():
             pass
 
 
-def install_tray():
-    """서버 모드 Windows 설치본: 아이콘 복사본/실행 스크립트/로그인 시 실행 작업을 맞춰 두고, 안 떠 있으면 띄운다.
-    매 시작마다 불려도 이미 맞으면 아무것도 바꾸지 않는다. 어떤 실패도 에이전트 동작에 영향 없음."""
-    if not IS_WINDOWS or not getattr(sys, 'frozen', False) or AGENT_MODE == 'pc':
+def install_tray(allow_pc=False):
+    """Windows 설치본: 아이콘 복사본/실행 스크립트/로그인 시 실행 작업을 맞춰 두고, 안 떠 있으면 띄운다.
+    매 시작마다 불려도 이미 맞으면 아무것도 바꾸지 않는다. 어떤 실패도 에이전트 동작에 영향 없음.
+    PC 모드는 서버가 보고 응답으로 "아이콘 켬"(그룹별 설정)을 줄 때만 allow_pc=True로 부른다."""
+    if not IS_WINDOWS or not getattr(sys, 'frozen', False) or (AGENT_MODE == 'pc' and not allow_pc):
         return False
     try:
         src = os.path.abspath(sys.executable)
@@ -721,6 +722,36 @@ def install_tray():
     except Exception as e:
         print('[agent] 상태 아이콘 설정 실패 (모니터링에는 영향 없음):', e)
         return False
+
+
+def pc_status_from_report(status, rep):
+    """PC 모드 1분 보고 -> 아이콘에 보일 값."""
+    if not isinstance(rep, dict):
+        return status
+    disk = rep.get('disk') or {}
+    net = rep.get('net') or {}
+    lat = rep.get('lat') or {}
+    free_pct = disk.get('sysFreePct')
+    status.update(
+        cpu=(rep.get('cpu') or {}).get('avg'), mem=(rep.get('mem') or {}).get('pct'),
+        disk=round(100 - free_pct, 1) if isinstance(free_pct, (int, float)) else None,
+        disks=[{'mount': (os.environ.get('SystemDrive') or 'C:') + '\\', 'usedPct': round(100 - free_pct, 1),
+                'freeGB': disk.get('sysFreeGB')}] if isinstance(free_pct, (int, float)) else [],
+        net={'adapter': net.get('adapter'), 'linkMbps': net.get('linkMbps'),
+             'wifiSignal': (net.get('wifi') or {}).get('signalPct') if isinstance(net.get('wifi'), dict) else None,
+             'gwMs': lat.get('gwMs'), 'gwLoss': lat.get('gwLoss'), 'inetMs': lat.get('inetMs'), 'inetOk': lat.get('inetOk')})
+    return status
+
+
+def apply_tray_setting(want, applied):
+    """서버가 준 아이콘 켬/끔을 반영 (바뀔 때만). 끄면 아이콘도 status.json을 보고 스스로 닫힌다."""
+    if want is None or want == applied:
+        return applied
+    if want:
+        install_tray(allow_pc=True)
+    elif os.path.exists(tray_exe_path()) or _tray_processes():
+        uninstall_tray()
+    return want
 
 
 def uninstall_tray():
@@ -1968,6 +1999,13 @@ def run_pc(server, token):
     mon._disk_busy()
     next_report = time.time() + 5   # 시작 직후 첫 보고(서버에 바로 나타나게)
     global _LAST_ERROR
+    # 상태 아이콘(1.8.0): 서버가 이 PC에 아이콘을 켜 두면(그룹별 설정) 로그인 화면에 뜬다. 보고 주기가 1분이라
+    # "연결 끊김" 판정은 3분. 아이콘 관련 실패는 전부 무시 -- 보고에는 영향 없음.
+    status = {'mode': 'pc', 'server': server, 'version': AGENT_VERSION, 'hostname': platform.node(),
+              'agentExe': installed_exe_path() if getattr(sys, 'frozen', False) else None,
+              'failSec': 3 * PC_REPORT_INTERVAL, 'lastOkAt': None, 'lastError': None, 'lastErrorAt': None,
+              'tray': None, 'security': None}
+    tray_applied = None
     while True:
         try:
             mon.sample()
@@ -1979,6 +2017,16 @@ def run_pc(server, token):
             try:
                 rep = mon.build_report()
                 resp = mon.send(rep)
+                try:
+                    pc_status_from_report(status, rep)
+                    status['lastOkAt'] = time.time()
+                    if 'tray' in resp:
+                        status['tray'] = bool(resp['tray'])
+                        status['security'] = resp.get('security')
+                        write_local_status(status, min_interval=0)
+                        tray_applied = apply_tray_setting(status['tray'], tray_applied)
+                except Exception:
+                    pass
                 if 'posture' in rep and resp.get('ok'):
                     mon.posture = None
                 if resp.get('update') and try_self_update(server, token, resp['update']):
@@ -1995,6 +2043,9 @@ def run_pc(server, token):
             except Exception as e:
                 print('[agent] PC report failed:', e)
                 _LAST_ERROR = str(e)[:300]
+                status['lastError'], status['lastErrorAt'] = str(e)[:200], time.time()
+        if tray_applied:
+            write_local_status(status)   # 아이콘이 켜진 PC만 (5초에 한 번, 실패 무시)
         time.sleep(PC_SAMPLE_SEC)
 
 

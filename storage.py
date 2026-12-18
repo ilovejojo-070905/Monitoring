@@ -793,7 +793,8 @@ def init_db():
         alert_min_severity TEXT NOT NULL DEFAULT 'warn',
         note TEXT NOT NULL DEFAULT '',
         sort INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER
+        created_at INTEGER,
+        tray INTEGER DEFAULT NULL
     )''')
     # 에이전트별 마지막으로 받아들인 보고 시각 (collector/report_clock.py) -- key는
     # 'dev:<장비 id>' / 'pc:<PC id>'. 시계가 틀린 PC의 보고를 재전송과 구분하는 기준.
@@ -941,6 +942,10 @@ def migrate_db():
     existing_pc_agents = {r['name'] for r in conn.execute('PRAGMA table_info(pc_agents)').fetchall()}
     if existing_pc_agents and 'group_id' not in existing_pc_agents:
         conn.execute('ALTER TABLE pc_agents ADD COLUMN group_id INTEGER DEFAULT NULL')
+    # PC 상태 아이콘 그룹별 표시 (NULL=기본 설정 따름, 1=켬, 0=끔)
+    existing_pc_groups = {r['name'] for r in conn.execute('PRAGMA table_info(pc_groups)').fetchall()}
+    if existing_pc_groups and 'tray' not in existing_pc_groups:
+        conn.execute('ALTER TABLE pc_groups ADD COLUMN tray INTEGER DEFAULT NULL')
     conn.commit()
     conn.close()
 
@@ -3951,7 +3956,7 @@ def list_pc_agents():
     return [dict(r) for r in rows]
 
 
-_PC_GROUP_FIELDS = ('name', 'cidrs', 'host_patterns', 'alert_emails', 'alert_min_severity', 'note', 'sort')
+_PC_GROUP_FIELDS = ('name', 'cidrs', 'host_patterns', 'alert_emails', 'alert_min_severity', 'note', 'sort', 'tray')
 
 
 def pc_group_list():

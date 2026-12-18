@@ -74,7 +74,9 @@ def normalize(data):
         sort = int(data.get('sort') or 0)
     except (TypeError, ValueError):
         sort = 0
-    return {'name': name, 'cidrs': '\n'.join(cidrs), 'host_patterns': '\n'.join(patterns),
+    tray = data.get('tray')
+    tray = None if tray in (None, '', 'inherit') else (1 if tray in (True, 1, '1', 'on', 'true') else 0)
+    return {'tray': tray, 'name': name, 'cidrs': '\n'.join(cidrs), 'host_patterns': '\n'.join(patterns),
             'alert_emails': '\n'.join(emails), 'alert_min_severity': sev,
             'note': str(data.get('note') or '').strip()[:200], 'sort': max(-1000, min(1000, sort))}
 
@@ -101,7 +103,7 @@ def _compiled():
         groups.append({'id': g['id'], 'name': g['name'], 'nets': nets,
                        'patterns': [p.lower() for p in _split(g.get('host_patterns'))],
                        'emails': _split(g.get('alert_emails')), 'minSeverity': g.get('alert_min_severity') or 'warn',
-                       'row': g})
+                       'tray': g.get('tray'), 'row': g})
     with _LOCK:
         _CACHE = groups
     return groups
@@ -111,7 +113,7 @@ def public(g):
     row = g['row']
     return {'id': g['id'], 'name': g['name'], 'cidrs': _split(row.get('cidrs')), 'hostPatterns': _split(row.get('host_patterns')),
             'alertEmails': g['emails'], 'alertMinSeverity': g['minSeverity'], 'note': row.get('note') or '',
-            'sort': row.get('sort') or 0}
+            'sort': row.get('sort') or 0, 'tray': None if g.get('tray') is None else bool(g['tray'])}
 
 
 def match_rules(groups, ip, hostname):
@@ -178,6 +180,26 @@ def for_device_id(device_id):
     return {'name': g['name'], 'emails': g['emails'], 'minSeverity': g['minSeverity']} if g else None
 
 
+TRAY_SETTING = 'pc_tray_default'
+
+
+def tray_default():
+    """PC 상태 아이콘 기본값 (그룹이 "기본 따름"이거나 그룹 없는 PC). 처음에는 꺼짐."""
+    return storage.get_setting(TRAY_SETTING) == '1'
+
+
+def set_tray_default(enabled):
+    storage.set_setting(TRAY_SETTING, '1' if enabled else '0')
+
+
+def tray_for(group_id, ip, hostname, groups=None):
+    """이 PC에 상태 아이콘을 띄울지: 그룹 설정(켬/끔)이 있으면 그것, 아니면 기본값."""
+    g, _manual = resolve(group_id, ip, hostname, groups)
+    if g and g.get('tray') is not None:
+        return bool(g['tray'])
+    return tray_default()
+
+
 def overview(pc_items):
     """그룹 관리 화면용: 그룹 목록 + 그룹별 PC 수/켜진 수 (pc_items는 annotate된 PC 목록)."""
     groups = _compiled()
@@ -190,7 +212,7 @@ def overview(pc_items):
         tgt['online'] += 1 if it.get('online') else 0
         if st is not None:
             st['manual' if it.get('groupManual') else 'auto'] += 1
-    return {'groups': [dict(public(g), **stats[g['id']]) for g in groups], 'ungrouped': none}
+    return {'groups': [dict(public(g), **stats[g['id']]) for g in groups], 'ungrouped': none, 'trayDefault': tray_default()}
 
 
 def preview(data, pc_items):

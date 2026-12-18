@@ -3720,6 +3720,93 @@ def test_agent_tray():
     check('TR16 --tray option exists', '--tray' in r.stdout)
 
 
+def test_pc_tray():
+    """PC 상태 아이콘: 그룹별 켬/끔(기본 끔), 보고 응답에 아이콘 여부+보안 요약, PC 모드 표시."""
+    from collector import pc_groups, pc_security
+    import agent_tray
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pctray_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'pctray.db')
+    pc_groups.invalidate()
+    try:
+        storage.init_db()
+        check('PT1 default is OFF (no icon on 500 PCs until an admin turns it on)', pc_groups.tray_default() is False)
+        g_it = storage.pc_group_save(None, pc_groups.normalize({'name': 'IT팀', 'hostPatterns': 'IT-*', 'tray': '1'}))
+        g_off = storage.pc_group_save(None, pc_groups.normalize({'name': '영업', 'hostPatterns': 'SALES-*', 'tray': '0'}))
+        storage.pc_group_save(None, pc_groups.normalize({'name': '총무', 'hostPatterns': 'GA-*', 'tray': 'inherit'}))
+        pc_groups.invalidate()
+        f = lambda host: pc_groups.tray_for(None, '10.0.0.1', host)
+        check('PT2 group ON shows, group OFF hides, inherit/no group follow default (off)',
+              (f('IT-01'), f('SALES-01'), f('GA-01'), f('X-01')) == (True, False, False, False))
+        pc_groups.set_tray_default(True)
+        check('PT3 default ON: inherit/no-group PCs show, group OFF still hidden',
+              (f('IT-01'), f('SALES-01'), f('GA-01'), f('X-01')) == (True, False, True, True))
+        check('PT4 manual assignment decides the group for the icon too', pc_groups.tray_for(g_it, '10.0.0.1', 'SALES-9') is True)
+        pub = {g['name']: g['tray'] for g in pc_groups.overview([])['groups']}
+        check('PT5 group list shows tray on/off/inherit', pub == {'IT팀': True, '영업': False, '총무': None}, pub)
+        # 보고 응답
+        storage.create_user('ut_tray_admin', 'Unittest-Pass-123!', 'ADMIN')
+        pc_id = storage.enroll_pc_agent('m-t', 'IT-05', 'aa:00:00:00:00:09', 'Windows 11', 'tok-tray')
+        storage.save_pc_security(pc_id, 1000, '{}', 'crit', 70, json.dumps([
+            {'key': 'av', 'level': 'crit', 'title': '백신 꺼짐'}, {'key': 'x', 'level': 'info', 'title': '참고'}], ensure_ascii=False))
+        c = server.app.test_client()
+        r = c.post('/api/pc-agent/report', json={'token': 'tok-tray', 'ts': int(time.time() * 1000), 'hostname': 'IT-05',
+                                                 'agentVersion': '1.8.0', 'net': {'ip': '10.0.0.5'}})
+        j = r.get_json()
+        check('PT6 report reply tells the PC to show the icon + security summary (crit/warn findings only)',
+              r.status_code == 200 and j.get('tray') is True and j['security']['status'] == 'crit'
+              and j['security']['findings'] == [{'level': 'crit', 'title': '백신 꺼짐'}], j)
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        adm = _zt_client('ut_tray_admin', 'ADMIN', '192.168.30.36')
+        r = adm.put('/api/pc-groups/tray-default', json={'enabled': False}, headers=hdr)
+        check('PT7 ADMIN changes the default', r.status_code == 200 and r.get_json()['trayDefault'] is False)
+        r = adm.put(f'/api/pc-groups/{g_it}', json={'name': 'IT팀', 'hostPatterns': 'IT-*', 'tray': '0'}, headers=hdr)
+        pc_groups.invalidate()
+        r = c.post('/api/pc-agent/report', json={'token': 'tok-tray', 'ts': int(time.time() * 1000) + 1, 'hostname': 'IT-05',
+                                                 'agentVersion': '1.8.0', 'net': {'ip': '10.0.0.5'}})
+        check('PT8 turning the group off is sent on the next report', r.get_json().get('tray') is False)
+        pc_security.reassess_all()
+        check('PT9 tray summary follows re-judged status (cache keyed on content, not only time)',
+              pc_security.tray_summary(pc_id)['status'] == storage.load_pc_security(pc_id)['status'])
+    finally:
+        storage.DB_PATH = orig_path
+        pc_groups.invalidate()
+        shutil.rmtree(test_dir, ignore_errors=True)
+    # 아이콘 (PC 모드)
+    now = 1_800_000_000.0
+    pc = {'mode': 'pc', 'server': 'http://192.168.30.36:5057', 'version': '1.8.0', 'hostname': 'IT-05', 'failSec': 180,
+          'lastOkAt': now - 90, 'updatedAt': now - 3, 'cpu': 10, 'mem': 40, 'disk': 50, 'agentExe': 'C:\\x\\InfraSightAgent.exe',
+          'security': {'status': 'good', 'findings': [], 'checkedAt': (now - 3600) * 1000},
+          'net': {'adapter': 'Wi-Fi', 'wifiSignal': 80, 'gwMs': 2.0, 'inetMs': 30.0, 'inetOk': True}, 'tray': True}
+    check('PT10 PC: 90 s since the last 1-minute report is still connected (3-minute rule)', agent_tray.tray_state(pc, now) == 'ok')
+    bad = dict(pc, security={'status': 'crit', 'findings': [{'level': 'crit', 'title': '백신 꺼짐'}], 'checkedAt': now * 1000})
+    check('PT11 PC security crit -> red with the problem in the label', agent_tray.tray_state(bad, now) == 'crit'
+          and agent_tray.state_label(bad, now) == '보안 점검 위험 1건')
+    lines = agent_tray.menu_lines(bad, now)
+    check('PT12 PC menu lists findings and network (Wi-Fi signal, gateway, internet)',
+          any('[위험] 백신 꺼짐' in l for l in lines) and any('신호 80%' in l and '게이트웨이 2.0ms' in l for l in lines), lines)
+    check('PT13 PC: over 3 minutes without a report -> connection lost', agent_tray.state_label(dict(pc, lastOkAt=now - 400), now) == 'InfraSight 연결 끊김')
+    st = agent.pc_status_from_report({}, {'cpu': {'avg': 12.0}, 'mem': {'pct': 55}, 'disk': {'sysFreePct': 30.0, 'sysFreeGB': 70.5},
+                                         'net': {'adapter': 'Ethernet', 'linkMbps': 1000, 'wifi': None}, 'lat': {'gwMs': 1.0, 'inetOk': True}})
+    check('PT14 agent maps the PC report to icon values (disk used = 100 - free)',
+          st['disk'] == 70.0 and st['disks'][0]['freeGB'] == 70.5 and st['net']['adapter'] == 'Ethernet' and st['net']['wifiSignal'] is None, st)
+    calls = []
+    orig_i, orig_u, orig_e = agent.install_tray, agent.uninstall_tray, agent.tray_exe_path
+    agent.install_tray = lambda allow_pc=False: calls.append(('install', allow_pc))
+    agent.uninstall_tray = lambda: calls.append(('uninstall',))
+    agent.tray_exe_path = lambda: os.path.join(tempfile.gettempdir(), 'no-such-tray.exe')
+    try:
+        a = agent.apply_tray_setting(True, None)
+        a = agent.apply_tray_setting(True, a)
+        a = agent.apply_tray_setting(False, a)
+        check('PT15 tray applied only when the server setting changes (install with allow_pc, no repeated work)',
+              calls == [('install', True)] and a is False, calls)
+    finally:
+        agent.install_tray, agent.uninstall_tray, agent.tray_exe_path = orig_i, orig_u, orig_e
+    src = open('agent_tray.py', encoding='utf-8').read()
+    check('PT16 no balloon pop-ups on user PCs (PC mode skips notifications)', "st.get('mode') == 'pc'" in src and 'pass' in src)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3784,6 +3871,7 @@ def main():
         test_pc_agent_version_persisted_immediately,
         test_pc_groups,
         test_agent_tray,
+        test_pc_tray,
     ):
         try:
             fn()

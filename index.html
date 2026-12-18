@@ -5820,6 +5820,7 @@ function renderPcSecSkeleton(){
     <div class="card">
       <div class="card-head"><div><h3>PC 그룹 (부서·위치)</h3><span class="sub">IP 대역이나 PC 이름 패턴으로 자동으로 묶입니다 (PC별 직접 지정이 우선). 그룹마다 알림 받을 이메일을 정하면 그 그룹 PC의 장애가 전체 알림과 함께 담당자에게도 갑니다.</span></div>
         <button type="button" class="btn primary" id="pcgrp-new" style="margin-left:auto;display:none">그룹 추가</button></div>
+      <div id="pcgrp-tray" style="font-size:12.5px;margin-bottom:10px"></div>
       <div id="pcgrp-form"></div>
       <div id="pcgrp-list"><div class="empty-note">불러오는 중…</div></div>
     </div>
@@ -6026,15 +6027,32 @@ function renderPcGroupList(){
   const gs = PCGROUPS.groups || [], un = PCGROUPS.ungrouped || {total:0, online:0};
   const admin = CURRENT_ROLE==='ADMIN';
   const nb = $('#pcgrp-new'); if(nb) nb.style.display = admin ? '' : 'none';
+  const trayDef = !!PCGROUPS.trayDefault;
+  const tb = $('#pcgrp-tray');
+  if(tb){
+    tb.innerHTML = `<b>PC 상태 아이콘</b> (사용자 PC 작업 표시줄 오른쪽 아래, 에이전트 1.8.0 이상) — 기본값:
+      ${admin ? `<select id="pcgrp-tray-def"><option value="0" ${trayDef?'':'selected'}>끔</option><option value="1" ${trayDef?'selected':''}>켬</option></select>` : `<b>${trayDef?'켬':'끔'}</b>`}
+      <span style="color:var(--text-dim)">그룹마다 따로 켜고 끌 수 있고(그룹 수정), 그룹 없는 PC는 기본값을 따릅니다. 바꾸면 각 PC에 1분 안에 반영됩니다. 사용자에게 알림 팝업은 띄우지 않습니다.</span>
+      <span id="pcgrp-tray-msg" style="margin-left:6px"></span>`;
+    const ts = $('#pcgrp-tray-def');
+    if(ts) ts.addEventListener('change', async ()=>{
+      const on = ts.value === '1';
+      if(!confirm(on ? '기본값을 "켬"으로 바꾸면, 그룹에서 끄지 않은 모든 PC에 아이콘이 나타납니다. 바꿀까요?' : '기본값을 "끔"으로 바꿀까요? (그룹에서 켠 PC는 그대로 켜짐)')){ ts.value = trayDef ? '1' : '0'; return; }
+      const rr = await apiFetch('/api/pc-groups/tray-default', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: on})});
+      if(rr.ok){ PCGROUPS = await rr.json(); renderPcGroupList(); const m = $('#pcgrp-tray-msg'); if(m){ m.style.color = 'var(--good)'; m.textContent = '저장했습니다 (1분 안에 PC에 반영)'; } }
+    });
+  }
+  const trayCell = g => g.tray === null || g.tray === undefined ? `<span style="color:var(--text-dim)">기본(${trayDef?'켬':'끔'})</span>` : (g.tray ? '<b style="color:var(--good)">켬</b>' : '끔');
   if(!gs.length){ el.innerHTML = `<div class="empty-note">아직 그룹이 없습니다.${admin?' [그룹 추가]로 부서·층별 IP 대역이나 PC 이름 패턴을 정하면 PC가 자동으로 묶입니다.':''}</div>`; return; }
   const rules = g => [...(g.cidrs||[]).map(c=>`<span class="mono">${escapeHtml(c)}</span>`), ...(g.hostPatterns||[]).map(h=>`<span class="mono">${escapeHtml(h)}</span>`)].join(', ') || '<span style="color:var(--text-dim)">규칙 없음 (직접 지정만)</span>';
-  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>그룹</th><th>자동 배정 규칙 (IP 대역 · PC 이름)</th><th>PC</th><th>알림 이메일</th>${admin?'<th></th>':''}</tr></thead><tbody>
+  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>그룹</th><th>자동 배정 규칙 (IP 대역 · PC 이름)</th><th>PC</th><th>알림 이메일</th><th>상태 아이콘</th>${admin?'<th></th>':''}</tr></thead><tbody>
     ${gs.map(g=>`<tr><td><b>${escapeHtml(g.name)}</b>${g.note?`<div style="font-size:11px;color:var(--text-dim)">${escapeHtml(g.note)}</div>`:''}</td>
       <td style="font-size:12px">${rules(g)}</td>
       <td style="font-size:12px;white-space:nowrap">${g.total}대 <span style="color:var(--text-dim)">(켜짐 ${g.online}${g.manual?`, 직접 ${g.manual}`:''})</span></td>
       <td style="font-size:12px">${(g.alertEmails||[]).length ? (g.alertEmails||[]).map(escapeHtml).join('<br>') + ` <span style="color:var(--text-dim)">(${g.alertMinSeverity==='crit'?'위험만':'주의 이상'})</span>` : '<span style="color:var(--text-dim)">-</span>'}</td>
+      <td style="font-size:12px;white-space:nowrap">${trayCell(g)}</td>
       ${admin?`<td style="white-space:nowrap"><button type="button" class="btn" data-pcgrp-edit="${g.id}">수정</button> <button type="button" class="btn danger" data-pcgrp-del="${g.id}">삭제</button></td>`:''}</tr>`).join('')}
-    <tr><td style="color:var(--text-dim)">그룹 없음</td><td></td><td style="font-size:12px">${un.total}대 <span style="color:var(--text-dim)">(켜짐 ${un.online})</span></td><td></td>${admin?'<td></td>':''}</tr>
+    <tr><td style="color:var(--text-dim)">그룹 없음</td><td></td><td style="font-size:12px">${un.total}대 <span style="color:var(--text-dim)">(켜짐 ${un.online})</span></td><td></td><td style="font-size:12px">${trayCell({tray:null})}</td>${admin?'<td></td>':''}</tr>
     </tbody></table></div>`;
   el.querySelectorAll('[data-pcgrp-edit]').forEach(b=>b.addEventListener('click', ()=>pcGroupForm(gs.find(g=>g.id===Number(b.dataset.pcgrpEdit)))));
   el.querySelectorAll('[data-pcgrp-del]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -6046,12 +6064,13 @@ function renderPcGroupList(){
 }
 function pcGroupForm(g){
   const box = $('#pcgrp-form'); if(!box) return;
-  g = g || {name:'', cidrs:[], hostPatterns:[], alertEmails:[], alertMinSeverity:'warn', note:'', sort:0};
+  g = g || {name:'', cidrs:[], hostPatterns:[], alertEmails:[], alertMinSeverity:'warn', note:'', sort:0, tray:null};
   box.innerHTML = `<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;background:var(--surface-2)">
     <div style="font-weight:600;margin-bottom:8px">${g.id?`"${escapeHtml(g.name)}" 그룹 수정`:'새 그룹'}</div>
     <div style="display:flex;gap:12px;flex-wrap:wrap">
       <div class="field" style="width:220px"><label>그룹 이름 (예: 영업팀, 본관 3층)</label><input type="text" id="pcgrp-name" maxlength="40" value="${escapeHtml(g.name)}"></div>
       <div class="field" style="width:110px"><label>순서 (작을수록 먼저)</label><input type="number" id="pcgrp-sort" value="${g.sort||0}"></div>
+      <div class="field" style="width:200px"><label>PC 상태 아이콘</label><select id="pcgrp-tray-sel"><option value="inherit" ${g.tray===null||g.tray===undefined?'selected':''}>기본값 따름 (${PCGROUPS&&PCGROUPS.trayDefault?'켬':'끔'})</option><option value="1" ${g.tray===true?'selected':''}>켬</option><option value="0" ${g.tray===false?'selected':''}>끔</option></select></div>
       <div class="field" style="flex:1;min-width:200px"><label>메모</label><input type="text" id="pcgrp-note" maxlength="200" value="${escapeHtml(g.note||'')}"></div>
     </div>
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px">
@@ -6065,7 +6084,8 @@ function pcGroupForm(g){
       <button type="button" class="btn primary" id="pcgrp-save" style="white-space:nowrap">저장</button><button type="button" class="btn" id="pcgrp-preview" style="white-space:nowrap">맞는 PC 미리보기</button><button type="button" class="btn" id="pcgrp-cancel" style="white-space:nowrap">취소</button>
       <span id="pcgrp-msg" style="font-size:12px"></span></div></div>`;
   const body = () => ({name: $('#pcgrp-name').value, sort: $('#pcgrp-sort').value, note: $('#pcgrp-note').value, cidrs: $('#pcgrp-cidrs').value,
-                       hostPatterns: $('#pcgrp-hosts').value, alertEmails: $('#pcgrp-emails').value, alertMinSeverity: $('#pcgrp-sev').value});
+                       hostPatterns: $('#pcgrp-hosts').value, alertEmails: $('#pcgrp-emails').value, alertMinSeverity: $('#pcgrp-sev').value,
+                       tray: $('#pcgrp-tray-sel').value});
   const msg = (t, c) => { const m = $('#pcgrp-msg'); m.style.color = c || 'var(--text-dim)'; m.textContent = t; };
   $('#pcgrp-cancel').addEventListener('click', ()=>{ box.innerHTML = ''; });
   $('#pcgrp-preview').addEventListener('click', async ()=>{

@@ -397,6 +397,31 @@ def reassess_all(now_ms=None):
     return {'newCrit': len(new_crit), 'total': len(changes)}
 
 
+_TRAY_CACHE = {}   # pc_id -> (저장 시각, 요약) -- 1분 보고마다 JSON을 다시 풀지 않게
+
+
+def tray_summary(pc_id):
+    """PC 상태 아이콘에 보낼 보안 점검 요약 (저장된 마지막 판정). 결과가 없으면 None."""
+    row = storage.load_pc_security(pc_id)
+    if not row:
+        return None
+    cached = _TRAY_CACHE.get(pc_id)
+    key = (row['ts'], row.get('status'), row.get('findings'))   # 정책 변경으로 다시 판정되면 ts가 같아도 바뀜
+    if cached and cached[0] == key:
+        return cached[1]
+    try:
+        findings = json.loads(row.get('findings') or '[]')
+    except Exception:
+        findings = []
+    out = {'status': row.get('status'), 'checkedAt': row['ts'],
+           'findings': [{'level': f.get('level'), 'title': str(f.get('title') or '')[:60]}
+                        for f in findings if isinstance(f, dict) and f.get('level') in ('crit', 'warn')][:8]}
+    if len(_TRAY_CACHE) > 5000:
+        _TRAY_CACHE.clear()
+    _TRAY_CACHE[pc_id] = (key, out)
+    return out
+
+
 def overview(now_ms=None):
     """화면용: PC마다 상태/점수/위반 항목 + 요약 개수."""
     now_ms = now_ms or int(time.time() * 1000)

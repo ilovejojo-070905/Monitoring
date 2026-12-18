@@ -3350,6 +3350,13 @@ def api_pc_agent_report():
     body.pop('token', None)
     body['_clockSkewMs'] = skew
     resp = pc_agents.ingest_report(pc_row, body, request.remote_addr)
+    # 상태 아이콘 (1.8.0~): 이 PC에 아이콘을 띄울지(그룹별 설정) + 보안 점검 요약. 실패해도 보고 자체는 정상 처리
+    try:
+        resp['tray'] = pc_groups.tray_for(pc_row.get('group_id'), (body.get('net') or {}).get('ip') or request.remote_addr,
+                                          body.get('hostname') or pc_row.get('hostname'))
+        resp['security'] = pc_security.tray_summary(pc_row['id'])
+    except Exception as e:
+        app_logger.warning('PC 상태 아이콘 정보 실패 (%s): %s', pc_row.get('id'), e)
     offer = pc_agents.update_offer(pc_row['id'], body.get('agentVersion'), _agent_exe_path())
     if offer:
         resp['update'] = offer
@@ -3454,6 +3461,16 @@ def api_pc_groups_delete(group_id):
     storage.pc_group_delete(group_id)
     pc_groups.invalidate()
     audit('PC_GROUP_DELETE', target=str(group_id), details=g['name'])
+    return jsonify(pc_groups.overview(pc_groups.annotate(pc_agents.list_summaries())))
+
+
+@app.put('/api/pc-groups/tray-default')
+@require_role('ADMIN')
+def api_pc_groups_tray_default():
+    """PC 상태 아이콘 기본값 (그룹이 "기본 따름"이거나 그룹 없는 PC). PC는 다음 보고(1분 안)에 반영."""
+    enabled = bool((request.get_json(force=True) or {}).get('enabled'))
+    pc_groups.set_tray_default(enabled)
+    audit('PC_TRAY_DEFAULT', details='켬' if enabled else '끔')
     return jsonify(pc_groups.overview(pc_groups.annotate(pc_agents.list_summaries())))
 
 
