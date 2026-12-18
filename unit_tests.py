@@ -3497,6 +3497,33 @@ def test_pc_agent_auto_update():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_pc_agent_silent_install():
+    """조용한 설치(--silent, GPO 로그온 스크립트): 로그인마다 실행돼도 안전 + 관리자 권한 없는 자동 시작."""
+    d = tempfile.mkdtemp(prefix='infrasight_silent_')
+    try:
+        exe = os.path.join(d, 'InfraSightAgent.exe')
+        open(exe, 'wb').write(b'x')
+        check('SI1 agent already running -> silent install does nothing',
+              agent.silent_should_skip(exe, (1, 6, 0), True, None)[0])
+        check('SI2 installed version newer (auto-updated) -> never downgraded by the logon script',
+              agent.silent_should_skip(exe, (1, 6, 0), False, (1, 7, 0)) == (True, '같거나 새 버전이 이미 설치됨'))
+        check('SI3 installed but older and stopped -> install/upgrade proceeds',
+              agent.silent_should_skip(exe, (1, 6, 0), False, (1, 5, 3))[0] is False)
+        check('SI4 not installed at all -> install proceeds',
+              agent.silent_should_skip(os.path.join(d, 'none.exe'), (1, 6, 0), False, None)[0] is False)
+        blob = b'MZ' + 'FileVersion'.encode('utf-16-le') + b'\0\0\0\0' + '1.6.0'.encode('utf-16-le') + b'\0\0'
+        open(exe, 'wb').write(blob)
+        check('SI5 agent reads the installed exe version resource', agent.exe_file_version(exe) == (1, 6, 0))
+        cmd = agent._REGISTER_USER_TASK_PS.format(exe=agent._ps_literal("C:\\Users\\o'neil\\a.exe"), dir="'d'", user="'u'", name="'n'")
+        check('SI6 no-admin autostart is a per-user Interactive task with 1-minute re-check, paths safely quoted',
+              '-LogonType Interactive' in cmd and 'RepetitionInterval (New-TimeSpan -Minutes 1)' in cmd and "o''neil" in cmd
+              and 'S4U' not in cmd and 'RunAs' not in cmd)
+        r = __import__('subprocess').run([sys.executable, 'agent.py', '--help'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+        check('SI7 --silent / --no-shortcut options exist', '--silent' in r.stdout and '--no-shortcut' in r.stdout, r.stdout[-300:])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3557,6 +3584,7 @@ def main():
         test_netsec_unknown_devices_quarantine_snmp,
         test_pc_security_scale_alert_grouping,
         test_pc_agent_auto_update,
+        test_pc_agent_silent_install,
     ):
         try:
             fn()

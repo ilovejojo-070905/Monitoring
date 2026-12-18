@@ -59,9 +59,10 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.5.3'
+AGENT_VERSION = '1.6.0'
 
 _START_TIME = time.time()
+SILENT = False
 _LAST_ERROR = None  # most recent local exception message, if any (sample() or the report request itself)
 
 # Marker + JSON payload the server appends after the compiled exe's own bytes
@@ -444,6 +445,55 @@ def startup_task_is_s4u(expected_exe=None):
         return False
 
 
+# 관리자 권한 없이 등록하는 "이 사용자 전용" 예약 작업 (1.6.0, 2026-12-18 -- 조용한 설치/GPO 배포).
+# 로그인한 동안만 돌지만(Interactive) 1분마다 "안 돌고 있으면 실행"이 있어 자동 업데이트 뒤
+# 재시작과 비정상 종료 복구가 된다. 예전에는 관리자 권한이 없으면 시작프로그램 폴더(.vbs)뿐이라
+# 업데이트로 한 번 종료되면 다음 로그인까지 꺼져 있었다. 실패하면(정책으로 막힘 등) 예전 방식.
+_REGISTER_USER_TASK_PS = (
+    "$ErrorActionPreference='Stop'; "
+    "$a=New-ScheduledTaskAction -Execute {exe} -WorkingDirectory {dir}; "
+    "$t1=New-ScheduledTaskTrigger -AtLogOn -User {user}; "
+    "$t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 1) "
+    "-RepetitionDuration (New-TimeSpan -Days 3650); "
+    "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable "
+    "-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Hidden; "
+    "$p=New-ScheduledTaskPrincipal -UserId {user} -LogonType Interactive -RunLevel Limited; "
+    "Register-ScheduledTask -TaskName {name} -Action $a -Trigger @($t1,$t2) -Settings $s -Principal $p -Force | Out-Null")
+
+
+def _ps_literal(v):
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def startup_task_registered(expected_exe=None):
+    """'InfraSight Agent' 예약 작업이 (S4U든 사용자 전용이든) 있고, (주면) 그 exe를 실행하는지."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        r = subprocess.run(['schtasks', '/Query', '/TN', STARTUP_TASK_NAME, '/XML'],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            return False
+        raw = r.stdout
+        xml = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        return not expected_exe or os.path.normcase(expected_exe) in os.path.normcase(xml)
+    except Exception:
+        return False
+
+
+def register_user_task(exe):
+    """관리자 권한 없이 이 사용자 전용 예약 작업 등록. 성공하면 True."""
+    user = os.environ.get('USERDOMAIN', '') + '\\' + os.environ.get('USERNAME', '') if os.environ.get('USERDOMAIN') else os.environ.get('USERNAME', '')
+    cmd = _REGISTER_USER_TASK_PS.format(exe=_ps_literal(exe), dir=_ps_literal(os.path.dirname(exe)),
+                                        user=_ps_literal(user), name=_ps_literal(STARTUP_TASK_NAME))
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        return r.returncode == 0 and startup_task_registered(exe)
+    except Exception:
+        return False
+
+
 def _run_elevated_ps1(script_text, args):
     """script_text를 임시 .ps1로 써서 관리자 권한(UAC)으로 실행하고 끝날 때까지
     기다린다. UAC를 거절하거나 실패하면 False. 창은 숨김."""
@@ -495,9 +545,13 @@ def install_startup(allow_elevate=False):
                 print(f"[agent] 자동 시작 등록 완료: PC가 켜지면 로그인하지 않아도 시작됩니다 (예약 작업 '{STARTUP_TASK_NAME}')")
                 return
             print('[agent] 관리자 권한을 받지 못해 로그인 시 자동 시작으로 등록합니다.')
-        elif startup_task_is_s4u(exe):
-            # 이미 로그인 없이 실행되는 예약 작업이 있으면 시작프로그램 항목은 중복이라 둘 필요 없음.
+        elif startup_task_registered(exe):
+            # 이미 예약 작업(로그인 없이 실행 S4U 또는 사용자 전용)이 있으면 시작프로그램 항목은 중복.
             _remove_startup_folder_entries()
+            return
+        if register_user_task(exe):
+            _remove_startup_folder_entries()
+            print(f"[agent] 자동 시작 등록 완료: 로그인하면 시작되고, 꺼지면 1분 안에 다시 켜집니다 (사용자 예약 작업 '{STARTUP_TASK_NAME}')")
             return
     # 예약 작업을 못 쓰는 경우의 예전 방식 -- 시작프로그램 폴더(관리자 권한 불필요).
     # Uses the per-user Startup folder rather than Task Scheduler: it needs no
@@ -1699,6 +1753,49 @@ def try_self_update(server, token, info):
     return True
 
 
+def exe_file_version(path):
+    """설치된 exe의 버전 리소스(FileVersion) -> (1, 6, 0) 같은 튜플, 못 읽으면 None."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return None
+    key = 'FileVersion'.encode('utf-16-le') + b'\0\0'
+    i = data.find(key)
+    if i < 0:
+        return None
+    p = i + len(key)
+    while data[p:p + 2] == b'\0\0' and p < i + len(key) + 8:
+        p += 2
+    j = p
+    while j < p + 64 and data[j:j + 2] != b'\0\0':
+        j += 2
+    try:
+        return _ver_tuple(data[p:j].decode('utf-16-le'))
+    except UnicodeDecodeError:
+        return None
+
+
+def silent_should_skip(installed_exe, my_version, agent_running, installed_version):
+    """조용한 설치(--silent, GPO 로그온 스크립트처럼 로그인마다 실행)에서 아무것도 하지 않을 경우:
+    에이전트가 이미 돌고 있거나, 설치된 버전이 이 설치 파일보다 같거나 새것(자동 업데이트로
+    올라감)일 때 -- 그때는 덮어쓰면 오히려 버전이 내려간다. -> (skip, 이유)"""
+    if agent_running:
+        return True, '이미 실행 중'
+    if os.path.exists(installed_exe) and installed_version and my_version and installed_version >= my_version:
+        return True, '같거나 새 버전이 이미 설치됨'
+    return False, ''
+
+
+def relaunch_after_update(exe):
+    """예약 작업이 없는 PC(시작프로그램 폴더 방식)는 업데이트 뒤 다시 띄워 줄 주체가 없으니 직접 띄운다."""
+    try:
+        subprocess.Popen([exe, '--after-update'], creationflags=0x00000008 | 0x00000200, close_fds=True)
+        return True
+    except OSError:
+        return False
+
+
 def run_pc(server, token):
     print(f'InfraSight PC agent -> {server} (1분마다 요약 보고)')
     cleanup_update_leftovers()
@@ -1721,8 +1818,10 @@ def run_pc(server, token):
                 if 'posture' in rep and resp.get('ok'):
                     mon.posture = None
                 if resp.get('update') and try_self_update(server, token, resp['update']):
+                    if not startup_task_registered(installed_exe_path()):
+                        relaunch_after_update(installed_exe_path())
                     sys.stdout.flush()
-                    os._exit(0)   # 예약 작업이 1분 안에 새 exe로 다시 띄운다
+                    os._exit(0)   # 예약 작업이 1분 안에 새 exe로 다시 띄운다(없으면 위에서 직접 띄움)
                 if resp.get('runCheck'):
                     mon.maybe_start_posture(force=True)   # "지금 점검"이면 보안 상태도 새로
                     chk = run_full_check(server)
@@ -1774,7 +1873,20 @@ def main():
     ap.add_argument('--uninstall', action='store_true', help='에이전트 완전 제거 (자동 시작 해제 + 실행 중인 프로세스 종료 + 설치 폴더 삭제)')
     ap.add_argument('--setup-only', action='store_true', help='설정 저장(+자동시작 등록)만 하고 즉시 종료 (모니터링 루프 실행 안 함)')
     ap.add_argument('--check', action='store_true', help='(PC 모드) 지금 네트워크/PC 점검을 실행하고 결과를 보여준 뒤 서버에 보냄')
+    ap.add_argument('--silent', action='store_true', help='(PC 설치 파일) 창·질문·관리자 권한 없이 조용히 설치 -- GPO 로그온 스크립트/일괄 배포용, 여러 번 실행해도 안전')
+    ap.add_argument('--no-shortcut', action='store_true', help='바탕화면 "InfraSight 네트워크 점검" 바로가기를 만들지 않음')
+    ap.add_argument('--after-update', action='store_true', help=argparse.SUPPRESS)
     args = ap.parse_args()
+    global SILENT
+    SILENT = args.silent
+    if args.silent or args.after_update:
+        hide_console_window()
+    if args.after_update:
+        # 자동 업데이트로 방금 교체된 exe -- 이전 프로세스가 완전히 끝날 때까지 잠깐 기다린다
+        for _ in range(30):
+            if not _find_agent_processes():
+                break
+            time.sleep(1)
 
     if args.uninstall:
         remove_check_shortcut()
@@ -1786,6 +1898,18 @@ def main():
         return
 
     existing_cfg = load_config()
+    if args.silent and IS_WINDOWS and getattr(sys, 'frozen', False):
+        others = [p for p in _find_agent_processes() if p.pid != os.getppid()]
+        skip, why = silent_should_skip(installed_exe_path(), _ver_tuple(AGENT_VERSION), bool(others),
+                                       exe_file_version(installed_exe_path()))
+        if skip and existing_cfg.get('token'):
+            print(f'[agent] 조용한 설치: 건너뜀 ({why})')
+            if why != '이미 실행 중':   # 설치는 돼 있는데 꺼져 있으면 설치된 것을 켜 준다
+                try:
+                    subprocess.Popen([installed_exe_path()], creationflags=subprocess.CREATE_NO_WINDOW)
+                except OSError:
+                    pass
+            return
     # Either config source counts equally: bytes appended to the exe itself
     # (the per-device one-click installer) or a small InfraSightAgent.cfg
     # sitting next to a reused, already-downloaded exe (see
@@ -1811,10 +1935,11 @@ def main():
                 print('[agent] PC 등록에 실패했습니다 -- InfraSight 서버에 연결되는지(방화벽 5057 포트), '
                       '설치 파일이 최신인지(관리자가 등록 키를 바꿨다면 새로 받아야 함) 확인해주세요.')
                 print('        원인:', e)
-                try:
-                    input('\nEnter 키를 누르면 창이 닫힙니다...')
-                except Exception:
-                    pass
+                if not args.silent:
+                    try:
+                        input('\nEnter 키를 누르면 창이 닫힙니다...')
+                    except Exception:
+                        pass
                 sys.exit(1)
         else:
             embedded_cfg = dict(embedded_cfg, token=existing_cfg.get('token'))
@@ -1890,9 +2015,9 @@ def main():
     if (is_fresh_embedded or is_upgrade_run) and server and token:
         if AGENT_MODE == 'pc':
             save_config({'server': server, 'token': token})
-        install_startup(allow_elevate=True)
+        install_startup(allow_elevate=not args.silent)
         startup_registered = True
-        if AGENT_MODE == 'pc':
+        if AGENT_MODE == 'pc' and not args.no_shortcut:
             create_check_shortcut()
 
     if (is_fresh_embedded or is_upgrade_run) and relocate_and_relaunch_if_needed(server, token):
@@ -1902,6 +2027,9 @@ def main():
 
     from_prompt = False
 
+    if (not server or not token) and args.silent:
+        print('[agent] 조용한 설치: 서버 주소/토큰이 없습니다 (InfraSight에서 받은 PC 설치 파일을 사용하세요).')
+        sys.exit(2)
     if not server or not token:
         prompted = prompt_for_config()
         server, token = prompted['server'], prompted['token']

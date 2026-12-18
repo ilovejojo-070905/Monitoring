@@ -3432,7 +3432,30 @@ async function loadPcfSetup(){
         <button type="button" class="btn" id="pcf-rotate-btn" style="font-size:12px;padding:6px 12px">설치 주소(등록 키) 새로 만들기</button>
       </div>
       <div style="font-size:11px;color:var(--text-faint);margin-top:8px">이 주소를 아는 사람은 PC를 등록할 수 있습니다. 외부로 퍼졌다면 "새로 만들기"를 누르세요 -- 이미 설치된 PC는 영향 없고, 앞으로 설치할 PC만 새 파일을 받으면 됩니다.</div>
-      <div id="pcf-ver" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);font-size:12.5px"></div>`;
+      <div id="pcf-ver" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);font-size:12.5px"></div>
+      <details id="pcf-deploy" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;line-height:1.7">
+        <summary style="cursor:pointer"><b>여러 PC에 한꺼번에 설치 (GPO 로그온 스크립트 · 원격 배포)</b> -- 창·질문·관리자 권한 없이 조용히 설치</summary>
+        <div style="margin-top:8px">설치 파일 뒤에 <span class="mono">--silent</span>를 붙이면 아무것도 묻지 않고 설치합니다. 로그인할 때마다 실행해도 안전합니다(이미 실행 중이거나 같은/새 버전이 있으면 아무것도 안 함). 설치되면 로그인 시 자동 시작하고, 꺼져도 1분 안에 다시 켜지며, 이후 업데이트는 자동입니다.</div>
+        <div style="margin-top:10px"><b>방법 1. 공유 폴더 + GPO (권장)</b></div>
+        <ol style="margin:4px 0 0 18px;padding:0">
+          <li>위 [설치 파일 받기]로 받은 <span class="mono">InfraSightPCAgent.exe</span>를 모든 사용자가 읽을 수 있는 공유 폴더에 둡니다 (예: <span class="mono">\\\\파일서버\\배포\\</span>).</li>
+          <li>그룹 정책 관리 → 대상 OU의 GPO 편집 → <b>사용자 구성 → 정책 → Windows 설정 → 스크립트(로그온/로그오프) → 로그온</b> → 추가</li>
+          <li>스크립트 이름: <span class="mono">\\\\파일서버\\배포\\InfraSightPCAgent.exe</span> &nbsp; 스크립트 매개 변수: <span class="mono">--silent</span></li>
+          <li>사용자가 다음에 로그인하면 설치되고, 몇 분 안에 위 목록에 나타납니다.</li>
+        </ol>
+        <div style="margin-top:10px"><b>방법 2. 공유 폴더 없이 (로그온 스크립트 · 원격 관리 도구 · 수동)</b> -- 각 PC에서 사용자 권한으로 실행</div>
+        <div style="display:flex;gap:6px;align-items:flex-start;margin-top:4px"><pre id="pcf-deploy-cmd" class="mono" style="flex:1;margin:0;padding:8px 10px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);white-space:pre-wrap;word-break:break-all;font-size:11.5px"></pre>
+          <button type="button" class="btn" id="pcf-deploy-copy" style="font-size:12px;padding:6px 10px">복사</button></div>
+        <div style="margin-top:10px;color:var(--text-dim);font-size:11.5px">※ 조용한 설치는 관리자 권한을 쓰지 않으므로 <b>로그인한 동안</b> 동작합니다. 로그인 전(부팅 직후)부터 돌게 하려면 그 PC에서 설치 파일을 직접 실행해 UAC를 허용하세요.
+          ※ GPO의 <b>컴퓨터</b> 시작 스크립트(SYSTEM 계정)로는 넣지 마세요 -- 에이전트는 사용자별로 설치됩니다.
+          ※ 설치 주소(등록 키)를 새로 만들면 공유 폴더의 파일도 새로 받아 바꿔야 새 PC가 등록됩니다.</div>
+      </details>`;
+    const dl = j.installerUrl.replace(/'/g, "''");
+    $('#pcf-deploy-cmd').textContent = `powershell -NoProfile -WindowStyle Hidden -Command "if(-not (Get-Process InfraSightAgent -ErrorAction SilentlyContinue)){ $f=Join-Path $env:TEMP 'InfraSightPCAgent.exe'; (New-Object Net.WebClient).DownloadFile('${dl}',$f); Start-Process $f -ArgumentList '--silent' -WindowStyle Hidden }"`;
+    $('#pcf-deploy-copy').addEventListener('click', async ()=>{
+      try{ await navigator.clipboard.writeText($('#pcf-deploy-cmd').textContent); $('#pcf-deploy-copy').textContent = '복사됨'; }
+      catch(e){ const r = document.createRange(); r.selectNodeContents($('#pcf-deploy-cmd')); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
+    });
     loadPcfVersions();
     $('#pcf-rotate-btn').addEventListener('click', async ()=>{
       if(!confirm('설치 주소(등록 키)를 새로 만들까요? 예전에 받아 둔 설치 파일로는 더 이상 새 PC를 등록할 수 없습니다.')) return;
