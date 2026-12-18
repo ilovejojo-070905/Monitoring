@@ -33,6 +33,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -58,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.3.1'
+AGENT_VERSION = '1.4.0'
 
 _START_TIME = time.time()
 _LAST_ERROR = None  # most recent local exception message, if any (sample() or the report request itself)
@@ -808,7 +809,7 @@ def sample_installed_programs():
     return _cached_programs
 
 
-def _scan_installed_programs():
+def _scan_installed_programs(limit=200):
     """Registry-based (stdlib winreg, no extra dependency): every installed-
     program's uninstall entry lives under one of these three keys --
     HKLM\\...\\Uninstall for 64-bit apps, the WOW6432Node mirror for 32-bit
@@ -873,7 +874,7 @@ def _scan_installed_programs():
         finally:
             key.Close()
     out.sort(key=lambda x: x['installDate'] or '', reverse=True)
-    return out[:200]
+    return out[:limit]
 
 
 # Windows-only, same reasoning as sample_services() below. The legacy
@@ -1089,6 +1090,98 @@ PC_GW_BAD_MS = 100
 INTERNET_TEST = ('1.1.1.1', 443)
 _OUT_ENC = 'oem' if IS_WINDOWS else 'utf-8'
 
+# PC 보안 상태 점검 (제로 트러스트, 2026-12-18) -- 백신/방화벽/Windows 업데이트/BitLocker/
+# OS 버전/설치 프로그램을 몇 시간에 한 번 읽어 1분 보고에 한 번 실어 보낸다. 값(사실)만 보내고
+# 판정(기준 일수, OS 지원 종료일, 금지 프로그램)은 서버(collector/pc_security.py)가 한다.
+# 전부 일반 사용자 권한으로 읽을 수 있는 것만 쓴다(관리자 권한 필요한 Get-BitLockerVolume 대신
+# 탐색기 속성으로 BitLocker 상태를 읽는 식). 백신 오탐을 피하려고 -EncodedCommand/
+# -ExecutionPolicy Bypass 없이 평문 -Command로 실행한다(그래서 스크립트에 큰따옴표를 쓰지 않음).
+POSTURE_INTERVAL_SEC = 6 * 3600
+POSTURE_FIRST_DELAY_SEC = 90
+_POSTURE_PS = r'''
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$r = [ordered]@{}
+$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+if ($cv) {
+  $b = 0; [void][int]::TryParse([string]$cv.CurrentBuild, [ref]$b)
+  $prod = [string]$cv.ProductName
+  if ($b -ge 22000 -and $prod -like 'Windows 10*') { $prod = $prod -replace '^Windows 10', 'Windows 11' }
+  $r.os = [ordered]@{ product = $prod; edition = [string]$cv.EditionID; displayVersion = [string]$cv.DisplayVersion; build = $b; ubr = [int]$cv.UBR }
+}
+$av = @()
+foreach ($p in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct)) {
+  if (-not $p) { continue }
+  $s = [int]$p.productState
+  $av += [ordered]@{ name = [string]$p.displayName; enabled = ((($s -shr 12) -band 0xF) -eq 1); upToDate = ((($s -shr 4) -band 0xF) -eq 0) }
+}
+$r.av = $av
+$m = Get-MpComputerStatus
+if ($m) { $r.defender = [ordered]@{ rtp = [bool]$m.RealTimeProtectionEnabled; enabled = [bool]$m.AntivirusEnabled; sigAgeDays = [int]$m.AntivirusSignatureAge } }
+$fw = @()
+try { foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) { $fw += [ordered]@{ name = [string]$p.Name; enabled = ([string]$p.Enabled -eq 'True') } } } catch {}
+if ($fw.Count -eq 0) {
+  foreach ($n in 'DomainProfile','StandardProfile','PublicProfile') {
+    $k = Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\' + $n)
+    if ($k -and $k.EnableFirewall -ne $null) { $fw += [ordered]@{ name = $n; enabled = ([int]$k.EnableFirewall -eq 1) } }
+  }
+}
+$r.firewall = $fw
+$f3 = @()
+foreach ($p in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct)) {
+  if (-not $p) { continue }
+  $s = [int]$p.productState
+  $f3 += [ordered]@{ name = [string]$p.displayName; enabled = ((($s -shr 12) -band 0xF) -eq 1) }
+}
+$r.firewall3rd = $f3
+$last = $null
+try {
+  $se = New-Object -ComObject Microsoft.Update.Session
+  $hs = $se.CreateUpdateSearcher()
+  $cnt = $hs.GetTotalHistoryCount()
+  if ($cnt -gt 0) {
+    foreach ($e in @($hs.QueryHistory(0, [Math]::Min($cnt, 100)))) {
+      if ($e.ResultCode -eq 2 -and $e.Operation -eq 1 -and $e.Title -notmatch 'Defender|Security Intelligence|Antimalware|Malicious Software Removal|보안 인텔리전스|정의 업데이트|악성 소프트웨어 제거') {
+        if (-not $last -or $e.Date -gt $last) { $last = $e.Date }
+      }
+    }
+  }
+} catch {}
+$hf = @(Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending)
+if ($hf.Count -gt 0) { $d = [datetime]$hf[0].InstalledOn; if (-not $last -or $d -gt $last) { $last = $d } }
+if ($last) { $r.lastUpdate = $last.ToString('yyyy-MM-dd') }
+try {
+  $sh = New-Object -ComObject Shell.Application
+  $v = $sh.NameSpace($env:SystemDrive + '\').Self.ExtendedProperty('System.Volume.BitLockerProtection')
+  if ($v -ne $null) { $r.bitlocker = [int]$v }
+} catch {}
+$r | ConvertTo-Json -Depth 5 -Compress
+'''
+
+
+def collect_posture():
+    """PC 보안 상태(사실 값) -- Windows 전용. 실패한 항목은 빠진 채로 보낸다(서버가 '확인 불가'로 표시)."""
+    if not IS_WINDOWS:
+        return None
+    res = {}
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', _POSTURE_PS],
+                           capture_output=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
+        out = r.stdout.decode('utf-8', errors='replace').strip().lstrip('\ufeff')
+        start = out.find('{')
+        if start >= 0:
+            res = json.loads(out[start:])
+        else:
+            res = {'error': (r.stderr.decode('utf-8', errors='replace').strip() or 'no output')[:300]}
+    except Exception as e:
+        res = {'error': f'{type(e).__name__}: {e}'[:300]}
+    try:
+        res['programs'] = [p['name'] for p in _scan_installed_programs(limit=1500)]
+    except Exception:
+        pass
+    res['collectedAt'] = int(time.time() * 1000)
+    return res
+
 
 def _run_text(args, timeout=10):
     try:
@@ -1263,6 +1356,9 @@ class PcMonitor:
         self.gw_bad = 0
         self.last_disk = None
         self.last_net = None
+        self.posture = None              # 보낼 보안 상태 (보고가 성공하면 비움)
+        self.posture_running = False
+        self.next_posture = time.time() + POSTURE_FIRST_DELAY_SEC
         try:
             self.srv_host = urllib.parse.urlparse(self.server).hostname
             self.srv_port = urllib.parse.urlparse(self.server).port or 80
@@ -1357,7 +1453,27 @@ class PcMonitor:
         }
         if self.events:
             rep['events'], self.events = self.events[:20], self.events[20:]
+        if self.posture:
+            rep['posture'] = self.posture
         return rep
+
+    def maybe_start_posture(self, force=False):
+        """보안 상태 점검을 백그라운드로 (PowerShell이 수십 초 걸릴 수 있어 1분 보고를 막지 않게)."""
+        if not IS_WINDOWS or self.posture_running:
+            return
+        if not force and time.time() < self.next_posture:
+            return
+        self.posture_running = True
+        self.next_posture = time.time() + POSTURE_INTERVAL_SEC
+
+        def work():
+            try:
+                self.posture = collect_posture()
+            except Exception:
+                pass
+            finally:
+                self.posture_running = False
+        threading.Thread(target=work, daemon=True).start()
 
     def send(self, rep):
         rep = dict(rep, token=self.token)
@@ -1481,11 +1597,16 @@ def run_pc(server, token):
             mon.sample()
         except Exception as e:
             _LAST_ERROR = str(e)[:300]
+        mon.maybe_start_posture()
         if time.time() >= next_report:
             next_report = time.time() + PC_REPORT_INTERVAL
             try:
-                resp = mon.send(mon.build_report())
+                rep = mon.build_report()
+                resp = mon.send(rep)
+                if 'posture' in rep and resp.get('ok'):
+                    mon.posture = None
                 if resp.get('runCheck'):
+                    mon.maybe_start_posture(force=True)   # "지금 점검"이면 보안 상태도 새로
                     chk = run_full_check(server)
                     rep = mon.build_report()
                     rep['check'] = chk

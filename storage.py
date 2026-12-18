@@ -771,6 +771,16 @@ def init_db():
         detail TEXT
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pc_events_pc_ts ON pc_events(pc_id, ts)')
+    # PC 보안 상태 점검 (제로 트러스트, 2026-12-18; collector/pc_security.py) -- PC마다
+    # 마지막으로 받은 보안 상태(posture JSON)와 그때의 판정. PC당 한 행.
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_security(
+        pc_id TEXT PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        posture TEXT,
+        status TEXT,
+        score INTEGER,
+        findings TEXT
+    )''')
     # PC 찾기 3단계(2026-12-10, "지나간 문제 추적"): 스위치 물리 포트의 5분 단위
     # 상태 -- "아까 3시에 느렸다"를 그 시각의 연결 포트/상위 연결 상태로 확인한다.
     # 스위치 10대 x 50포트 x 하루 288번 = 하루 약 14만 행, 3일 보관.
@@ -3715,11 +3725,43 @@ def load_pc_agent(pc_id):
 
 def delete_pc_agent(pc_id):
     conn = get_db()
-    for sql in ('DELETE FROM pc_history WHERE pc_id=?', 'DELETE FROM pc_events WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
+    for sql in ('DELETE FROM pc_history WHERE pc_id=?', 'DELETE FROM pc_events WHERE pc_id=?',
+                'DELETE FROM pc_security WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
         conn.execute(sql, (pc_id,))
     conn.execute('DELETE FROM agent_report_clock WHERE key=?', ('pc:' + pc_id,))
     conn.commit()
     conn.close()
+
+
+def save_pc_security(pc_id, ts, posture_json, status, score, findings_json):
+    conn = get_db()
+    conn.execute('INSERT INTO pc_security(pc_id,ts,posture,status,score,findings) VALUES (?,?,?,?,?,?) '
+                 'ON CONFLICT(pc_id) DO UPDATE SET ts=excluded.ts, posture=excluded.posture, status=excluded.status, '
+                 'score=excluded.score, findings=excluded.findings',
+                 (pc_id, ts, posture_json, status, score, findings_json))
+    conn.commit()
+    conn.close()
+
+
+def update_pc_security_result(pc_id, status, score, findings_json):
+    conn = get_db()
+    conn.execute('UPDATE pc_security SET status=?, score=?, findings=? WHERE pc_id=?', (status, score, findings_json, pc_id))
+    conn.commit()
+    conn.close()
+
+
+def load_pc_security(pc_id):
+    conn = get_db()
+    row = conn.execute('SELECT * FROM pc_security WHERE pc_id=?', (pc_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def list_pc_security():
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM pc_security').fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 def load_pc_history(pc_id, since_ms):

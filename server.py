@@ -41,6 +41,7 @@ from collector import snmp_collector
 from collector import snmp_profiles
 from collector import pc_locator
 from collector import pc_agents
+from collector import pc_security
 from collector import pc_correlate
 from collector import report_clock
 from collector import discovery
@@ -3301,6 +3302,29 @@ def api_pc_agent_request_check(pc_id):
     pc_agents.request_check(pc_id)
     audit('PC_AGENT_CHECK_REQUEST', target=pc_id)
     return jsonify({'ok': True, 'message': 'PC가 다음 보고(최대 1분) 때 전체 점검을 실행합니다.'})
+
+
+@app.get('/api/pc-security')
+@require_role('VIEWER')
+def api_pc_security_overview():
+    """PC 보안 현황 화면: PC별 보안 상태/점수/위반 항목 + 요약."""
+    return jsonify(pc_security.overview())
+
+
+@app.put('/api/pc-security/policy')
+@require_role('ADMIN')
+def api_pc_security_set_policy():
+    try:
+        policy = pc_security.normalize_policy(request.get_json(force=True) or {})
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    before = pc_security.get_policy()
+    pc_security.set_policy(policy)
+    keys = ('sigMaxDays', 'updateMaxDays', 'requireBitlocker', 'forbiddenPrograms', 'alertOnCrit')
+    flat = lambda p: {k: (', '.join(p[k]) if isinstance(p.get(k), list) else p.get(k)) for k in keys}
+    audit('PC_SECURITY_POLICY_CHANGED', details=_diff_str(flat(before), flat(policy), keys) or '변경 없음')
+    pc_security.reassess_all()
+    return jsonify({'ok': True, 'policy': policy})
 
 
 @app.delete('/api/pc-agents/<pc_id>')

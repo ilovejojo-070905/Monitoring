@@ -3049,6 +3049,112 @@ def test_security_policy_admin_ip_and_totp_enforcement():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# X. PC 보안 상태 점검 (제로 트러스트 - 사용자 PC)
+# ======================================================================
+def _posture_ok(**over):
+    p = {'os': {'product': 'Windows 11 Pro', 'edition': 'Professional', 'displayVersion': '25H2', 'build': 26200, 'ubr': 100},
+         'av': [{'name': 'Windows Defender', 'enabled': True, 'upToDate': True}],
+         'defender': {'rtp': True, 'enabled': True, 'sigAgeDays': 1},
+         'firewall': [{'name': 'Domain', 'enabled': True}, {'name': 'Private', 'enabled': True}, {'name': 'Public', 'enabled': True}],
+         'firewall3rd': [], 'lastUpdate': '2026-12-10', 'bitlocker': 1, 'programs': ['Google Chrome', '7-Zip 24.08']}
+    p.update(over)
+    return p
+
+
+def test_pc_security_assessment_rules():
+    from collector import pc_security
+    now = int(datetime_mod.datetime(2026, 12, 18, 12, 0).timestamp() * 1000)
+    pol = dict(pc_security.DEFAULT_POLICY)
+    r = pc_security.assess(_posture_ok(), pol, now_ms=now)
+    check('X1 healthy PC -> good, score 100, no findings', r['status'] == 'good' and r['score'] == 100 and not r['findings'], r)
+    r = pc_security.assess(_posture_ok(av=[{'name': 'Windows Defender', 'enabled': False, 'upToDate': True}],
+                                       defender={'rtp': False, 'enabled': False, 'sigAgeDays': 1}), pol, now_ms=now)
+    check('X2 antivirus off -> crit', r['status'] == 'crit' and r['findings'][0]['key'] == 'av', r)
+    r = pc_security.assess(_posture_ok(av=[{'name': 'V3 Lite', 'enabled': True, 'upToDate': True}],
+                                       defender={'rtp': False, 'enabled': False, 'sigAgeDays': 40}), pol, now_ms=now)
+    check('X3 third-party AV on while Defender passive -> not flagged', r['status'] == 'good', r)
+    r = pc_security.assess(_posture_ok(firewall=[{'name': 'Domain', 'enabled': True}, {'name': 'Private', 'enabled': False},
+                                                 {'name': 'Public', 'enabled': False}]), pol, now_ms=now)
+    check('X4 some firewall profiles off -> warn (score 90)', r['status'] == 'warn' and r['score'] == 90, r)
+    r = pc_security.assess(_posture_ok(firewall=[{'name': 'Domain', 'enabled': False}, {'name': 'Private', 'enabled': False},
+                                                 {'name': 'Public', 'enabled': False}]), pol, now_ms=now)
+    check('X5 all firewall profiles off -> crit', r['status'] == 'crit', r)
+    r = pc_security.assess(_posture_ok(firewall=[{'name': 'Public', 'enabled': False}],
+                                       firewall3rd=[{'name': 'AhnLab Firewall', 'enabled': True}]), pol, now_ms=now)
+    check('X6 third-party firewall on covers Windows firewall off', r['status'] == 'good', r)
+    r = pc_security.assess(_posture_ok(lastUpdate='2026-09-01'), pol, now_ms=now)
+    check('X7 no Windows update for > 45 days -> warn', r['status'] == 'warn' and r['findings'][0]['key'] == 'update', r)
+    r = pc_security.assess(_posture_ok(defender={'rtp': True, 'enabled': True, 'sigAgeDays': 20}), pol, now_ms=now)
+    check('X8 Defender signatures older than 7 days -> warn', r['status'] == 'warn' and r['findings'][0]['key'] == 'avsig', r)
+    r = pc_security.assess(_posture_ok(os={'product': 'Windows 10 Pro', 'edition': 'Professional', 'displayVersion': '22H2', 'build': 19045}),
+                           pol, now_ms=now)
+    check('X9 Windows 10 22H2 after 2025-10-14 -> end-of-support warn', r['status'] == 'warn' and r['findings'][0]['key'] == 'os', r)
+    r = pc_security.assess(_posture_ok(os={'product': 'Windows 11 Enterprise', 'edition': 'Enterprise', 'build': 26100}), pol, now_ms=now)
+    check('X10 Win11 24H2 Enterprise still supported (Home/Pro already ended)', r['status'] == 'good', r)
+    r = pc_security.assess(_posture_ok(os={'product': 'Windows 11 Pro', 'edition': 'Professional', 'build': 26300}), pol, now_ms=now)
+    check('X11 build newer than the table -> treated as supported', r['status'] == 'good', r)
+    r = pc_security.assess(_posture_ok(bitlocker=2), pol, now_ms=now)
+    check('X12 BitLocker off is fine while not required', r['status'] == 'good' and r['facts']['bitlocker'] == '꺼짐', r)
+    r = pc_security.assess(_posture_ok(bitlocker=2), dict(pol, requireBitlocker=True), now_ms=now)
+    check('X13 BitLocker off -> warn when required', r['status'] == 'warn' and r['findings'][0]['key'] == 'bitlocker', r)
+    r = pc_security.assess(_posture_ok(programs=['uTorrent 3.6', 'Google Chrome']), dict(pol, forbiddenPrograms=['utorrent']), now_ms=now)
+    check('X14 forbidden program (case-insensitive) -> crit with its name', r['status'] == 'crit' and 'uTorrent 3.6' in r['findings'][0]['detail'], r)
+    r = pc_security.assess(_posture_ok(), pol, collected_at=now - 5 * 86400000, now_ms=now)
+    check('X15 posture older than 3 days -> info note only (status unchanged)', r['status'] == 'good' and r['findings'][0]['key'] == 'stale', r)
+    r = pc_security.assess({}, pol, now_ms=now)
+    check('X16 no posture -> unknown', r['status'] == 'unknown' and r['score'] is None, r)
+    try:
+        pc_security.normalize_policy({'sigMaxDays': 0})
+        check('X17 out-of-range days rejected', False)
+    except ValueError:
+        check('X17 out-of-range days rejected', True)
+    np = pc_security.normalize_policy({'forbiddenPrograms': 'uTorrent\n, utorrent\nTeamViewer', 'requireBitlocker': 1})
+    check('X18 forbidden list split/deduped, flags normalized',
+          np['forbiddenPrograms'] == ['uTorrent', 'TeamViewer'] and np['requireBitlocker'] is True and np['sigMaxDays'] == 7, np)
+
+
+def test_pc_security_ingest_and_incident_lifecycle():
+    from collector import pc_security, pc_agents
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pcsec_')
+    orig_path = storage.DB_PATH
+    orig_dispatch = storage._dispatch_alert
+    sent = []
+    storage._dispatch_alert = lambda *a, **k: sent.append(a)
+    storage.DB_PATH = os.path.join(test_dir, 'pcsec.db')
+    try:
+        storage.init_db()
+        pc_id = storage.enroll_pc_agent('unittest-mid', 'UNITTEST-PC', 'aa:bb:cc:dd:ee:ff', 'Windows 11', 'unittest-pc-token')
+        pc_row = storage.find_pc_by_token('unittest-pc-token')
+        bad = _posture_ok(av=[{'name': 'Windows Defender', 'enabled': False, 'upToDate': True}],
+                          defender={'rtp': False, 'enabled': False, 'sigAgeDays': 1})
+        rep = {'hostname': 'UNITTEST-PC', 'net': {'ip': '192.168.30.77'}, 'posture': bad}
+        pc_agents.ingest_report(pc_row, rep, '192.168.30.77')
+        check('X19 posture is taken out of the 1-minute report (not kept in the snapshot)', 'posture' not in rep, list(rep))
+        row = storage.load_pc_security(pc_id)
+        check('X20 posture saved with crit verdict', row and row['status'] == 'crit', row)
+        check('X21 new crit opens a PC_SECURITY incident', storage.has_open_incident('pc:' + pc_id, 'PC_SECURITY'))
+        pc_security.ingest(pc_row, bad)
+        conn = storage.get_db()
+        n = conn.execute("SELECT COUNT(*) FROM incidents WHERE device_id=? AND event_type='PC_SECURITY'", ('pc:' + pc_id,)).fetchone()[0]
+        conn.close()
+        check('X22 repeated crit report does not open a second incident', n == 1, n)
+        pc_security.ingest(pc_row, _posture_ok())
+        check('X23 fixed PC resolves the incident', not storage.has_open_incident('pc:' + pc_id, 'PC_SECURITY'))
+        ov = pc_security.overview()
+        check('X24 overview lists the PC with counts', ov['counts']['total'] == 1 and ov['pcs'][0]['hostname'] == 'UNITTEST-PC', ov['counts'])
+        pc_security.set_policy(dict(pc_security.DEFAULT_POLICY, forbiddenPrograms=['chrome']))
+        pc_security.reassess_all()
+        check('X25 policy change re-judges stored posture (forbidden program -> crit + incident)',
+              storage.load_pc_security(pc_id)['status'] == 'crit' and storage.has_open_incident('pc:' + pc_id, 'PC_SECURITY'))
+        storage.delete_pc_agent(pc_id)
+        check('X26 deleting the PC deletes its security row', storage.load_pc_security(pc_id) is None)
+    finally:
+        storage._dispatch_alert = orig_dispatch
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3101,6 +3207,8 @@ def main():
         test_config_backup_reports_snmp_unknown_vendor_reason,
         test_allowed_networks_parsing_and_matching,
         test_security_policy_admin_ip_and_totp_enforcement,
+        test_pc_security_assessment_rules,
+        test_pc_security_ingest_and_incident_lifecycle,
     ):
         try:
             fn()

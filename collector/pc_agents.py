@@ -44,6 +44,15 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
     """에이전트 1분 보고 처리 -> 응답 dict({runCheck, intervalSec})."""
     now_ms = now_ms or int(time.time() * 1000)
     pc_id = pc_row['id']
+    # 보안 상태(몇 시간에 한 번만 실림)는 따로 저장/판정 -- 1분 보고 스냅샷에는 넣지 않는다
+    posture = report.pop('posture', None)
+    if isinstance(posture, dict):
+        try:
+            from collector import pc_security
+            pc_security.ingest(dict(pc_row, hostname=report.get('hostname') or pc_row.get('hostname')), posture, now_ms)
+        except Exception as e:
+            from applog import app_logger
+            app_logger.warning('PC 보안 상태 처리 실패 (%s): %s', pc_id, e)
     net = report.get('net') or {}
     ip = net.get('ip') or remote_ip
     events = report.get('events') or []
