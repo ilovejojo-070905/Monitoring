@@ -56,3 +56,6 @@ ops/run-supervisor-hidden.vbs
 /native-host/
 /extension/
 /setup-remote-access.log
+
+# 서버 상태 아이콘 빌드 전용 가상환경 (서버 Python과 분리 -- ops/build-tray.ps1)
+.venv-tray/
