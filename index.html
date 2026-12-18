@@ -5757,13 +5757,60 @@ function renderPcSecSkeleton(){
     </div>
     <div class="card">
       <div class="card-head"><div><h3>PC별 보안 상태</h3><span class="sub">행을 누르면 세부 항목이 보입니다. 위험 → 주의 → 미점검 → 양호 순서.</span></div></div>
+      <div id="pcsec-issues" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <div class="chip-row" id="pcsec-chips">
+          <button type="button" class="chip-btn" data-f="all">전체</button>
+          <button type="button" class="chip-btn" data-f="crit">위험</button>
+          <button type="button" class="chip-btn" data-f="warn">주의</button>
+          <button type="button" class="chip-btn" data-f="unknown">미점검</button>
+          <button type="button" class="chip-btn" data-f="good">양호</button>
+          <button type="button" class="chip-btn" data-f="offline">오프라인</button>
+        </div>
+        <input type="text" id="pcsec-q" placeholder="PC 이름 / 사용자 / IP / 문제 검색" style="flex:1;min-width:200px;max-width:320px">
+        <span id="pcsec-bulk" style="margin-left:auto;display:flex;gap:8px;align-items:center"></span>
+      </div>
       <div id="pcsec-list"><div class="empty-note">불러오는 중…</div></div>
+      <div id="pcsec-pager" style="display:flex;gap:8px;justify-content:center;align-items:center;margin-top:10px;font-size:12px"></div>
     </div>
     <div class="card">
       <div class="card-head"><div><h3>점검 기준</h3><span class="sub">기준을 바꾸면 저장된 점검 결과 전체가 새 기준으로 바로 다시 판정됩니다 (관리자만 변경 가능).</span></div></div>
       <div id="pcsec-policy"></div>
     </div>`;
   $('#pcsec-refresh-btn').addEventListener('click', ()=>{ pcSecLoadedAt = 0; renderPcSec(); });
+  $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ pcSecFilter = b.dataset.f; pcSecPage = 0; renderPcSecList(); }));
+  $('#pcsec-q').addEventListener('input', e=>{ pcSecQuery = e.target.value.trim().toLowerCase(); pcSecPage = 0; renderPcSecList(); });
+}
+/* 500대 규모: 문제 항목별 묶음(눌러서 거르기) + 상태 필터 + 검색 + 100대씩 페이지 + 걸러진 PC 일괄 점검 */
+let pcSecFilter = 'all', pcSecQuery = '', pcSecIssue = null, pcSecPage = 0;
+const PCSEC_PAGE = 100;
+const PCSEC_ISSUE_LABEL = {'av:crit':'백신 꺼짐', 'fw:crit':'방화벽 꺼짐', 'forbidden:crit':'금지 프로그램', 'avsig:warn':'백신 업데이트 오래됨',
+  'fw:warn':'방화벽 일부 꺼짐', 'update:warn':'Windows 업데이트 오래됨', 'os:warn':'지원 종료 OS', 'bitlocker:warn':'BitLocker 미적용'};
+const pcSecIssueKeys = p => (p.findings||[]).filter(f=>f.level!=='info').map(f=>`${f.key}:${f.level}`);
+function pcSecFiltered(){
+  const pcs = (PCSEC && PCSEC.pcs) || [];
+  return pcs.filter(p=>{
+    if(pcSecFilter==='offline'){ if(p.online) return false; }
+    else if(pcSecFilter!=='all' && p.status!==pcSecFilter) return false;
+    if(pcSecIssue && !pcSecIssueKeys(p).includes(pcSecIssue)) return false;
+    if(pcSecQuery){
+      const hay = [p.hostname, p.user, p.ip, ...(p.findings||[]).map(f=>f.title+' '+(f.detail||''))].join(' ').toLowerCase();
+      if(!hay.includes(pcSecQuery)) return false;
+    }
+    return true;
+  });
+}
+function renderPcSecIssues(){
+  const box = $('#pcsec-issues'); if(!box) return;
+  const pcs = (PCSEC && PCSEC.pcs) || [];
+  const cnt = {};
+  pcs.forEach(p=>new Set(pcSecIssueKeys(p)).forEach(k=>{ cnt[k] = (cnt[k]||0) + 1; }));
+  const keys = Object.keys(cnt).sort((a,b)=> (b.endsWith(':crit')-a.endsWith(':crit')) || cnt[b]-cnt[a]);
+  if(!keys.length){ box.innerHTML = pcs.length ? '<span style="font-size:12px;color:var(--text-dim)">문제 항목이 있는 PC가 없습니다.</span>' : ''; return; }
+  box.innerHTML = '<span style="font-size:12px;color:var(--text-dim);align-self:center">문제 항목별:</span>' + keys.map(k=>`<button type="button" class="chip-btn ${pcSecIssue===k?'active':''}" data-issue="${escapeHtml(k)}" title="눌러서 이 문제가 있는 PC만 보기">
+      <span class="pill ${k.endsWith(':crit')?'crit':'warn'}" style="font-size:10px;padding:0 6px;margin-right:4px">${k.endsWith(':crit')?'위험':'주의'}</span>${escapeHtml(PCSEC_ISSUE_LABEL[k]||k)} <b>${cnt[k]}대</b></button>`).join('')
+    + (pcSecIssue ? ' <button type="button" class="chip-btn" data-issue="">✕ 묶음 해제</button>' : '');
+  box.querySelectorAll('[data-issue]').forEach(b=>b.addEventListener('click', ()=>{ pcSecIssue = (b.dataset.issue && pcSecIssue!==b.dataset.issue) ? b.dataset.issue : null; pcSecPage = 0; renderPcSecList(); }));
 }
 async function renderPcSec(forcePolicy){
   if(!forcePolicy && Date.now() - pcSecLoadedAt < 60000) return;
@@ -5784,10 +5831,37 @@ async function renderPcSec(forcePolicy){
 }
 function renderPcSecList(){
   const el = $('#pcsec-list');
-  const pcs = (PCSEC && PCSEC.pcs) || [];
-  if(!pcs.length){ el.innerHTML = '<div class="empty-note">등록된 PC 에이전트가 없습니다. PC 찾기 화면에서 에이전트를 설치하세요.</div>'; return; }
+  const all = (PCSEC && PCSEC.pcs) || [];
+  renderPcSecIssues();
+  const c = (PCSEC && PCSEC.counts) || {};
+  const nOff = all.filter(p=>!p.online).length;
+  const chipCnt = {all:c.total, crit:c.crit, warn:c.warn, unknown:c.unknown, good:c.good, offline:nOff};
+  const chipLabel = {all:'전체', crit:'위험', warn:'주의', unknown:'미점검', good:'양호', offline:'오프라인'};
+  $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>{ b.classList.toggle('active', b.dataset.f===pcSecFilter); b.textContent = `${chipLabel[b.dataset.f]} ${chipCnt[b.dataset.f]||0}`; });
   const canCheck = CURRENT_ROLE==='ADMIN' || CURRENT_ROLE==='OPERATOR';
-  const rows = pcs.map(p=>{
+  const pager = $('#pcsec-pager'), bulk = $('#pcsec-bulk');
+  if(!all.length){ el.innerHTML = '<div class="empty-note">등록된 PC 에이전트가 없습니다. PC 찾기 화면에서 에이전트를 설치하세요.</div>'; pager.innerHTML = ''; bulk.innerHTML = ''; return; }
+  const pcs = pcSecFiltered();
+  const pages = Math.max(1, Math.ceil(pcs.length / PCSEC_PAGE));
+  if(pcSecPage >= pages) pcSecPage = pages - 1;
+  const page = pcs.slice(pcSecPage * PCSEC_PAGE, (pcSecPage + 1) * PCSEC_PAGE);
+  const onlineIds = pcs.filter(p=>p.online).map(p=>p.id);
+  bulk.innerHTML = canCheck && onlineIds.length ? `<button type="button" class="btn" id="pcsec-bulk-check" title="지금 목록에 걸러진 PC 중 켜져 있는 PC에 점검을 요청합니다">걸러진 PC ${onlineIds.length}대 지금 점검</button><span id="pcsec-bulk-msg" style="font-size:11.5px;color:var(--text-dim)"></span>` : '';
+  const bb = $('#pcsec-bulk-check');
+  if(bb) bb.addEventListener('click', async ()=>{
+    if(onlineIds.length > 20 && !confirm(`켜져 있는 PC ${onlineIds.length}대에 보안 점검을 요청할까요? (PC마다 1~3분 걸립니다)`)) return;
+    const rr = await apiFetch('/api/pc-agents/check-bulk', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids: onlineIds})});
+    const j = await rr.json().catch(()=>({}));
+    $('#pcsec-bulk-msg').textContent = rr.ok ? `${j.count}대에 점검을 요청했습니다. 몇 분 뒤 [새로고침]을 누르세요.` : (j.error||'요청 실패');
+  });
+  pager.innerHTML = pages > 1 ? `<button type="button" class="btn" id="pcsec-prev" ${pcSecPage===0?'disabled':''}>이전</button>
+      <span>${pcSecPage+1} / ${pages} 페이지 (${pcs.length}대)</span>
+      <button type="button" class="btn" id="pcsec-next" ${pcSecPage>=pages-1?'disabled':''}>다음</button>` : (pcs.length !== all.length ? `<span style="color:var(--text-dim)">${all.length}대 중 ${pcs.length}대</span>` : '');
+  const pv = $('#pcsec-prev'), nx = $('#pcsec-next');
+  if(pv) pv.addEventListener('click', ()=>{ pcSecPage--; renderPcSecList(); });
+  if(nx) nx.addEventListener('click', ()=>{ pcSecPage++; renderPcSecList(); });
+  if(!pcs.length){ el.innerHTML = '<div class="empty-note">조건에 맞는 PC가 없습니다.</div>'; return; }
+  const rows = page.map(p=>{
     const probs = (p.findings||[]).filter(f=>f.level!=='info').map(f=>f.title);
     let probText = probs.length ? probs.map(escapeHtml).join('<br>') : (p.status==='good' ? '<span style="color:var(--text-dim)">문제 없음</span>' : '');
     if(p.status==='unknown') probText = pcSecVersionOk(p.agentVersion)
@@ -5809,7 +5883,7 @@ function renderPcSecList(){
       </td></tr>` : '';
     return `<tr data-pcsec-row="${escapeHtml(p.id)}" style="cursor:pointer">
         <td><span class="pill ${PCSEC_PILL[p.status]||'neutral'}"><span class="dot"></span>${PCSEC_LABEL[p.status]||p.status}</span></td>
-        <td><b>${escapeHtml(p.hostname||'-')}</b></td>
+        <td><b>${escapeHtml(p.hostname||'-')}</b>${p.online?'':' <span style="font-size:10.5px;color:var(--text-dim)">(꺼짐)</span>'}</td>
         <td>${escapeHtml(p.user||'-')}</td>
         <td class="mono">${escapeHtml(p.ip||'-')}</td>
         <td class="mono">${p.score==null?'-':p.score}</td>

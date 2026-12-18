@@ -14,6 +14,7 @@
 import json
 import threading
 import time
+from collections import deque
 from datetime import date, datetime
 
 import storage
@@ -283,19 +284,61 @@ def _pc_name(pc_row, posture=None):
     return (pc_row.get('hostname') or (posture or {}).get('hostname') or pc_row.get('id') or 'PC')
 
 
-def _apply_alert(pc_row, prev_status, result, policy):
-    """위험(crit)이 새로 생기면 이벤트/장애 기록(+알림), 위험이 사라지면 복구로 닫는다."""
+# 500대 규모(2026-12-18): 아침에 PC들이 한꺼번에 켜지거나 기준을 바꿔 전체를 다시 판정하면
+# 위험 알림이 PC 수만큼 쏟아진다. 10분 동안 ALERT_BURST건까지만 PC마다 알리고, 넘으면
+# "묶습니다" 안내 1건만 보낸 뒤 나머지는 이벤트/장애에만 기록한다(알림 채널로는 안 나감).
+ALERT_BURST = 5
+ALERT_WINDOW_SEC = 600
+_ALERT_LOCK = threading.Lock()
+_ALERT_TIMES = deque()
+_BURST_NOTICE = {'at': 0}
+
+
+def _alert_slot(now=None):
+    """-> (이 PC를 개별로 알려도 되는지, 지금 '묶음' 안내를 보내야 하는지)"""
+    now = now or time.time()
+    with _ALERT_LOCK:
+        while _ALERT_TIMES and now - _ALERT_TIMES[0] > ALERT_WINDOW_SEC:
+            _ALERT_TIMES.popleft()
+        if len(_ALERT_TIMES) < ALERT_BURST:
+            _ALERT_TIMES.append(now)
+            return True, False
+        notice = now - _BURST_NOTICE['at'] > ALERT_WINDOW_SEC
+        if notice:
+            _BURST_NOTICE['at'] = now
+        return False, notice
+
+
+def reset_alert_limiter():
+    with _ALERT_LOCK:
+        _ALERT_TIMES.clear()
+        _BURST_NOTICE['at'] = 0
+
+
+def _apply_alert(pc_row, prev_status, result, policy, quiet=False):
+    """위험(crit)이 새로 생기면 이벤트/장애 기록(+알림), 위험이 사라지면 복구로 닫는다.
+    quiet=True면 기록만 하고 알림은 보내지 않는다(전체 재판정은 끝에 요약 1건). -> 'crit' / 'resolved' / None"""
     name = _pc_name(pc_row)
     device_id = 'pc:' + pc_row['id']
     now_crit = result['status'] == 'crit'
+    want_alert = policy.get('alertOnCrit', True) and not quiet
     if now_crit and prev_status != 'crit':
         titles = ', '.join(f['title'] for f in result['findings'] if f['level'] == 'crit')
+        allowed, notice = _alert_slot() if want_alert else (False, False)
         storage.add_incident('warn', name, 'PC', f'{name} PC 보안 위험: {titles}', device_id=device_id,
-                             event_type=EVENT_TYPE, _no_alert=not policy.get('alertOnCrit', True))
-    elif prev_status == 'crit' and not now_crit and result['status'] != 'unknown':
+                             event_type=EVENT_TYPE, _no_alert=not allowed)
+        if notice:
+            storage.add_incident('warn', 'PC 보안', 'PC',
+                                 f'PC 보안 위험이 짧은 시간에 여러 PC에서 생겨 알림을 묶습니다 -- {ALERT_WINDOW_SEC // 60}분 동안은 '
+                                 '추가 알림 없이 이벤트/장애에만 기록됩니다. PC 보안 현황 화면에서 확인하세요')
+        return 'crit'
+    if prev_status == 'crit' and not now_crit and result['status'] != 'unknown':
         if storage.has_open_incident(device_id, EVENT_TYPE):
+            allowed = _alert_slot()[0] if want_alert else False
             storage.add_incident('info', name, 'PC', f'{name} PC 보안 위험 해소', device_id=device_id,
-                                 event_type=EVENT_TYPE, _no_alert=not policy.get('alertOnCrit', True))
+                                 event_type=EVENT_TYPE, _no_alert=not allowed)
+        return 'resolved'
+    return None
 
 
 def ingest(pc_row, posture, now_ms=None):
@@ -323,6 +366,7 @@ def reassess_all(now_ms=None):
     now_ms = now_ms or int(time.time() * 1000)
     policy = get_policy()
     pcs = {r['id']: r for r in storage.list_pc_agents()}
+    changes = []
     for row in storage.list_pc_security():
         pc = pcs.get(row['pc_id'])
         if not pc:
@@ -335,7 +379,22 @@ def reassess_all(now_ms=None):
         with _LOCK:
             storage.update_pc_security_result(row['pc_id'], result['status'], result['score'],
                                               json.dumps(result['findings'], ensure_ascii=False))
-        _apply_alert(pc, row['status'], result, policy)
+        changes.append((pc, row['status'], result))
+    # 몇 대 안 되면 평소처럼 PC마다 알리고, 많으면 PC별 기록은 조용히 남기고 요약 알림 1건
+    new_crit = [c for c in changes if c[2]['status'] == 'crit' and c[1] != 'crit']
+    quiet = len(new_crit) > ALERT_BURST
+    for pc, prev, result in changes:
+        _apply_alert(pc, prev, result, policy, quiet=quiet)
+    if quiet and policy.get('alertOnCrit', True):
+        reasons = {}
+        for _, _, result in new_crit:
+            for f in result['findings']:
+                if f['level'] == 'crit':
+                    title, n = reasons.get(f['key'], (f['title'], 0))
+                    reasons[f['key']] = (title, n + 1)
+        top = ', '.join(f'{t} {n}대' for t, n in sorted(reasons.values(), key=lambda x: -x[1])[:4])
+        storage.add_incident('warn', 'PC 보안', 'PC', f'PC 보안 기준 변경 후 다시 판정: 위험 PC {len(new_crit)}대 새로 발생 ({top})')
+    return {'newCrit': len(new_crit), 'total': len(changes)}
 
 
 def overview(now_ms=None):
@@ -370,7 +429,8 @@ def overview(now_ms=None):
         items.append({
             'id': pc['id'], 'hostname': rep.get('hostname') or pc.get('hostname'), 'user': rep.get('user') or pc.get('username'),
             'ip': ip or pc.get('ip'), 'agentVersion': rep.get('agentVersion') or pc.get('agent_version'), 'lastSeen': seen,
-            'checkedAt': row['ts'] if row else None, **result,
+            'checkedAt': row['ts'] if row else None,
+            'online': bool(seen and now_ms - seen <= 180 * 1000), **result,
         })
     rank = {'crit': 0, 'warn': 1, 'unknown': 2, 'good': 3}
     items.sort(key=lambda x: (rank.get(x['status'], 4), (x['hostname'] or '').lower()))

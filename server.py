@@ -3393,6 +3393,21 @@ def api_pc_agent_request_check(pc_id):
     return jsonify({'ok': True, 'message': 'PC가 다음 보고(최대 1분) 때 전체 점검을 실행합니다.'})
 
 
+@app.post('/api/pc-agents/check-bulk')
+@require_role('OPERATOR')
+def api_pc_agent_request_check_bulk():
+    """PC 보안 현황에서 걸러 낸 여러 PC에 한꺼번에 "지금 점검" 요청 (500대 규모 운영)."""
+    ids = (request.get_json(force=True) or {}).get('ids')
+    if not isinstance(ids, list) or not ids:
+        return jsonify({'error': '점검할 PC를 골라주세요'}), 400
+    known = {p['id'] for p in storage.list_pc_agents()}
+    targets = [str(i) for i in ids[:2000] if str(i) in known]
+    for pc_id in targets:
+        pc_agents.request_check(pc_id)
+    audit('PC_AGENT_CHECK_REQUEST_BULK', details=f'{len(targets)}대')
+    return jsonify({'ok': True, 'count': len(targets)})
+
+
 @app.get('/api/pc-security')
 @require_role('VIEWER')
 def api_pc_security_overview():
@@ -3413,8 +3428,8 @@ def api_pc_security_set_policy():
     keys = ('sigMaxDays', 'updateMaxDays', 'requireBitlocker', 'forbiddenPrograms', 'alertOnCrit')
     flat = lambda p: {k: (', '.join(p[k]) if isinstance(p.get(k), list) else p.get(k)) for k in keys}
     audit('PC_SECURITY_POLICY_CHANGED', details=_diff_str(flat(before), flat(policy), keys) or '변경 없음')
-    pc_security.reassess_all()
-    return jsonify({'ok': True, 'policy': policy})
+    summary = pc_security.reassess_all()
+    return jsonify({'ok': True, 'policy': policy, 'reassessed': summary})
 
 
 # ---- 네트워크 보안 (제로 트러스트 C/D/E, 2026-12-18) ----

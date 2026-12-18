@@ -3377,6 +3377,55 @@ def test_netsec_unknown_devices_quarantine_snmp():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_pc_security_scale_alert_grouping():
+    """500대 규모: PC 보안 위험 알림이 PC 수만큼 쏟아지지 않는지 + 일괄 점검 API."""
+    from collector import pc_security, pc_agents
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pcscale_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'sc.db')
+    orig_dispatch = storage._dispatch_alert
+    sent = []
+    storage._dispatch_alert = lambda sev, src, msg, force=False: sent.append(msg)
+    pc_security.reset_alert_limiter()
+    try:
+        storage.init_db()
+        conn = storage.get_db()
+        for i in range(20):
+            conn.execute("INSERT INTO pc_agents(id,hostname,agent_version) VALUES (?,?,?)", (f'p{i}', f'PC-{i:02d}', '1.4.2'))
+        conn.commit(); conn.close()
+        bad = {'av': [{'name': 'Defender', 'enabled': False}], 'firewall': [{'name': 'Private', 'enabled': True}],
+               'lastUpdate': time.strftime('%Y-%m-%d'), 'programs': ['Notepad++', 'uTorrent 3.6']}
+        for i in range(8):
+            pc_security.ingest(storage.load_pc_agent(f'p{i}'), bad)
+        conn = storage.get_db()
+        n_inc = conn.execute("SELECT COUNT(*) FROM incidents WHERE event_type='PC_SECURITY'").fetchone()[0]
+        conn.close()
+        check('PS1 8 PCs going critical at once: every PC is recorded as an incident', n_inc == 8, n_inc)
+        check('PS2 ...but only 5 individual alerts + 1 "grouping" notice are sent',
+              len(sent) == 6 and sum('묶습니다' in m for m in sent) == 1, sent)
+        good = dict(bad, av=[{'name': 'Defender', 'enabled': True, 'upToDate': True}])
+        for i in range(8, 20):
+            pc_security.ingest(storage.load_pc_agent(f'p{i}'), good)
+        sent.clear(); pc_security.reset_alert_limiter()
+        pol = pc_security.get_policy(); pol['forbiddenPrograms'] = ['uTorrent']
+        pc_security.set_policy(pol)
+        summary = pc_security.reassess_all()
+        check('PS3 policy change that turns 12 PCs critical -> ONE summary alert naming the reason',
+              summary['newCrit'] == 12 and len(sent) == 1 and '12대' in sent[0] and '금지' in sent[0], (summary, sent))
+        ov = pc_security.overview()
+        check('PS4 overview carries an online flag for filtering', all('online' in p for p in ov['pcs']))
+        storage.create_user('unittest_sc_op', 'Unittest-Pass-123!', 'OPERATOR')
+        c = _zt_client('unittest_sc_op', 'OPERATOR', '192.168.30.36')
+        r = c.post('/api/pc-agents/check-bulk', json={'ids': ['p1', 'p2', 'nope']}, headers={'X-CSRF-Token': 'unittest-csrf'})
+        check('PS5 bulk "check now" requests only known PCs', r.status_code == 200 and r.get_json()['count'] == 2
+              and pc_agents.check_pending('p1') and not pc_agents.check_pending('p3'), r.get_json())
+    finally:
+        storage._dispatch_alert = orig_dispatch
+        pc_security.reset_alert_limiter()
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3435,6 +3484,7 @@ def main():
         test_step_up_reconfirmation_for_sensitive_actions,
         test_login_watch_alerts,
         test_netsec_unknown_devices_quarantine_snmp,
+        test_pc_security_scale_alert_grouping,
     ):
         try:
             fn()
