@@ -59,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.4.0'
+AGENT_VERSION = '1.4.1'
 
 _START_TIME = time.time()
 _LAST_ERROR = None  # most recent local exception message, if any (sample() or the report request itself)
@@ -1729,6 +1729,15 @@ def main():
     # embedded_cfg when there was *no* existing config at all, so a stale
     # saved token always won and the new one was never even read.
     is_fresh_embedded = bool(embedded_cfg) and embedded_cfg.get('token') and embedded_cfg.get('token') != existing_cfg.get('token')
+    # 버그 수정(2026-12-18, PC 에이전트 1.4.0 배포 중 192.168.30.15에서 실측): 이미 설치된 PC에서
+    # 새 버전 설치 파일을 실행하면 토큰이 같아 is_fresh_embedded가 False -> 표준 위치로 복사(재배치)를
+    # 건너뛰고, 아래 another_agent_running()에서 "이미 실행 중"으로 그냥 종료했다. 즉 다시 설치해도
+    # 기존 버전이 계속 돌아 업데이트가 불가능했다. 내장 설정이 있는 설치 파일이 표준 설치 위치가
+    # 아닌 곳(다운로드 폴더 등)에서 실행되면, 토큰이 같아도 "업데이트"로 보고 기존 프로세스를
+    # 멈추고 자신을 표준 위치로 복사해 다시 띄운다(자동 시작 등록은 그대로 두고 재등록하지 않음).
+    is_upgrade_run = (not is_fresh_embedded and bool(embedded_cfg) and bool(embedded_cfg.get('token'))
+                      and getattr(sys, 'frozen', False) and IS_WINDOWS
+                      and os.path.normcase(os.path.abspath(sys.executable)) != os.path.normcase(installed_exe_path()))
 
     # Computed before the relocate call (not after, as before) so the
     # resolved server/token can be handed to the relaunched copy explicitly
@@ -1764,7 +1773,9 @@ def main():
         if AGENT_MODE == 'pc':
             create_check_shortcut()
 
-    if is_fresh_embedded and relocate_and_relaunch_if_needed(server, token):
+    if (is_fresh_embedded or is_upgrade_run) and relocate_and_relaunch_if_needed(server, token):
+        if is_upgrade_run:
+            print('[agent] 새 버전으로 업데이트했습니다.')
         return  # the relocated copy takes over from here; this process is done
 
     from_prompt = False
