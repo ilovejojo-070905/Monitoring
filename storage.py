@@ -258,6 +258,9 @@ def init_db():
     # audit_log.username과 네임스페이스가 다르지만 "누가 했는지" 보여주는
     # 역할은 같아서 같은 이름으로 둠. api_devices_history()에서 audit_log와
     # UNION으로 합쳐 하나의 "접속/설정 이력" 화면에 같이 보여준다.
+    # 이상 로그인 감지(collector/login_watch.py)가 로그인마다 계정/IP별·시간대별로 조회한다.
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_audit_log_user_action ON audit_log(username, action)')
     conn.execute('''CREATE TABLE IF NOT EXISTS device_access_log(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         device_id TEXT,
@@ -2372,6 +2375,33 @@ def record_device_access(device_id, device_ip, ts, event_type, username, details
         (device_id, device_ip, ts, event_type, username, details, raw_message, source_ip))
     conn.commit()
     conn.close()
+
+
+LOGIN_SUCCESS_ACTIONS = ('LOGIN', 'LOGIN (TOTP)', 'LOGIN (recovery code)')
+AUTH_FAILURE_ACTIONS = ('LOGIN_FAILED', 'TOTP_FAILED', 'STEP_UP_FAILED', 'ACCOUNT_LOCKED')
+
+
+def has_prior_login(username, ip=None):
+    """이 계정이 (이 IP에서) 로그인에 성공한 기록이 감사 로그에 있는지."""
+    conn = get_db()
+    q = 'SELECT 1 FROM audit_log WHERE username=? AND action IN (?,?,?)'
+    args = [username, *LOGIN_SUCCESS_ACTIONS]
+    if ip is not None:
+        q += ' AND source_ip=?'
+        args.append(ip)
+    row = conn.execute(q + ' LIMIT 1', args).fetchone()
+    conn.close()
+    return row is not None
+
+
+def auth_failures_since(ip, since_ms):
+    """since_ms 이후 이 IP의 로그인/2FA/재확인 실패 횟수와 시도된 계정 이름들."""
+    conn = get_db()
+    rows = conn.execute('SELECT username FROM audit_log WHERE ts>=? AND source_ip=? AND action IN (?,?,?,?)',
+                        (since_ms, ip, *AUTH_FAILURE_ACTIONS)).fetchall()
+    conn.close()
+    names = list(dict.fromkeys(r['username'] for r in rows if r['username']))
+    return len(rows), names
 
 
 def write_audit(username, action, target=None, details=None, source_ip=None):

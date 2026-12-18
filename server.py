@@ -8,6 +8,7 @@ routes and reads/writes the shared state in collector.state / storage.
 
 Run:  python server.py   (see start.bat for a one-click launcher)
 """
+import base64
 import json
 import os
 import secrets
@@ -42,6 +43,7 @@ from collector import snmp_profiles
 from collector import pc_locator
 from collector import pc_agents
 from collector import pc_security
+from collector import login_watch
 from collector import pc_correlate
 from collector import report_clock
 from collector import discovery
@@ -520,6 +522,64 @@ def require_role(min_role='VIEWER'):
     return decorator
 
 
+STEP_UP_GRACE_SEC = 300
+
+
+def require_step_up(fn):
+    """중요 작업 재확인 (제로 트러스트 A, 2026-12-18): 로그인된 세션이라도 되돌리기 어려운 작업
+    (장비 삭제·포트 차단·재부팅, 사용자 변경, 토큰 발급, 보안 기준 변경, 복원 등) 직전에 OTP를
+    한 번 더 확인한다 -- 2FA를 등록하지 않은 계정은 비밀번호. 확인에 성공하면 그 세션은
+    STEP_UP_GRACE_SEC 동안 다시 묻지 않는다(여러 개를 연달아 처리할 때 매번 묻지 않게).
+    require_role() 안쪽(아래 줄)에 둔다. 값은 X-Step-Up 헤더에 UTF-8을 base64로 실어 보낸다
+    (HTTP 헤더는 한글 비밀번호를 그대로 못 싣는다). API 토큰으로는 이 작업들을 할 수 없다."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if getattr(g, 'api_token_row', None) is not None:
+            return jsonify({'error': '이 작업은 API 토큰으로 할 수 없습니다. 화면에 로그인해서 진행해주세요'}), 403
+        now = time.time()
+        if session.get('stepup_until', 0) > now:
+            return fn(*args, **kwargs)
+        username = _current_username()
+        user = storage.get_user_by_username(username)
+        if not user:
+            return jsonify({'error': 'unauthorized'}), 401
+        method = 'totp' if user['totp_enabled'] else 'password'
+        raw = request.headers.get('X-Step-Up', '')
+        if not raw:
+            return jsonify({'error': '중요한 작업이라 본인 확인이 필요합니다', 'stepUp': method}), 403
+        try:
+            value = base64.b64decode(raw, validate=True).decode('utf-8')
+        except Exception:
+            value = ''
+        ip = request.remote_addr
+        if method == 'totp':
+            lock = storage.totp_lockout_state(user['id'])
+            if lock['totp_locked_until'] and lock['totp_locked_until'] > int(now * 1000):
+                return jsonify({'error': '인증 코드 입력 횟수를 초과했습니다. 10분 후 다시 시도해주세요'}), 423
+            secret = storage.get_credential(f"user:{user['id']}", 'totp_secret')
+            ok = bool(secret) and totp.verify_totp(secret, value.strip())
+            if not ok:
+                storage.record_totp_failure(user['id'])
+        else:
+            res = storage.verify_login(username, value)
+            ok = res.get('status') == 'ok'
+            if res.get('status') == 'locked':
+                storage.write_audit(username, 'STEP_UP_FAILED', target=request.path, details='locked', source_ip=ip)
+                login_watch.on_auth_failure(username, ip, 'STEP_UP_FAILED')
+                return jsonify({'error': '비밀번호 실패 횟수를 초과해 계정이 잠겼습니다. 10분 후 다시 시도해주세요'}), 423
+        if not ok:
+            storage.write_audit(username, 'STEP_UP_FAILED', target=request.path, source_ip=ip)
+            login_watch.on_auth_failure(username, ip, 'STEP_UP_FAILED')
+            msg = '인증 코드가 올바르지 않습니다' if method == 'totp' else '비밀번호가 올바르지 않습니다'
+            return jsonify({'error': msg, 'stepUp': method, 'stepUpFailed': True}), 403
+        if method == 'totp':
+            storage.clear_totp_failures(user['id'])
+        session['stepup_until'] = now + STEP_UP_GRACE_SEC
+        storage.write_audit(username, 'STEP_UP_OK', target=request.path, details=method, source_ip=ip)
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 def _admin_login_ip_blocked(username, ip):
     """보안 정책 1(관리자 접속 허용 IP)의 로그인 단계 검사. 막혀야 하면 응답을,
     아니면 None. 비밀번호가 맞은 뒤에만 부르므로 이 메시지로 계정 존재 여부가
@@ -528,6 +588,7 @@ def _admin_login_ip_blocked(username, ip):
     if validation.ip_allowed(ip, nets):
         return None
     storage.write_audit(username, 'ADMIN_IP_BLOCKED', target='/api/auth/login', details=f'ip={ip}', source_ip=ip)
+    login_watch.on_auth_failure(username, ip, 'ADMIN_IP_BLOCKED')
     return jsonify({'error': f'이 위치({ip})에서는 관리자 계정으로 로그인할 수 없습니다. '
                              '보안 정책에서 허용한 관리 PC에서 접속해주세요'}), 403
 
@@ -543,12 +604,14 @@ def api_login():
     result = storage.verify_login(username, password)
     if result['status'] == 'locked':
         storage.write_audit(username or None, 'ACCOUNT_LOCKED', source_ip=ip)
+        login_watch.on_auth_failure(username, ip, 'ACCOUNT_LOCKED')
         return jsonify({'error': '로그인 실패 횟수를 초과해 계정이 잠겼습니다. 10분 후 다시 시도해주세요'}), 423
     if result['status'] == 'disabled':
         storage.write_audit(username or None, 'LOGIN_DISABLED_ACCOUNT', source_ip=ip)
         return jsonify({'error': '비활성화된 계정입니다. 관리자에게 문의해주세요'}), 403
     if result['status'] != 'ok':
         storage.write_audit(username or None, 'LOGIN_FAILED', source_ip=ip)
+        login_watch.on_auth_failure(username, ip, 'LOGIN_FAILED')
         return jsonify({'error': '아이디 또는 비밀번호가 올바르지 않습니다'}), 401
     session.clear()  # session-fixation defense: never reuse whatever session existed pre-login
     if result['role'] == 'ADMIN':
@@ -583,6 +646,7 @@ def api_login():
     # 참고) 실질적으로는 "재시작 전까지 로그아웃 안 됨"과 같다.
     if result['role'] == 'ADMIN':
         session.permanent_session_lifetime = timedelta(days=365)
+    login_watch.on_login_success(result['username'], result['role'], ip)
     storage.write_audit(result['username'], 'LOGIN', source_ip=ip)
     return jsonify({'ok': True, 'username': result['username'], 'role': result['role'], 'csrfToken': csrf_token,
                      'mustChangePassword': result.get('must_change_password', False)})
@@ -621,6 +685,7 @@ def api_totp_verify():
     if not ok:
         locked_until = storage.record_totp_failure(pending_id)
         storage.write_audit(user['username'], 'TOTP_FAILED', source_ip=ip)
+        login_watch.on_auth_failure(user['username'], ip, 'TOTP_FAILED')
         if locked_until:
             return jsonify({'error': '인증 코드 입력 횟수를 초과했습니다. 10분 후 다시 시도해주세요'}), 423
         return jsonify({'error': '인증 코드가 올바르지 않습니다'}), 401
@@ -639,6 +704,7 @@ def api_totp_verify():
     session.permanent = True
     if user['role'] == 'ADMIN':  # see the matching comment in api_login() above
         session.permanent_session_lifetime = timedelta(days=365)
+    login_watch.on_login_success(user['username'], user['role'], ip)
     storage.write_audit(user['username'], 'LOGIN (TOTP)' if not used_recovery else 'LOGIN (recovery code)', source_ip=ip)
     resp = {'ok': True, 'username': user['username'], 'role': user['role'], 'csrfToken': csrf_token,
             'mustChangePassword': bool(user['must_change_password'])}
@@ -796,6 +862,7 @@ def api_list_users():
 
 @app.post('/api/users')
 @require_role('OPERATOR')
+@require_step_up
 def api_create_user():
     body = request.get_json(force=True)
     username = (body.get('username') or '').strip()
@@ -817,6 +884,7 @@ def api_create_user():
 
 @app.delete('/api/users/<int:user_id>')
 @require_role('OPERATOR')
+@require_step_up
 def api_delete_user(user_id):
     target = storage.get_user_by_id(user_id)
     if not target:
@@ -834,6 +902,7 @@ def api_delete_user(user_id):
 
 @app.put('/api/users/<int:user_id>')
 @require_role('OPERATOR')
+@require_step_up
 def api_update_user(user_id):
     target = storage.get_user_by_id(user_id)
     if not target:
@@ -898,11 +967,13 @@ def api_get_security_policy():
     me = storage.get_user_by_username(_current_username())
     return jsonify({**policy, 'clientIp': request.remote_addr,
                     'myTotpEnabled': bool(me and me['totp_enabled']),
-                    'adminsWithoutTotp': storage.list_admins_without_totp()})
+                    'adminsWithoutTotp': storage.list_admins_without_totp(),
+                    'loginAlerts': login_watch.get_settings(), 'stepUpGraceSec': STEP_UP_GRACE_SEC})
 
 
 @app.put('/api/security/policy')
 @require_role('ADMIN')
+@require_step_up
 def api_set_security_policy():
     """보안 정책 저장. 스스로 잠기는 설정은 저장 단계에서 거부한다:
     - 2FA 의무화: 저장하는 관리자 본인이 2FA를 등록한 뒤에만 켤 수 있다.
@@ -912,6 +983,7 @@ def api_set_security_policy():
     require_totp = bool(body.get('requireAdminTotp'))
     try:
         nets = validation.parse_allowed_networks(body.get('adminAllowedNetworks'))
+        login_alerts = login_watch.normalize_settings(body.get('loginAlerts'))
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     me = storage.get_user_by_username(_current_username())
@@ -922,17 +994,22 @@ def api_set_security_policy():
         return jsonify({'error': f'지금 접속 중인 IP({ip})가 목록에 없어 저장하면 바로 차단됩니다. '
                                  '이 IP 또는 대역을 함께 넣어주세요'}), 400
     before = storage.get_security_policy()
+    alerts_before = login_watch.get_settings()
     storage.set_security_policy(require_totp, nets)
+    login_watch.set_settings(login_alerts)
+    if alerts_before != login_alerts:
+        audit('LOGIN_ALERT_SETTINGS_CHANGED', details=_diff_str(alerts_before, login_alerts, tuple(login_alerts)))
     after = {'requireAdminTotp': require_totp, 'adminAllowedNetworks': nets}
     audit('SECURITY_POLICY_CHANGED',
           details=_diff_str({k: (', '.join(v) if isinstance(v, list) else v) for k, v in before.items()},
                             {k: (', '.join(v) if isinstance(v, list) else v) for k, v in after.items()},
                             ('requireAdminTotp', 'adminAllowedNetworks')) or '변경 없음')
-    return jsonify({'ok': True, **after})
+    return jsonify({'ok': True, **after, 'loginAlerts': login_alerts})
 
 
 @app.post('/api/users/<int:user_id>/totp/reset')
 @require_role('OPERATOR')
+@require_step_up
 def api_admin_reset_totp(user_id):
     """5-1 "인증 초기화 절차": for a lost/wiped device, not a routine
     toggle -- wipes the target's secret and recovery codes entirely (they
@@ -968,6 +1045,7 @@ def api_list_tokens():
 
 @app.post('/api/tokens')
 @require_role('VIEWER')
+@require_step_up
 def api_create_token():
     body = request.get_json(force=True)
     name = (body.get('name') or '').strip()
@@ -1014,6 +1092,7 @@ def api_revoke_api_token(token_id):
 
 @app.post('/api/tokens/<int:token_id>/rotate')
 @require_role('VIEWER')
+@require_step_up
 def api_rotate_token(token_id):
     """토큰 재발급 및 회전 정책: revokes the old token and issues a brand-new
     one under the same name/scope/expiry-from-now -- the standard "rotate"
@@ -1801,6 +1880,7 @@ def api_update_device(device_id):
 
 @app.delete('/api/devices/<device_id>')
 @require_role('OPERATOR')
+@require_step_up
 def api_delete_device(device_id):
     if device_id == LOCAL_ID:
         return jsonify({'error': 'cannot delete local device'}), 400
@@ -1833,6 +1913,7 @@ def api_delete_device(device_id):
 
 @app.post('/api/devices/bulk-delete')
 @require_role('ADMIN')
+@require_step_up
 def api_bulk_delete_devices():
     # ADMIN-only on purpose, stricter than the single-device DELETE above
     # (OPERATOR+) -- deleting several devices in one click is much easier to
@@ -2857,6 +2938,7 @@ def _control_profile_name(device_row):
 # "실제 통신 차단"까지 더해지므로 ADMIN 전용으로 시작한다.
 @app.post('/api/devices/<device_id>/interfaces/<path:if_name>/shutdown')
 @require_role('ADMIN')
+@require_step_up
 def api_interface_shutdown(device_id, if_name):
     device_row = storage.load_device(device_id)
     if not device_row:
@@ -2874,6 +2956,7 @@ def api_interface_shutdown(device_id, if_name):
 
 @app.post('/api/devices/<device_id>/interfaces/<path:if_name>/no-shutdown')
 @require_role('ADMIN')
+@require_step_up
 def api_interface_no_shutdown(device_id, if_name):
     device_row = storage.load_device(device_id)
     if not device_row:
@@ -2897,6 +2980,7 @@ def api_interface_no_shutdown(device_id, if_name):
 # 접두사를 분리했다.
 @app.post('/api/devices/<device_id>/interfaces-bulk/shutdown')
 @require_role('ADMIN')
+@require_step_up
 def api_interface_bulk_shutdown(device_id):
     device_row = storage.load_device(device_id)
     if not device_row:
@@ -2919,6 +3003,7 @@ def api_interface_bulk_shutdown(device_id):
 
 @app.post('/api/devices/<device_id>/interfaces-bulk/no-shutdown')
 @require_role('ADMIN')
+@require_step_up
 def api_interface_bulk_no_shutdown(device_id):
     device_row = storage.load_device(device_id)
     if not device_row:
@@ -2941,6 +3026,7 @@ def api_interface_bulk_no_shutdown(device_id):
 
 @app.post('/api/devices/<device_id>/reboot')
 @require_role('ADMIN')
+@require_step_up
 def api_device_reboot(device_id):
     device_row = storage.load_device(device_id)
     if not device_row:
@@ -3106,6 +3192,7 @@ def api_run_config_backup(device_id):
 
 @app.post('/api/devices/<device_id>/token/reissue')
 @require_role('OPERATOR')
+@require_step_up
 def api_reissue_token(device_id):
     device_row = storage.load_device(device_id)
     if not device_row or device_row['mode'] != 'agent':
@@ -3279,6 +3366,7 @@ def api_pc_agents_setup():
 
 @app.post('/api/pc-agents/rotate-key')
 @require_role('ADMIN')
+@require_step_up
 def api_pc_agents_rotate_key():
     storage.rotate_pc_enroll_key()
     audit('PC_AGENT_ENROLL_KEY_ROTATE')
@@ -3313,6 +3401,7 @@ def api_pc_security_overview():
 
 @app.put('/api/pc-security/policy')
 @require_role('ADMIN')
+@require_step_up
 def api_pc_security_set_policy():
     try:
         policy = pc_security.normalize_policy(request.get_json(force=True) or {})
@@ -3329,6 +3418,7 @@ def api_pc_security_set_policy():
 
 @app.delete('/api/pc-agents/<pc_id>')
 @require_role('ADMIN')
+@require_step_up
 def api_pc_agent_delete(pc_id):
     if not storage.load_pc_agent(pc_id):
         return jsonify({'error': 'not found'}), 404
@@ -3826,6 +3916,7 @@ def api_audit_log():
 
 @app.post('/api/system/restore')
 @require_role('ADMIN')
+@require_step_up
 def api_restore_backup():
     # 신규 기능(2026-10-16): 백업 생성은 있었는데 복원이 없어서, 지금까지는
     # 서버를 내리고 .db 파일을 수동으로 바꿔 끼우는 것뿐이었음. 되돌릴 수

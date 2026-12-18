@@ -2976,7 +2976,9 @@ def test_allowed_networks_parsing_and_matching():
     check('W8 garbage address blocked', not validation.ip_allowed('not-an-ip', nets))
 
 
-def _zt_client(username, role, ip):
+def _zt_client(username, role, ip, stepped_up=True):
+    # stepped_up: 중요 작업 재확인(step-up)을 방금 통과한 세션으로 만든다 -- 재확인 자체를 보는
+    # 테스트(Y)만 False로 둔다.
     client = server.app.test_client()
     client.environ_base['REMOTE_ADDR'] = ip
     with client.session_transaction() as sess:
@@ -2985,6 +2987,8 @@ def _zt_client(username, role, ip):
         sess['sv'] = storage.get_session_version(username)
         sess['csrf'] = 'unittest-csrf'
         sess['boot'] = server.BOOT_TIME
+        if stepped_up:
+            sess['stepup_until'] = time.time() + 300
     return client
 
 
@@ -3167,6 +3171,110 @@ def test_agent_version_file_matches_agent_version():
           (vers, agent.AGENT_VERSION))
 
 
+# ======================================================================
+# Y. 중요 작업 재확인(step-up) + 이상 로그인 감지
+# ======================================================================
+def test_step_up_reconfirmation_for_sensitive_actions():
+    import base64
+    import totp
+    test_dir = tempfile.mkdtemp(prefix='infrasight_stepup_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'su.db')
+    try:
+        storage.init_db()
+        storage.create_user('unittest_su_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('unittest_su_victim', 'Unittest-Pass-123!', 'VIEWER')
+        admin = storage.get_user_by_username('unittest_su_admin')
+        victim = storage.get_user_by_username('unittest_su_victim')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        b64 = lambda v: base64.b64encode(v.encode('utf-8')).decode('ascii')
+        c = _zt_client('unittest_su_admin', 'ADMIN', '192.168.30.36', stepped_up=False)
+        r = c.delete(f"/api/users/{victim['id']}", headers=hdr)
+        check('Y1 deleting a user without re-confirmation -> 403 asking for password (no 2FA yet)',
+              r.status_code == 403 and r.get_json().get('stepUp') == 'password', (r.status_code, r.get_json()))
+        check('Y2 ...and the user was NOT deleted', storage.get_user_by_id(victim['id']) is not None)
+        r = c.delete(f"/api/users/{victim['id']}", headers=dict(hdr, **{'X-Step-Up': b64('wrong-password')}))
+        check('Y3 wrong password -> 403 stepUpFailed, still not deleted',
+              r.status_code == 403 and r.get_json().get('stepUpFailed') and storage.get_user_by_id(victim['id']) is not None,
+              r.get_json())
+        r = c.delete(f"/api/users/{victim['id']}", headers=dict(hdr, **{'X-Step-Up': b64('Unittest-Pass-123!')}))
+        check('Y4 correct password -> action runs', r.status_code == 200 and storage.get_user_by_id(victim['id']) is None,
+              (r.status_code, r.get_json()))
+        storage.create_user('unittest_su_victim2', 'Unittest-Pass-123!', 'VIEWER')
+        v2 = storage.get_user_by_username('unittest_su_victim2')
+        r = c.delete(f"/api/users/{v2['id']}", headers=hdr)
+        check('Y5 within 5 minutes of a successful re-confirmation, no second prompt', r.status_code == 200, r.get_json())
+        # 2FA가 있는 계정은 비밀번호가 아니라 OTP
+        storage.set_credential(f"user:{admin['id']}", 'totp_secret', totp.generate_secret())
+        storage.set_user_totp_enabled(admin['id'], True)
+        c2 = _zt_client('unittest_su_admin', 'ADMIN', '192.168.30.36', stepped_up=False)
+        r = c2.put('/api/pc-security/policy', json={'sigMaxDays': 7, 'updateMaxDays': 45}, headers=hdr)
+        check('Y6 account with 2FA is asked for the authenticator code', r.get_json().get('stepUp') == 'totp', r.get_json())
+        secret = storage.get_credential(f"user:{admin['id']}", 'totp_secret')
+        code = totp.generate_totp(secret) if hasattr(totp, 'generate_totp') else totp.totp_now(secret)
+        r = c2.put('/api/pc-security/policy', json={'sigMaxDays': 7, 'updateMaxDays': 45}, headers=dict(hdr, **{'X-Step-Up': b64(code)}))
+        check('Y7 correct OTP -> action runs', r.status_code == 200, (r.status_code, r.get_json()))
+        r = c2.get('/api/security/policy')
+        check('Y8 read-only screens never ask for re-confirmation', r.status_code == 200, r.status_code)
+        conn = storage.get_db()
+        acts = [row[0] for row in conn.execute("SELECT action FROM audit_log WHERE action LIKE 'STEP_UP%'")]
+        conn.close()
+        check('Y9 re-confirmation success and failure are audited', 'STEP_UP_OK' in acts and 'STEP_UP_FAILED' in acts, acts)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def test_login_watch_alerts():
+    from collector import login_watch
+    test_dir = tempfile.mkdtemp(prefix='infrasight_lw_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'lw.db')
+    login_watch.reset_dedup()
+    try:
+        storage.init_db()
+        weekday_noon = int(datetime_mod.datetime(2026, 12, 16, 12, 0).timestamp() * 1000)   # 수요일
+        sunday_night = int(datetime_mod.datetime(2026, 12, 20, 23, 30).timestamp() * 1000)
+        check('Y10 first-ever login of an account -> no "new location" alert',
+              login_watch.on_login_success('u1', 'VIEWER', '192.168.30.15', weekday_noon) == [])
+        storage.write_audit('u1', 'LOGIN', source_ip='192.168.30.15')
+        check('Y11 same location again -> no alert', login_watch.on_login_success('u1', 'VIEWER', '192.168.30.15', weekday_noon) == [])
+        check('Y12 new IP for an account that logged in before -> alert',
+              login_watch.on_login_success('u1', 'VIEWER', '10.1.1.1', weekday_noon) == ['newIp'])
+        check('Y13 same new-IP alert is not repeated within 30 minutes',
+              login_watch.on_login_success('u1', 'VIEWER', '10.1.1.1', weekday_noon) == [])
+        check('Y14 server PC itself (loopback) is never "new"', login_watch.on_login_success('u1', 'VIEWER', '::1', weekday_noon) == [])
+        check('Y15 admin login on Sunday night -> off-hours alert',
+              'offHours' in login_watch.on_login_success('a1', 'ADMIN', '::1', sunday_night))
+        check('Y16 non-admin off-hours -> no alert', login_watch.on_login_success('v1', 'VIEWER', '::1', sunday_night) == [])
+        check('Y17 admin during working hours -> no alert', login_watch.on_login_success('a1', 'ADMIN', '::1', weekday_noon) == [])
+        for i in range(4):
+            storage.write_audit(f'guess{i}', 'LOGIN_FAILED', source_ip='10.6.6.6')
+        check('Y18 4 failures (< 5) -> no brute-force alert', login_watch.on_auth_failure('guess3', '10.6.6.6', 'LOGIN_FAILED') == [])
+        storage.write_audit('admin', 'LOGIN_FAILED', source_ip='10.6.6.6')
+        check('Y19 5th failure from the same IP within 10 minutes -> brute-force alert',
+              login_watch.on_auth_failure('admin', '10.6.6.6', 'LOGIN_FAILED') == ['bruteForce'])
+        conn = storage.get_db()
+        msgs = [r[0] for r in conn.execute("SELECT message FROM incidents WHERE category='SECURITY'")]
+        conn.close()
+        check('Y20 alerts land in incidents as SECURITY with readable messages',
+              any('처음 보는 위치(10.1.1.1)' in m for m in msgs) and any('실패 5회' in m for m in msgs), msgs)
+        login_watch.set_settings(dict(login_watch.DEFAULTS, newIp=False, offHours=False, bruteForce=False))
+        login_watch.reset_dedup()
+        check('Y21 all detections off -> nothing fires',
+              login_watch.on_login_success('u1', 'ADMIN', '10.9.9.9', sunday_night) == []
+              and login_watch.on_auth_failure('admin', '10.6.6.6', 'LOGIN_FAILED') == [])
+        try:
+            login_watch.normalize_settings({'workStart': 20, 'workEnd': 8})
+            check('Y22 inverted working hours rejected', False)
+        except ValueError:
+            check('Y22 inverted working hours rejected', True)
+    finally:
+        login_watch.reset_dedup()
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3222,6 +3330,8 @@ def main():
         test_pc_security_assessment_rules,
         test_pc_security_ingest_and_incident_lifecycle,
         test_agent_version_file_matches_agent_version,
+        test_step_up_reconfirmation_for_sensitive_actions,
+        test_login_watch_alerts,
     ):
         try:
             fn()

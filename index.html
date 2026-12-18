@@ -1117,6 +1117,49 @@ function ensureAuthed(){
   });
 }
 
+/* ---- 중요 작업 재확인 창 ---- */
+let stepUpPending = null;
+function b64Utf8(v){ return btoa(unescape(encodeURIComponent(v))); }
+function askStepUp(method, errorText){
+  // 여러 요청이 동시에 막히면(일괄 작업) 창은 하나만 -- 나머지는 그 결과를 기다렸다가
+  // 서버의 5분 유예로 헤더 없이 다시 보낸다('' 반환).
+  if(stepUpPending) return stepUpPending.then(v => v === null ? null : '');
+  stepUpPending = new Promise(resolve=>{
+    const isTotp = method === 'totp';
+    const ov = document.createElement('div');
+    ov.style.cssText = 'position:fixed;inset:0;z-index:300;display:flex;align-items:center;justify-content:center;background:rgba(4,6,14,.72);backdrop-filter:blur(6px)';
+    ov.innerHTML = `<form style="width:340px;max-width:90vw;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:26px;display:flex;flex-direction:column;gap:12px;box-shadow:0 30px 80px rgba(0,0,0,.5)">
+      <div style="font-size:16px;font-weight:700">본인 확인</div>
+      <div style="font-size:12.5px;color:var(--text-dim);line-height:1.5">중요한 작업이라 한 번 더 확인합니다. ${isTotp ? '인증 앱의 6자리 코드를 입력하세요.' : '지금 계정의 비밀번호를 입력하세요. (2단계 인증을 등록하면 비밀번호 대신 인증 코드로 확인합니다)'}<br>확인 후 5분 동안은 다시 묻지 않습니다.</div>
+      <input type="${isTotp?'text':'password'}" ${isTotp?'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"':'autocomplete="current-password"'} style="padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:${isTotp?'20px;letter-spacing:6px;text-align:center':'14px'}">
+      <div class="su-err" style="color:var(--crit);font-size:12px;min-height:16px">${errorText ? escapeHtml(errorText) : ''}</div>
+      <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn su-cancel">취소</button><button type="submit" class="btn primary">확인</button></div>
+    </form>`;
+    document.body.appendChild(ov);
+    const input = ov.querySelector('input');
+    const done = v => { ov.remove(); stepUpPending = null; resolve(v); };
+    ov.querySelector('form').addEventListener('submit', e=>{ e.preventDefault(); if(input.value) done(input.value); });
+    ov.querySelector('.su-cancel').addEventListener('click', ()=>done(null));
+    ov.addEventListener('keydown', e=>{ if(e.key==='Escape') done(null); });
+    setTimeout(()=>input.focus(), 30);
+  });
+  return stepUpPending;
+}
+async function stepUpRetry(url, opts, resp){
+  for(let i=0; i<5; i++){
+    let peek = null;
+    try{ peek = await resp.clone().json(); }catch(e){ return resp; }
+    if(!peek || !peek.stepUp) return resp;
+    const v = await askStepUp(peek.stepUp, peek.stepUpFailed ? peek.error : '');
+    if(v === null) return resp;   // 취소 -- 호출한 쪽은 "본인 확인이 필요합니다" 오류를 그대로 보여준다
+    const headers = Object.assign({}, opts.headers);
+    if(v) headers['X-Step-Up'] = b64Utf8(v);
+    resp = await fetch(url, Object.assign({}, opts, {headers}));
+    if(resp.status !== 403) return resp;
+  }
+  return resp;
+}
+
 /* Every mutating call goes through this: attaches the CSRF header, and if
    the session has been invalidated (logout elsewhere, idle timeout, a
    password change) since the page loaded, re-shows the login overlay
@@ -1128,7 +1171,10 @@ async function apiFetch(url, opts){
   if(['POST','PUT','DELETE','PATCH'].includes(method) && CSRF_TOKEN){
     opts.headers['X-CSRF-Token'] = CSRF_TOKEN;
   }
-  const r = await fetch(url, opts);
+  let r = await fetch(url, opts);
+  // 중요 작업 재확인 (제로 트러스트 A): 서버가 {stepUp:'totp'|'password'}로 403을 주면
+  // 본인 확인 창을 띄우고, 입력값을 X-Step-Up 헤더(UTF-8 base64)에 실어 같은 요청을 다시 보낸다.
+  if(r.status === 403) r = await stepUpRetry(url, opts, r);
   if(r.status === 401){
     await reAuth();
     throw new Error('세션이 만료되어 다시 로그인했습니다. 다시 시도해주세요.');
@@ -5614,6 +5660,8 @@ async function renderSecurityPolicy(){
   if(!r.ok){ body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; return; }
   const p = await r.json();
   const noTotp = (p.adminsWithoutTotp||[]);
+  const la = p.loginAlerts || {};
+  const hourOpts = (sel, lo, hi) => { let o=''; for(let h=lo; h<=hi; h++) o += `<option value="${h}" ${h===sel?'selected':''}>${h}시</option>`; return o; };
   body.innerHTML = `
     <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-bottom:6px">
       <input type="checkbox" id="pol-require-totp" ${p.requireAdminTotp?'checked':''} style="margin-top:3px">
@@ -5626,6 +5674,16 @@ async function renderSecurityPolicy(){
       <textarea id="pol-networks" rows="4" placeholder="예)&#10;192.168.30.0/24&#10;192.168.30.36" style="width:100%;box-sizing:border-box;font-family:var(--mono,monospace);font-size:12.5px">${escapeHtml((p.adminAllowedNetworks||[]).join('\n'))}</textarea>
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">목록 밖의 위치에서는 관리자 계정으로 로그인할 수 없고, 이미 로그인한 세션도 끊깁니다. 지금 접속 IP: <b class="mono">${escapeHtml(p.clientIp||'-')}</b> (목록에 없으면 저장되지 않습니다). 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다.</div>
     </div>
+    <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
+      <b>이상 로그인 알림</b> <span style="font-size:11.5px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12.5px"><input type="checkbox" id="pol-la-newip" ${la.newIp?'checked':''}> 처음 보는 위치(IP)에서 로그인</label>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-off" ${la.offHours?'checked':''}> 근무 시간 외 관리자 로그인 -- 근무 시간
+        <select id="pol-la-start">${hourOpts(la.workStart, 0, 23)}</select> ~ <select id="pol-la-end">${hourOpts(la.workEnd, 1, 24)}</select>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-la-weekend" ${la.weekendOff?'checked':''}> 주말은 근무 시간 외</label></label>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''}> 같은 IP에서 10분 동안 로그인·인증 실패
+        <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}" style="width:60px"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
+    </div>
+    <div style="margin-top:12px;font-size:11.5px;color:var(--text-dim);line-height:1.5"><b style="color:var(--text)">중요 작업 재확인 (항상 적용):</b> 장비 삭제·포트 차단/해제·재부팅·장비 토큰 재발급, 사용자 추가/변경/삭제·2FA 초기화, API 토큰 발급, 보안 정책·PC 보안 기준 변경, PC 에이전트 삭제·등록 키 변경, DB 복원은 실행 직전에 인증 코드(2FA 미등록 계정은 비밀번호)를 한 번 더 확인합니다. 확인 후 5분 동안은 다시 묻지 않습니다.</div>
     <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
       <button type="button" class="btn primary" id="pol-save-btn">저장</button>
       <span id="pol-msg" style="font-size:11.5px"></span>
@@ -5633,7 +5691,10 @@ async function renderSecurityPolicy(){
   $('#pol-save-btn').addEventListener('click', async ()=>{
     const msg = $('#pol-msg');
     msg.style.color = 'var(--text-dim)'; msg.textContent = '저장 중…';
-    const payload = {requireAdminTotp: $('#pol-require-totp').checked, adminAllowedNetworks: $('#pol-networks').value};
+    const payload = {requireAdminTotp: $('#pol-require-totp').checked, adminAllowedNetworks: $('#pol-networks').value,
+      loginAlerts: {newIp: $('#pol-la-newip').checked, offHours: $('#pol-la-off').checked, workStart: parseInt($('#pol-la-start').value),
+        workEnd: parseInt($('#pol-la-end').value), weekendOff: $('#pol-la-weekend').checked, bruteForce: $('#pol-la-brute').checked,
+        failThreshold: parseInt($('#pol-la-thr').value)}};
     try{
       const r2 = await apiFetch('/api/security/policy', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
       const j = await r2.json();
