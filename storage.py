@@ -3869,6 +3869,42 @@ def set_setting(key, value):
     conn.close()
 
 
+# 보안 정책 (제로 트러스트, 2026-12-18): 관리자 2FA 의무화 + 관리자 접속
+# 허용 IP. 둘 다 기본은 꺼짐(설치/업데이트만으로 아무도 막히지 않게) --
+# 보안 화면의 "보안 정책" 카드에서 ADMIN이 켠다.
+SECURITY_REQUIRE_ADMIN_TOTP_KEY = 'security_require_admin_totp'
+SECURITY_ADMIN_NETWORKS_KEY = 'security_admin_allowed_networks'
+
+
+def get_security_policy():
+    conn = get_db()
+    rows = conn.execute('SELECT key, value FROM settings WHERE key IN (?,?)',
+                        (SECURITY_REQUIRE_ADMIN_TOTP_KEY, SECURITY_ADMIN_NETWORKS_KEY)).fetchall()
+    conn.close()
+    d = {r['key']: r['value'] for r in rows}
+    nets = [n.strip() for n in (d.get(SECURITY_ADMIN_NETWORKS_KEY) or '').split('\n') if n.strip()]
+    return {'requireAdminTotp': d.get(SECURITY_REQUIRE_ADMIN_TOTP_KEY) == '1', 'adminAllowedNetworks': nets}
+
+
+def set_security_policy(require_admin_totp, networks):
+    conn = get_db()
+    for key, value in ((SECURITY_REQUIRE_ADMIN_TOTP_KEY, '1' if require_admin_totp else '0'),
+                       (SECURITY_ADMIN_NETWORKS_KEY, '\n'.join(networks or []))):
+        conn.execute(
+            'INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            (key, value))
+    conn.commit()
+    conn.close()
+
+
+def list_admins_without_totp():
+    conn = get_db()
+    rows = conn.execute("SELECT username FROM users WHERE role='ADMIN' AND is_active=1 AND "
+                        "(totp_enabled IS NULL OR totp_enabled=0) ORDER BY username").fetchall()
+    conn.close()
+    return [r['username'] for r in rows]
+
+
 def get_smtp_config():
     """Returns the SMTP config dict (including the password) if fully
     configured and enabled, else None. Used internally by _dispatch_alert and

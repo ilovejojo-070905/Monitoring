@@ -4,6 +4,7 @@ actually prevent). Every function here is a pure predicate/normalizer; none
 of them touch the DB or the network, so they're safe to call from anywhere
 without import-cycle concerns.
 """
+import ipaddress
 import re
 
 # RFC 1123 hostname: labels of alnum/hyphen (not starting/ending with '-'),
@@ -443,3 +444,65 @@ def clamp_float(v, lo, hi, default=None):
     except (TypeError, ValueError):
         return default
     return max(lo, min(hi, n))
+
+
+# ----------------------------------------------------------------------
+# 보안 정책: 관리자 접속 허용 IP (제로 트러스트 2단계, 2026-12-18)
+# ----------------------------------------------------------------------
+MAX_ALLOWED_NETWORKS = 100
+
+
+def parse_allowed_networks(value):
+    """관리자 접속 허용 목록(문자열이면 줄바꿈/쉼표/공백 구분, 또는 리스트)을
+    정규화된 CIDR 문자열 리스트로. 단일 IP는 /32(/128)로 바뀐다. 잘못된
+    항목이 있으면 그 항목을 담은 ValueError."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = re.split(r'[\s,]+', value)
+    elif isinstance(value, (list, tuple)):
+        items = []
+        for x in value:
+            if not isinstance(x, str):
+                raise ValueError('허용 IP 목록 형식이 올바르지 않습니다')
+            items.extend(re.split(r'[\s,]+', x))
+    else:
+        raise ValueError('허용 IP 목록 형식이 올바르지 않습니다')
+    out = []
+    for raw in items:
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            raise ValueError(f'IP 또는 대역 형식이 올바르지 않습니다: {item[:60]}')
+        s = str(net)
+        if s not in out:
+            out.append(s)
+    if len(out) > MAX_ALLOWED_NETWORKS:
+        raise ValueError(f'허용 IP 항목은 최대 {MAX_ALLOWED_NETWORKS}개까지 등록할 수 있습니다')
+    return out
+
+
+def ip_allowed(ip, networks):
+    """networks가 비어 있으면 제한 없음(True). 이 서버 PC 자신(루프백)은
+    목록과 관계없이 항상 허용 -- 목록을 잘못 저장해도 서버 PC에서 직접
+    접속해 고칠 수 있는 복구 경로를 남겨 둔다."""
+    if not networks:
+        return True
+    try:
+        addr = ipaddress.ip_address((ip or '').split('%')[0])
+    except ValueError:
+        return False
+    if getattr(addr, 'ipv4_mapped', None):
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return True
+    for n in networks:
+        try:
+            if addr in ipaddress.ip_network(n, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False

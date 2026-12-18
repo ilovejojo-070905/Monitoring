@@ -488,18 +488,27 @@ def require_role(min_role='VIEWER'):
             if storage.ROLE_RANK.get(session.get('role'), -1) < storage.ROLE_RANK.get(min_role, 0):
                 audit('AUTHORIZATION_FAILURE', target=request.path, details=f"role={session.get('role')} needs {min_role}")
                 return jsonify({'error': 'forbidden'}), 403
-            # 5-1 "관리자 계정 2FA 적용 정책" 강제 게이트: 2026-10-05 사용자
-            # 요청으로 비활성화 -- 2FA 자체(등록/로그인 시 검증/관리자의 타
-            # 계정 초기화)는 전부 그대로 동작하고, ADMIN 계정이 원하면 언제든
-            # 자발적으로 켤 수 있다. 다만 "2FA 안 켜면 OPERATOR+ 작업을 전부
-            # 막는다"는 강제성만 뺐다. 다시 켜려면 아래 블록의 주석을 풀면
-            # 된다 (원래 동작: ADMIN 세션인데 2FA 미설정이면 VIEWER급을 뺀
-            # 모든 요청을 totp_enrollment_required 403으로 거부).
-            #
-            # if session.get('role') == 'ADMIN' and min_role != 'VIEWER':
-            #     user_row = storage.get_user_by_username(username)
-            #     if user_row and not user_row['totp_enabled']:
-            #         return jsonify({'error': 'totp_enrollment_required'}), 403
+            if session.get('role') == 'ADMIN':
+                policy = storage.get_security_policy()
+                # 보안 정책 1 -- 관리자 접속 허용 IP: 로그인 때만이 아니라
+                # 매 요청마다 확인한다(로그인 후 다른 위치로 옮겨 간 세션,
+                # 로그인 뒤에 목록이 바뀐 경우까지). 세션을 끊어서 감사 로그는
+                # 한 번만 남고, 화면은 로그인 창으로 돌아가 차단 사유를 보여준다.
+                if not validation.ip_allowed(request.remote_addr, policy['adminAllowedNetworks']):
+                    audit('ADMIN_IP_BLOCKED', target=request.path, details=f'ip={request.remote_addr}')
+                    session.clear()
+                    return jsonify({'error': 'admin_ip_not_allowed'}), 401
+                # 보안 정책 2 -- 관리자 2FA 의무화 (2026-12-18 재도입, 이제
+                # 보안 화면에서 켜고 끄는 설정): 켜져 있으면 2FA를 등록하지
+                # 않은 ADMIN 세션은 조회(VIEWER급) 외 모든 요청이 막힌다.
+                # 2FA 등록 API는 VIEWER급이라 막히지 않으므로 스스로 풀 수 있다.
+                if policy['requireAdminTotp'] and min_role != 'VIEWER':
+                    user_row = storage.get_user_by_username(username)
+                    if user_row and not user_row['totp_enabled']:
+                        return jsonify({'error': 'totp_enrollment_required'}), 403
+            # (2026-10-05에 주석 처리했던 2FA 강제 게이트는 2026-12-18부터 위의
+            # "보안 정책 2"로 대체 -- 코드 고정이 아니라 보안 화면의 설정이고
+            # 기본은 꺼짐.)
             if request.method in CSRF_METHODS:
                 token = request.headers.get('X-CSRF-Token')
                 if not token or token != session.get('csrf'):
@@ -508,6 +517,18 @@ def require_role(min_role='VIEWER'):
             return fn(*args, **kwargs)
         return wrapper
     return decorator
+
+
+def _admin_login_ip_blocked(username, ip):
+    """보안 정책 1(관리자 접속 허용 IP)의 로그인 단계 검사. 막혀야 하면 응답을,
+    아니면 None. 비밀번호가 맞은 뒤에만 부르므로 이 메시지로 계정 존재 여부가
+    새지는 않는다."""
+    nets = storage.get_security_policy()['adminAllowedNetworks']
+    if validation.ip_allowed(ip, nets):
+        return None
+    storage.write_audit(username, 'ADMIN_IP_BLOCKED', target='/api/auth/login', details=f'ip={ip}', source_ip=ip)
+    return jsonify({'error': f'이 위치({ip})에서는 관리자 계정으로 로그인할 수 없습니다. '
+                             '보안 정책에서 허용한 관리 PC에서 접속해주세요'}), 403
 
 
 @app.post('/api/auth/login')
@@ -529,6 +550,10 @@ def api_login():
         storage.write_audit(username or None, 'LOGIN_FAILED', source_ip=ip)
         return jsonify({'error': '아이디 또는 비밀번호가 올바르지 않습니다'}), 401
     session.clear()  # session-fixation defense: never reuse whatever session existed pre-login
+    if result['role'] == 'ADMIN':
+        blocked = _admin_login_ip_blocked(result['username'], ip)
+        if blocked:
+            return blocked
     if result['totp_enabled']:
         # 5-1: password is correct, but the real session (session['user'],
         # ['role'], the CSRF token) is NOT established yet -- require_role
@@ -600,6 +625,10 @@ def api_totp_verify():
         return jsonify({'error': '인증 코드가 올바르지 않습니다'}), 401
     storage.clear_totp_failures(pending_id)
     session.clear()
+    if user['role'] == 'ADMIN':
+        blocked = _admin_login_ip_blocked(user['username'], ip)
+        if blocked:
+            return blocked
     csrf_token = secrets.token_hex(16)
     session['user'] = user['username']
     session['role'] = user['role']
@@ -714,6 +743,8 @@ def api_totp_disable():
     secret = storage.get_credential(f"user:{user['id']}", 'totp_secret')
     if not secret or not totp.verify_totp(secret, code):
         return jsonify({'error': '인증 코드가 올바르지 않습니다'}), 400
+    if user['role'] == 'ADMIN' and storage.get_security_policy()['requireAdminTotp']:
+        return jsonify({'error': '보안 정책에서 관리자 2단계 인증 의무화가 켜져 있어 해제할 수 없습니다'}), 400
     storage.disable_totp(user['id'])
     audit('TOTP_DISABLED')
     return jsonify({'ok': True})
@@ -857,6 +888,46 @@ def api_unlock_user(user_id):
     storage.unlock_user(target['username'])
     audit('ACCOUNT_UNLOCKED', target=target['username'])
     return jsonify({'ok': True})
+
+
+@app.get('/api/security/policy')
+@require_role('ADMIN')
+def api_get_security_policy():
+    policy = storage.get_security_policy()
+    me = storage.get_user_by_username(_current_username())
+    return jsonify({**policy, 'clientIp': request.remote_addr,
+                    'myTotpEnabled': bool(me and me['totp_enabled']),
+                    'adminsWithoutTotp': storage.list_admins_without_totp()})
+
+
+@app.put('/api/security/policy')
+@require_role('ADMIN')
+def api_set_security_policy():
+    """보안 정책 저장. 스스로 잠기는 설정은 저장 단계에서 거부한다:
+    - 2FA 의무화: 저장하는 관리자 본인이 2FA를 등록한 뒤에만 켤 수 있다.
+    - 허용 IP: 지금 접속 중인 IP가 목록에 없으면 저장 즉시 끊기므로 거부
+      (서버 PC 자신=루프백은 항상 허용이라 예외)."""
+    body = request.get_json(force=True) or {}
+    require_totp = bool(body.get('requireAdminTotp'))
+    try:
+        nets = validation.parse_allowed_networks(body.get('adminAllowedNetworks'))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    me = storage.get_user_by_username(_current_username())
+    if require_totp and not (me and me['totp_enabled']):
+        return jsonify({'error': '먼저 지금 계정의 2단계 인증(2FA)을 설정한 뒤에 의무화를 켤 수 있습니다'}), 400
+    ip = request.remote_addr
+    if nets and not validation.ip_allowed(ip, nets):
+        return jsonify({'error': f'지금 접속 중인 IP({ip})가 목록에 없어 저장하면 바로 차단됩니다. '
+                                 '이 IP 또는 대역을 함께 넣어주세요'}), 400
+    before = storage.get_security_policy()
+    storage.set_security_policy(require_totp, nets)
+    after = {'requireAdminTotp': require_totp, 'adminAllowedNetworks': nets}
+    audit('SECURITY_POLICY_CHANGED',
+          details=_diff_str({k: (', '.join(v) if isinstance(v, list) else v) for k, v in before.items()},
+                            {k: (', '.join(v) if isinstance(v, list) else v) for k, v in after.items()},
+                            ('requireAdminTotp', 'adminAllowedNetworks')) or '변경 없음')
+    return jsonify({'ok': True, **after})
 
 
 @app.post('/api/users/<int:user_id>/totp/reset')

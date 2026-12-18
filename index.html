@@ -5327,8 +5327,12 @@ function renderSecuritySkeleton(){
   const el = $('#view-security');
   el.innerHTML = `
     <div class="card" id="totp-card">
-      <div class="card-head"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 관리자(ADMIN) 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div></div>
+      <div class="card-head"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 아래 보안 정책에서 의무화를 켜면 관리자(ADMIN) 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div></div>
       <div id="totp-body"></div>
+    </div>
+    <div class="card" id="policy-card" style="display:none">
+      <div class="card-head"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에만 적용됩니다. 둘 다 기본은 꺼져 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div></div>
+      <div id="policy-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
     <div class="card" id="token-card">
       <div class="card-head"><div><h3>API 토큰</h3><span class="sub">발급 시 토큰 원문이 한 번만 표시됩니다. 분실 시 재발급하세요. 요청 시 <span class="mono">Authorization: Bearer &lt;토큰&gt;</span> 헤더를 사용합니다.</span></div></div>
@@ -5408,6 +5412,7 @@ async function renderTotpBody(){
       const j2 = await r2.json();
       if(!r2.ok){ errEl.textContent = j2.error||'비활성화 실패'; return; }
       renderTotpBody();
+      if(CURRENT_ROLE==='ADMIN') renderSecurityPolicy();
     });
   } else {
     body.innerHTML = `
@@ -5448,6 +5453,7 @@ async function renderTotpBody(){
         // exist yet in the DOM and silently shows nothing.
         await renderTotpBody();
         showRecoveryCodes(j3.recoveryCodes, '#totp-recovery-box');
+        if(CURRENT_ROLE==='ADMIN') renderSecurityPolicy();
       });
     });
   }
@@ -5583,7 +5589,46 @@ function renderSecurity(){
   if(CURRENT_ROLE==='ADMIN'){
     if(auditCard) auditCard.style.display = '';
     renderAuditLog();
+    const policyCard = $('#policy-card');
+    if(policyCard) policyCard.style.display = '';
+    renderSecurityPolicy();
   }
+}
+async function renderSecurityPolicy(){
+  const body = $('#policy-body');
+  if(!body) return;
+  const r = await apiFetch('/api/security/policy');
+  if(!r.ok){ body.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  const p = await r.json();
+  const noTotp = (p.adminsWithoutTotp||[]);
+  body.innerHTML = `
+    <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-bottom:6px">
+      <input type="checkbox" id="pol-require-totp" ${p.requireAdminTotp?'checked':''} style="margin-top:3px">
+      <span><b>관리자 2단계 인증(2FA) 의무화</b><br>
+      <span style="font-size:11.5px;color:var(--text-dim)">켜면 2FA를 등록하지 않은 관리자 계정은 조회만 할 수 있고, 장비·사용자·설정 변경은 2FA 등록 후에 가능합니다. 지금 계정에 2FA가 등록돼 있어야 켤 수 있습니다.${p.myTotpEnabled?'':' <b style="color:var(--warn)">(지금 계정은 아직 2FA 미등록 -- 위 카드에서 먼저 설정하세요)</b>'}</span></span>
+    </label>
+    ${noTotp.length?`<div style="font-size:11.5px;color:var(--warn);margin:0 0 12px 24px">2FA 미등록 관리자 계정: ${noTotp.map(escapeHtml).join(', ')}</div>`:'<div style="margin-bottom:12px"></div>'}
+    <div class="field">
+      <label>관리자 접속 허용 IP / 대역 (한 줄에 하나, 비워 두면 제한 없음)</label>
+      <textarea id="pol-networks" rows="4" placeholder="예)&#10;192.168.30.0/24&#10;192.168.30.36" style="width:100%;box-sizing:border-box;font-family:var(--mono,monospace);font-size:12.5px">${escapeHtml((p.adminAllowedNetworks||[]).join('\n'))}</textarea>
+      <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">목록 밖의 위치에서는 관리자 계정으로 로그인할 수 없고, 이미 로그인한 세션도 끊깁니다. 지금 접속 IP: <b class="mono">${escapeHtml(p.clientIp||'-')}</b> (목록에 없으면 저장되지 않습니다). 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다.</div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+      <button type="button" class="btn primary" id="pol-save-btn">저장</button>
+      <span id="pol-msg" style="font-size:11.5px"></span>
+    </div>`;
+  $('#pol-save-btn').addEventListener('click', async ()=>{
+    const msg = $('#pol-msg');
+    msg.style.color = 'var(--text-dim)'; msg.textContent = '저장 중…';
+    const payload = {requireAdminTotp: $('#pol-require-totp').checked, adminAllowedNetworks: $('#pol-networks').value};
+    try{
+      const r2 = await apiFetch('/api/security/policy', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+      const j = await r2.json();
+      if(!r2.ok){ msg.style.color = 'var(--crit)'; msg.textContent = j.error || '저장 실패'; return; }
+      await renderSecurityPolicy();
+      const m2 = $('#pol-msg'); if(m2){ m2.style.color = 'var(--good, #3fb950)'; m2.textContent = '저장했습니다'; }
+    }catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message || '저장 실패'; }
+  });
 }
 let auditLogOldestId = null;
 async function renderAuditLog(append){

@@ -2956,6 +2956,99 @@ def test_config_backup_reports_snmp_unknown_vendor_reason():
         storage.save_config_backup = orig_save
 
 
+# ======================================================================
+# W. 보안 정책 (제로 트러스트: 관리자 2FA 의무화 + 관리자 접속 허용 IP)
+# ======================================================================
+def test_allowed_networks_parsing_and_matching():
+    nets = validation.parse_allowed_networks('192.168.30.0/24\n10.1.2.3, 192.168.30.7/24')
+    check('W1 list normalized (single IP -> /32, host bits dropped, duplicates removed)',
+          nets == ['192.168.30.0/24', '10.1.2.3/32'], nets)
+    try:
+        validation.parse_allowed_networks('192.168.300.1')
+        check('W2 invalid entry rejected', False)
+    except ValueError as e:
+        check('W2 invalid entry rejected with the entry in the message', '192.168.300.1' in str(e), str(e))
+    check('W3 empty list = no restriction', validation.ip_allowed('8.8.8.8', []))
+    check('W4 IP inside a range allowed', validation.ip_allowed('192.168.30.15', nets))
+    check('W5 IP outside blocked', not validation.ip_allowed('192.168.31.15', nets))
+    check('W6 loopback always allowed', validation.ip_allowed('127.0.0.1', nets) and validation.ip_allowed('::1', nets))
+    check('W7 IPv4-mapped IPv6 matched as IPv4', validation.ip_allowed('::ffff:10.1.2.3', nets))
+    check('W8 garbage address blocked', not validation.ip_allowed('not-an-ip', nets))
+
+
+def _zt_client(username, role, ip):
+    client = server.app.test_client()
+    client.environ_base['REMOTE_ADDR'] = ip
+    with client.session_transaction() as sess:
+        sess['user'] = username
+        sess['role'] = role
+        sess['sv'] = storage.get_session_version(username)
+        sess['csrf'] = 'unittest-csrf'
+        sess['boot'] = server.BOOT_TIME
+    return client
+
+
+def test_security_policy_admin_ip_and_totp_enforcement():
+    test_dir = tempfile.mkdtemp(prefix='infrasight_zt_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'zt.db')
+    try:
+        storage.init_db()
+        storage.create_user('unittest_zt_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('unittest_zt_viewer', 'Unittest-Pass-123!', 'VIEWER')
+        admin_id = storage.get_user_by_username('unittest_zt_admin')['id']
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+
+        # --- 저장 단계의 자기 잠금 방지 ---
+        c = _zt_client('unittest_zt_admin', 'ADMIN', '192.168.30.36')
+        r = c.put('/api/security/policy', json={'requireAdminTotp': True, 'adminAllowedNetworks': ''}, headers=hdr)
+        check('W9 cannot turn on 2FA enforcement before enrolling 2FA yourself', r.status_code == 400, r.get_json())
+        r = c.put('/api/security/policy', json={'requireAdminTotp': False, 'adminAllowedNetworks': '10.0.0.0/8'}, headers=hdr)
+        check('W10 cannot save an allowlist that excludes your own current IP', r.status_code == 400, r.get_json())
+        r = c.put('/api/security/policy', json={'requireAdminTotp': False, 'adminAllowedNetworks': 'abc'}, headers=hdr)
+        check('W11 invalid allowlist entry rejected', r.status_code == 400, r.get_json())
+        r = c.put('/api/security/policy', json={'requireAdminTotp': False, 'adminAllowedNetworks': '192.168.30.0/24'}, headers=hdr)
+        check('W12 valid allowlist containing your own IP is saved', r.status_code == 200
+              and storage.get_security_policy()['adminAllowedNetworks'] == ['192.168.30.0/24'], r.get_json())
+
+        # --- 허용 IP: 매 요청 + 로그인 ---
+        r = _zt_client('unittest_zt_admin', 'ADMIN', '10.9.9.9').get('/api/security/policy')
+        check('W13 admin session from outside the allowlist is cut off (401 admin_ip_not_allowed)',
+              r.status_code == 401 and r.get_json().get('error') == 'admin_ip_not_allowed', (r.status_code, r.get_json()))
+        r = _zt_client('unittest_zt_admin', 'ADMIN', '192.168.30.99').get('/api/security/policy')
+        check('W14 admin session from inside the allowlist works', r.status_code == 200, r.status_code)
+        r = _zt_client('unittest_zt_admin', 'ADMIN', '127.0.0.1').get('/api/security/policy')
+        check('W15 admin session from the server PC itself always works', r.status_code == 200, r.status_code)
+        lc = server.app.test_client()
+        lc.environ_base['REMOTE_ADDR'] = '10.9.9.8'
+        r = lc.post('/api/auth/login', json={'username': 'unittest_zt_admin', 'password': 'Unittest-Pass-123!'})
+        check('W16 admin login from outside the allowlist refused (403)', r.status_code == 403, (r.status_code, r.get_json()))
+        r = lc.post('/api/auth/login', json={'username': 'unittest_zt_viewer', 'password': 'Unittest-Pass-123!'})
+        check('W17 non-admin login from the same IP is not affected', r.status_code == 200, (r.status_code, r.get_json()))
+        conn = storage.get_db()
+        n = conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='ADMIN_IP_BLOCKED'").fetchone()[0]
+        conn.close()
+        check('W18 blocked attempts are audited', n >= 2, n)
+
+        # --- 2FA 의무화 ---
+        storage.set_security_policy(True, [])
+        c = _zt_client('unittest_zt_admin', 'ADMIN', '192.168.30.36')
+        r = c.put('/api/security/policy', json={'requireAdminTotp': True, 'adminAllowedNetworks': ''}, headers=hdr)
+        check('W19 with enforcement on, an admin without 2FA is blocked from changes (totp_enrollment_required)',
+              r.status_code == 403 and r.get_json().get('error') == 'totp_enrollment_required', (r.status_code, r.get_json()))
+        r = c.get('/api/auth/totp/status')
+        check('W20 ...but can still reach the 2FA enrollment screen', r.status_code == 200, r.status_code)
+        storage.set_user_totp_enabled(admin_id, True)
+        r = c.put('/api/security/policy', json={'requireAdminTotp': True, 'adminAllowedNetworks': ''}, headers=hdr)
+        check('W21 after enrolling 2FA the admin can make changes again', r.status_code == 200, (r.status_code, r.get_json()))
+        storage.set_security_policy(False, [])
+        r = _zt_client('unittest_zt_admin', 'ADMIN', '10.9.9.9').get('/api/security/policy')
+        check('W22 both policies off (default) -> no restriction', r.status_code == 200, r.status_code)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3006,6 +3099,8 @@ def main():
         test_metrics_retention_per_device_commits, test_public_rate_limiter_is_thread_safe,
         test_health_public_tolerates_short_collector_gap, test_collection_error_incident_closed_after_restart,
         test_config_backup_reports_snmp_unknown_vendor_reason,
+        test_allowed_networks_parsing_and_matching,
+        test_security_policy_admin_ip_and_totp_enforcement,
     ):
         try:
             fn()
