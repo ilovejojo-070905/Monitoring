@@ -3524,6 +3524,29 @@ def test_pc_agent_silent_install():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_pc_agent_version_persisted_immediately():
+    """자동 업데이트 직후 새 버전 보고는 5분 주기를 기다리지 않고 DB에 저장 (서버 재시작해도 유지)."""
+    from collector import pc_agents
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pcver_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'pcver.db')
+    try:
+        storage.init_db()
+        pc_id = storage.enroll_pc_agent('ver-mid', 'VER-PC', 'aa:bb:cc:00:11:22', 'Windows 11', 'ver-pc-token')
+        base = {'hostname': 'VER-PC', 'net': {'ip': '192.168.30.78'}}
+        pc_agents.ingest_report(storage.find_pc_by_token('ver-pc-token'), dict(base, agentVersion='1.5.2'), '192.168.30.78', now_ms=1_000_000)
+        pc_agents.ingest_report(storage.find_pc_by_token('ver-pc-token'), dict(base, agentVersion='1.5.2'), '192.168.30.78', now_ms=1_060_000)
+        check('PV1 same-version report within 5 minutes is not re-written (DB keeps the first)',
+              storage.find_pc_by_token('ver-pc-token')['last_seen'] == 1_000_000)
+        pc_agents.ingest_report(storage.find_pc_by_token('ver-pc-token'), dict(base, agentVersion='1.6.0'), '192.168.30.78', now_ms=1_120_000)
+        row = storage.find_pc_by_token('ver-pc-token')
+        check('PV2 new agent version is written at once', row['agent_version'] == '1.6.0' and row['last_seen'] == 1_120_000, row['agent_version'])
+        pc_agents.forget(pc_id)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3585,6 +3608,7 @@ def main():
         test_pc_security_scale_alert_grouping,
         test_pc_agent_auto_update,
         test_pc_agent_silent_install,
+        test_pc_agent_version_persisted_immediately,
     ):
         try:
             fn()

@@ -190,8 +190,12 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
         run_check = bool(req and now_ms - req <= CHECK_REQUEST_TTL_SEC * 1000)
         if req and not run_check:
             _CHECK_REQ.pop(pc_id, None)
+    # 에이전트 버전이 바뀐 보고(자동 업데이트 직후)는 주기를 기다리지 않고 바로 DB에 남긴다 --
+    # 그 사이 서버가 재시작되면 메모리에만 있던 새 버전이 사라져 목록에 예전 버전이 다시 보였다.
+    ver_changed = bool(report.get('agentVersion')) and report.get('agentVersion') != pc_row.get('agent_version')
     if hist_due:
         storage.insert_pc_history(pc_id, now_ms, history_row(report))
+    if hist_due or ver_changed:
         storage.save_pc_snapshot(pc_id, report.get('hostname') or pc_row.get('hostname'), net.get('mac') or pc_row.get('mac'),
                                  ip, report.get('os'), report.get('user'), report.get('agentVersion'), now_ms,
                                  json.dumps(report, ensure_ascii=False)[:20000])
