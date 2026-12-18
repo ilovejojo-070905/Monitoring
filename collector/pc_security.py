@@ -359,9 +359,17 @@ def overview(now_ms=None):
             {'status': 'unknown', 'score': None, 'findings': [], 'facts': {}}
         counts['total'] += 1
         counts[result['status']] = counts.get(result['status'], 0) + 1
+        # 에이전트 버전/마지막 보고는 DB 스냅샷(5분마다)이 아니라 메모리의 최신 보고 기준 -- 업데이트 직후
+        # 몇 분 동안 "에이전트 업데이트 필요"로 잘못 보이지 않게.
+        try:
+            from collector import pc_agents
+            rep, seen, ip = pc_agents.latest(pc)
+        except Exception:
+            rep, seen, ip = None, pc.get('last_seen'), pc.get('ip')
+        rep = rep or {}
         items.append({
-            'id': pc['id'], 'hostname': pc.get('hostname'), 'user': pc.get('username'), 'ip': pc.get('ip'),
-            'agentVersion': pc.get('agent_version'), 'lastSeen': pc.get('last_seen'),
+            'id': pc['id'], 'hostname': rep.get('hostname') or pc.get('hostname'), 'user': rep.get('user') or pc.get('username'),
+            'ip': ip or pc.get('ip'), 'agentVersion': rep.get('agentVersion') or pc.get('agent_version'), 'lastSeen': seen,
             'checkedAt': row['ts'] if row else None, **result,
         })
     rank = {'crit': 0, 'warn': 1, 'unknown': 2, 'good': 3}
