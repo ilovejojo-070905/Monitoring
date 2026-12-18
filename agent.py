@@ -59,7 +59,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.4.1'
+AGENT_VERSION = '1.4.2'
 
 _START_TIME = time.time()
 _LAST_ERROR = None  # most recent local exception message, if any (sample() or the report request itself)
@@ -1765,7 +1765,11 @@ def main():
     # 에서 자동 시작이 단 한 번도 등록되지 않고 있었다. server/token은 이미
     # 위에서 다 정해진 뒤이므로 여기서 먼저 호출해도 안전하다.
     startup_registered = False
-    if is_fresh_embedded and server and token:
+    # 업데이트(is_upgrade_run)도 같은 단계를 거친다(2026-12-18, 1.4.1에서도 192.168.30.15가 1.3.1로 남은
+    # 원인): 기존 에이전트는 예약 작업(S4U, 다른 로그온 세션)으로 돌고 있어 일반 권한으로는 멈출 수 없고
+    # exe 파일도 잠겨 있다. 관리자 권한(UAC)으로 도는 작업 등록 스크립트가 그 프로세스를 멈추고 작업을
+    # 다시 등록해야 아래 재배치(파일 교체)가 성공한다.
+    if (is_fresh_embedded or is_upgrade_run) and server and token:
         if AGENT_MODE == 'pc':
             save_config({'server': server, 'token': token})
         install_startup(allow_elevate=True)
