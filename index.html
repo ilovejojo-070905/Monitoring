@@ -283,6 +283,14 @@
   #pcfDetailModal table.data tbody td{color:var(--text)}
   .pcf-pager{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:10px;font-size:12px;color:var(--text-dim)}
   .pcf-pager .btn{font-size:12px;padding:4px 10px}
+  .ov-pc-stats{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .ov-pc-stat{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:5px 11px;font-size:12px;color:var(--text-dim);cursor:pointer;font-family:inherit}
+  .ov-pc-stat:hover{border-color:var(--accent)}
+  .ov-pc-stat b{font-size:14px;margin-left:3px}
+  table.data.ov-pc-table{font-size:11.5px}
+  table.data.ov-pc-table th,table.data.ov-pc-table td{padding:4px 10px}
+  table.data.ov-pc-table .pill{font-size:10px;padding:1px 8px}
+  .ov-pc-sep{width:1px;height:20px;background:var(--border);margin:0 4px}
   .audit-clip{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
   .audit-clip.t{max-width:200px}
   .audit-clip.open{white-space:normal;overflow-wrap:anywhere}
@@ -1846,6 +1854,12 @@ function renderOverviewSkeleton(){
     </div>
     <div class="grid grid-3">
       <div class="card grid-span3">
+        <div class="card-head"><h3>PC 에이전트</h3><span class="sub" id="ov-pc-more" style="cursor:pointer" title="PC 보안 현황 열기">PC 보안 현황 →</span></div>
+        <div id="ov-pc-body"><div class="empty-note">불러오는 중…</div></div>
+      </div>
+    </div>
+    <div class="grid grid-3">
+      <div class="card grid-span3">
         <div class="card-head"><h3>등록된 장비 목록</h3><span class="sub" id="ov-devlist-sub">-</span></div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px">
           ${['server','db','net','fac'].map(key=>`
@@ -1890,6 +1904,7 @@ function renderOverviewSkeleton(){
     });
   });
   $('#ov-inc-sub').addEventListener('click', ()=> switchView('incidents'));
+  $('#ov-pc-more').addEventListener('click', ()=> openPcSecurity('all', ''));
   $$('#view-overview [data-nav]').forEach(el=>{
     el.addEventListener('click', ()=> switchView(OV_NAV_MAP[el.dataset.nav]));
   });
@@ -1900,7 +1915,57 @@ function renderOverviewSkeleton(){
   charts.ov_donut = doughnutChart($('#ov-donut'), ['서버','DB','네트워크','설비'], [0,0,0,0],
     [OV_CAT_HEX.server, OV_CAT_HEX.db, OV_CAT_HEX.net, OV_CAT_HEX.fac]);
 }
+// 전체 현황의 PC 에이전트 카드. renderOverview()는 1초마다 불리지만 PC 정보는 1분 보고라
+// 1분에 한 번만 받아온다(사용자 요청 2026-12-19 "전체현황에 PC에이전트에 관한 정보도 넣어줘").
+let ovPcLoadedAt = 0;
+async function loadOverviewPc(){
+  if(Date.now() - ovPcLoadedAt < 60000) return;
+  ovPcLoadedAt = Date.now();
+  const el = $('#ov-pc-body');
+  if(!el) return;
+  let d;
+  try{
+    const r = await apiFetch('/api/pc-agents/overview');
+    if(!r.ok) throw new Error();
+    d = await r.json();
+  }catch(e){ el.innerHTML = '<div class="empty-note">PC 정보를 불러오지 못했습니다 (1분 뒤 다시 시도)</div>'; return; }
+  if(!d.total){ el.innerHTML = '<div class="empty-note">등록된 PC 에이전트가 없습니다. PC 찾기 화면에서 설치 파일을 받을 수 있습니다.</div>'; return; }
+  const s = d.security || {};
+  const stat = (label, n, color, go, title) => `<button type="button" class="ov-pc-stat" data-go="${go}" title="${title}">${label} <b class="mono" style="color:${n ? color : 'var(--text-faint)'}">${n||0}</b></button>`;
+  const sep = '<span class="ov-pc-sep"></span>';
+  el.innerHTML = `<div class="ov-pc-stats">
+      ${stat('전체', d.total, 'var(--text)', 'all', '모든 PC 보기')}
+      ${stat('켜짐', d.online, 'var(--good)', 'all', '최근 3분 안에 보고한 PC')}
+      ${stat('꺼짐', d.offline, 'var(--text)', 'offline', '꺼진 PC만 보기')}
+      ${sep}
+      ${stat('보안 위험', s.crit, 'var(--crit)', 'crit', '위험 PC만 보기')}
+      ${stat('주의', s.warn, 'var(--warn)', 'warn', '주의 PC만 보기')}
+      ${stat('양호', s.good, 'var(--good)', 'good', '양호 PC만 보기')}
+      ${stat('미점검', s.unknown, 'var(--text)', 'unknown', '미점검 PC만 보기')}
+      ${sep}
+      ${stat('에이전트 업데이트 필요', d.outdated, 'var(--warn)', 'versions', `배포 버전 ${escapeHtml(d.latestVersion||'-')} 미만${d.needsManual ? ` (직접 설치 필요 ${d.needsManual}대)` : ''}, 누르면 PC 찾기 열기`)}
+    </div>
+    ${(d.attention||[]).length ? `<div class="table-wrap" style="margin-top:8px"><table class="data ov-pc-table">
+      <thead><tr><th>상태</th><th>PC 이름</th><th>사용자</th><th>IP</th><th>문제</th></tr></thead><tbody>
+      ${d.attention.map(p=>`<tr data-ov-pc="${escapeHtml(p.hostname||'')}" style="cursor:pointer" title="PC 보안 현황에서 보기">
+        <td><span class="pill ${p.status==='crit'?'crit':'warn'}"><span class="dot"></span>${p.status==='crit'?'위험':'주의'}</span></td>
+        <td><b>${escapeHtml(p.hostname||'-')}</b>${p.online?'':' <span style="color:var(--text-dim)">(꺼짐)</span>'}</td>
+        <td>${escapeHtml(p.user||'-')}</td><td class="mono">${escapeHtml(p.ip||'-')}</td>
+        <td>${(p.problems||[]).map(escapeHtml).join(', ')||'-'}</td></tr>`).join('')}
+      </tbody></table></div>${d.attentionTotal > d.attention.length ? `<div style="text-align:right;margin-top:4px;font-size:10.5px;color:var(--text-dim)">외 ${d.attentionTotal - d.attention.length}대</div>` : ''}` : ''}`;
+  el.querySelectorAll('[data-go]').forEach(b=> b.addEventListener('click', ()=> b.dataset.go==='versions' ? switchView('pcfinder') : openPcSecurity(b.dataset.go, '')));
+  el.querySelectorAll('[data-ov-pc]').forEach(tr=> tr.addEventListener('click', ()=> openPcSecurity('all', tr.dataset.ovPc)));
+}
+// PC 보안 현황을 지정한 상태/검색어로 걸러서 연다 (다른 거르기 조건은 푼다).
+function openPcSecurity(filter, query){
+  pcSecFilter = filter; pcSecQuery = (query||'').toLowerCase(); pcSecIssue = null; pcSecGroup = ''; pcSecPage = 0;
+  const q = $('#pcsec-q'); if(q) q.value = query||'';
+  const g = $('#pcsec-group'); if(g) g.value = '';
+  switchView('pcsecurity');
+  if(PCSEC) renderPcSecList();
+}
 function renderOverview(){
+  loadOverviewPc();
   const allEntities = [...SERVERS, ...DBS, ...NETS, ...FACS];
   const total = allEntities.length;
   // 3rd-dev-pass dashboard refresh (reference mockup): the top row now reads
@@ -5803,9 +5868,12 @@ function pcSecVersionOk(v){
 function renderPcSecSkeleton(){
   $('#view-pcsecurity').innerHTML = `
     <div class="card">
-      <div class="card-head"><div><h3>요약</h3><span class="sub">PC 에이전트(1.4.0 이상)가 6시간마다, 그리고 "지금 점검"을 누르면 보안 상태를 보내옵니다. 위험 판정이 새로 생기면 이벤트/장애에 기록되고 알림 채널로도 나갑니다.</span></div>
-        <button type="button" class="btn" id="pcsec-refresh-btn" style="margin-left:auto">새로고침</button></div>
-      <div id="pcsec-kpis" style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px"></div>
+      <div style="display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap">
+        <h3 style="margin:0;font-size:14px" title="PC 에이전트(1.4.0 이상)가 6시간마다, 그리고 &quot;지금 점검&quot;을 누르면 보안 상태를 보내옵니다. 위험 판정이 새로 생기면 이벤트/장애에 기록되고 알림 채널로도 나갑니다.">요약</h3>
+        <div id="pcsec-kpis" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+        <span style="font-size:11px;color:var(--text-dim)">6시간마다 자동 점검</span>
+        <button type="button" class="btn" id="pcsec-refresh-btn" style="margin-left:auto;font-size:12px;padding:5px 12px">새로고침</button>
+      </div>
     </div>
     <div class="card">
       <div class="card-head"><div><h3>PC별 보안 상태</h3><span class="sub">행을 누르면 세부 항목이 보입니다. 위험 → 주의 → 미점검 → 양호 순서.</span></div></div>
@@ -5885,8 +5953,7 @@ async function renderPcSec(forcePolicy){
   PCSEC = await r.json();
   const c = PCSEC.counts || {};
   const nav = $('#nav-count-pcsec'); if(nav) nav.textContent = (c.crit||0) + (c.warn||0) || '0';
-  const kpi = (label, val, color) => `<div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2)">
-      <div style="font-size:11.5px;color:var(--text-dim)">${label}</div><div style="font-size:24px;font-weight:700;color:${color}">${val||0}</div></div>`;
+  const kpi = (label, val, color) => `<span style="padding:5px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);font-size:12px;color:var(--text-dim);white-space:nowrap">${label} <b class="mono" style="font-size:15px;margin-left:3px;color:${color}">${val||0}</b></span>`;
   $('#pcsec-kpis').innerHTML = kpi('전체 PC', c.total, 'var(--text)') + kpi('양호', c.good, 'var(--good)') +
     kpi('주의', c.warn, 'var(--warn)') + kpi('위험', c.crit, 'var(--crit)') + kpi('미점검', c.unknown, 'var(--text-dim)');
   await loadPcGroups();

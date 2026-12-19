@@ -3387,6 +3387,29 @@ def api_pc_agents_versions():
     return jsonify(pc_agents.version_summary(_agent_exe_path()))
 
 
+OVERVIEW_PC_ATTENTION = 5
+
+
+@app.get('/api/pc-agents/overview')
+@require_role('VIEWER')
+def api_pc_agents_overview():
+    """전체 현황 화면의 PC 에이전트 카드: 개수 요약 + 손봐야 할 PC 몇 대만 (500대여도 응답이 작게)."""
+    ov = pc_security.overview()
+    ver = pc_agents.version_summary(_agent_exe_path())
+    online = sum(1 for p in ov['pcs'] if p['online'])
+    bad = [p for p in ov['pcs'] if p['status'] in ('crit', 'warn')]
+    bad.sort(key=lambda p: (p['status'] != 'crit', not p['online']))   # 위험 먼저, 그 안에서 켜진 PC 먼저
+    return jsonify({
+        'total': ov['counts']['total'], 'online': online, 'offline': ov['counts']['total'] - online,
+        'security': {k: ov['counts'].get(k, 0) for k in ('good', 'warn', 'crit', 'unknown')},
+        'latestVersion': ver['latestVersion'], 'outdated': ver['outdated'], 'needsManual': ver['needsManual'],
+        'attentionTotal': len(bad),
+        'attention': [{'hostname': p['hostname'], 'user': p['user'], 'ip': p['ip'], 'online': p['online'],
+                       'status': p['status'],
+                       'problems': [f['title'] for f in p['findings'] if f.get('level') in ('crit', 'warn')][:3]}
+                      for p in bad[:OVERVIEW_PC_ATTENTION]]})
+
+
 @app.put('/api/pc-agents/auto-update')
 @require_role('ADMIN')
 def api_pc_agents_auto_update():

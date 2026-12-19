@@ -3857,6 +3857,40 @@ def test_audit_log_pages():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_overview_pc_card():
+    """전체 현황 PC 카드 API: 개수 요약과 손볼 PC 몇 대만 작게 내려준다."""
+    from collector import pc_security
+    test_dir = tempfile.mkdtemp(prefix='infrasight_ovpc_')
+    orig_path, orig_ov = storage.DB_PATH, pc_security.overview
+    storage.DB_PATH = os.path.join(test_dir, 'ovpc.db')
+    try:
+        storage.init_db()
+        storage.create_user('ut_ov_view', 'Unittest-Pass-123!', 'VIEWER')
+        c = _zt_client('ut_ov_view', 'VIEWER', '192.168.30.36')
+        j = c.get('/api/pc-agents/overview').get_json()
+        check('OP1 no PCs: zero counts, empty list', j['total'] == 0 and j['offline'] == 0 and j['attention'] == [], j)
+
+        def pc(n, st, on, fs=()):
+            return {'id': n, 'hostname': n, 'user': 'u', 'ip': '10.0.0.1', 'online': on, 'status': st,
+                    'findings': [{'level': lv, 'title': title, 'key': 'k'} for lv, title in fs], 'facts': {'os': 'x'}}
+        pcs = [pc('C-OFF', 'crit', False, [('crit', '백신 꺼짐')]), pc('C-ON', 'crit', True, [('info', '참고'), ('crit', '방화벽 꺼짐')])]
+        pcs += [pc(f'W{i}', 'warn', True, [('warn', '업데이트 오래됨')]) for i in range(6)] + [pc('G', 'good', True), pc('U', 'unknown', False)]
+        pc_security.overview = lambda now_ms=None: {'counts': {'total': 10, 'good': 1, 'warn': 6, 'crit': 2, 'unknown': 1},
+                                                    'pcs': pcs, 'policy': {}}
+        j = c.get('/api/pc-agents/overview').get_json()
+        check('OP2 online/offline and security counts', (j['total'], j['online'], j['offline']) == (10, 8, 2)
+              and j['security'] == {'good': 1, 'warn': 6, 'crit': 2, 'unknown': 1}, j)
+        names = [p['hostname'] for p in j['attention']]
+        check('OP3 only 5 PCs listed: critical first, powered-on first',
+              names == ['C-ON', 'C-OFF', 'W0', 'W1', 'W2'] and j['attentionTotal'] == 8, names)
+        check('OP4 problems exclude info items, raw facts not sent',
+              j['attention'][0]['problems'] == ['방화벽 꺼짐'] and 'facts' not in j['attention'][0])
+        check('OP5 login required', server.app.test_client().get('/api/pc-agents/overview').status_code == 401)
+    finally:
+        storage.DB_PATH, pc_security.overview = orig_path, orig_ov
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3924,6 +3958,7 @@ def main():
         test_pc_tray,
         test_agent_uninstaller_matches_agent,
         test_audit_log_pages,
+        test_overview_pc_card,
     ):
         try:
             fn()
