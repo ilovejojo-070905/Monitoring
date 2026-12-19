@@ -643,14 +643,6 @@
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="4" width="14" height="10" rx="1.5"/><path d="M7 18h6M10 14v4"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/></svg>
       PC 찾기 (사용자 PC 진단)
     </button>
-    <button class="nav-item" data-view="pcsecurity">
-      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
-      PC 보안 현황 <span class="count" id="nav-count-pcsec">-</span>
-    </button>
-    <button class="nav-item" data-view="netsec">
-      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1.5"/></svg>
-      네트워크 보안 <span class="count" id="nav-count-netsec">-</span>
-    </button>
     <button class="nav-item" data-view="facility">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M6 3v18M18 3v18M6 8h4M14 16h4M6 8a2 2 0 0 1 2-2M18 16a2 2 0 0 1-2 2"/></svg>
       전산실 설비 (FMS) <span class="count" id="nav-count-fac">-</span>
@@ -665,15 +657,27 @@
     </button>
     </div></div>
 
+    <button class="nav-group-label" data-group="navgrp-security">보안<svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div class="nav-group-wrap" id="navgrp-security"><div class="nav-group-inner">
+    <button class="nav-item" data-view="pcsecurity">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
+      PC 보안 현황 <span class="count" id="nav-count-pcsec">-</span>
+    </button>
+    <button class="nav-item" data-view="netsec">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1.5"/></svg>
+      네트워크 보안 <span class="count" id="nav-count-netsec">-</span>
+    </button>
+    <button class="nav-item" data-view="security">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      보안 (2FA / API 토큰)
+    </button>
+    </div></div>
+
     <button class="nav-group-label" data-group="navgrp-ops">운영<svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
     <div class="nav-group-wrap" id="navgrp-ops"><div class="nav-group-inner">
     <button class="nav-item" data-view="incidents">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.9 18.5A1.6 1.6 0 0 0 3.3 21h17.4a1.6 1.6 0 0 0 1.4-2.5L13.7 3.9a1.6 1.6 0 0 0-2.8 0Z"/></svg>
       이벤트 / 장애 <span class="count" id="nav-count-inc">-</span>
-    </button>
-    <button class="nav-item" data-view="security">
-      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-      보안 (2FA / API 토큰)
     </button>
     </div></div>
 
