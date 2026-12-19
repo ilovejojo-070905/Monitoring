@@ -35,6 +35,7 @@ import concurrent.futures
 import datetime as datetime_mod
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -3807,6 +3808,22 @@ def test_pc_tray():
     check('PT16 no balloon pop-ups on user PCs (PC mode skips notifications)', "st.get('mode') == 'pc'" in src and 'pass' in src)
 
 
+def test_agent_uninstaller_matches_agent():
+    """제거 파일(uninstall-agent.ps1)이 에이전트가 만드는 작업/프로그램을 빠짐없이 지우는지 (이름이 어긋나면 실패)."""
+    src = open('uninstall-agent.ps1', encoding='utf-8-sig').read()
+    tasks = re.search(r"\$taskNames = @\(([^)]*)\)", src)
+    procs = re.search(r"\$procNames = @\(([^)]*)\)", src)
+    tasks = set(re.findall(r"'([^']+)'", tasks.group(1))) if tasks else set()
+    procs = set(re.findall(r"'([^']+)'", procs.group(1))) if procs else set()
+    check('UA1 uninstaller removes exactly the agent and tray tasks (never the InfraSight server ones)',
+          tasks == {agent.STARTUP_TASK_NAME, agent.TRAY_TASK_NAME}, tasks)
+    check('UA2 uninstaller stops exactly the agent and tray programs',
+          procs == {'InfraSightAgent', agent.TRAY_EXE_NAME[:-4]}, procs)
+    elevated = src[src.index('$cmd = '):src.index('Start-Process powershell')]
+    check('UA3 the elevated step covers the same tasks and programs', all(n in elevated for n in tasks | procs))
+    check('UA4 leftovers are reported with exit code 2, not as finished', '$exitCode = 2' in src and 'exit $exitCode' in src)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3872,6 +3889,7 @@ def main():
         test_pc_groups,
         test_agent_tray,
         test_pc_tray,
+        test_agent_uninstaller_matches_agent,
     ):
         try:
             fn()
