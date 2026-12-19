@@ -2298,7 +2298,7 @@ def unlock_user(username):
     conn.close()
 
 
-def load_audit_log(limit=200, before_id=None, action=None, username=None):
+def load_audit_log(limit=200, before_id=None, action=None, username=None, offset=0):
     """신규 기능(2026-10-17, "감사 로그에... 기록하고 조회 권한을
     제한한다"): write_audit는 처음부터 있었지만 이걸 다시 읽어오는 경로가
     단 하나도 없었음 -- DB 파일을 직접 열거나 logs/security.log를 텍스트로
@@ -2307,7 +2307,8 @@ def load_audit_log(limit=200, before_id=None, action=None, username=None):
     게이트한다 -- 다른 모든 사용자의 행적이 담긴 기록이라 OPERATOR보다도
     더 민감함.
     before_id: 커서 기반 페이지네이션(이 id보다 작은 것만) -- 한번에 다
-    긁어오지 않고 "더 보기"로 과거까지 거슬러 올라갈 수 있게."""
+    긁어오지 않고 "더 보기"로 과거까지 거슬러 올라갈 수 있게.
+    offset: 번호 페이지네이션(1/2/3/4, 보안 화면의 감사 로그 카드)용."""
     limit = max(1, min(limit, 500))
     conn = get_db()
     q = 'SELECT * FROM audit_log WHERE 1=1'
@@ -2321,11 +2322,27 @@ def load_audit_log(limit=200, before_id=None, action=None, username=None):
     if username:
         q += ' AND username = ?'
         params.append(username)
-    q += ' ORDER BY id DESC LIMIT ?'
-    params.append(limit)
+    q += ' ORDER BY id DESC LIMIT ? OFFSET ?'
+    params += [limit, max(0, offset)]
     rows = conn.execute(q, params).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def count_audit_log(action=None, username=None):
+    """load_audit_log()와 같은 필터(action/username)의 전체 건수 -- 번호 페이지네이션용."""
+    q = 'SELECT COUNT(*) c FROM audit_log WHERE 1=1'
+    params = []
+    if action:
+        q += ' AND action = ?'
+        params.append(action)
+    if username:
+        q += ' AND username = ?'
+        params.append(username)
+    conn = get_db()
+    n = conn.execute(q, params).fetchone()['c']
+    conn.close()
+    return n
 
 
 def _device_history_cte(actions):

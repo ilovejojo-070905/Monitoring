@@ -4214,7 +4214,10 @@ def api_audit_log():
     before_id = request.args.get('beforeId', type=int)
     action = request.args.get('action') or None
     username = request.args.get('username') or None
-    return jsonify({'entries': storage.load_audit_log(limit=limit, before_id=before_id, action=action, username=username)})
+    offset = validation.clamp_int(request.args.get('offset'), 0, 10_000_000, 0)
+    return jsonify({'entries': storage.load_audit_log(limit=limit, before_id=before_id, action=action,
+                                                      username=username, offset=offset),
+                    'total': storage.count_audit_log(action=action, username=username)})
 
 
 @app.post('/api/system/restore')

@@ -3824,6 +3824,39 @@ def test_agent_uninstaller_matches_agent():
     check('UA4 leftovers are reported with exit code 2, not as finished', '$exitCode = 2' in src and 'exit $exitCode' in src)
 
 
+def test_audit_log_pages():
+    """감사 로그 번호 페이지: 전체 건수와 offset으로 빠짐·겹침 없이 나뉘고, ADMIN만 볼 수 있다."""
+    test_dir = tempfile.mkdtemp(prefix='infrasight_auditpg_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'auditpg.db')
+    try:
+        storage.init_db()
+        storage.create_user('ut_aud_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('ut_aud_oper', 'Unittest-Pass-123!', 'OPERATOR')
+        conn = storage.get_db()
+        conn.execute('DELETE FROM audit_log')
+        conn.executemany('INSERT INTO audit_log(username,action,target,ts,source_ip,details) VALUES (?,?,?,?,?,?)',
+                         [('u', 'LOGIN' if i % 2 else 'LOGOUT', None, 1000 + i, '10.0.0.1', str(i)) for i in range(37)])
+        conn.commit()
+        conn.close()
+        c = _zt_client('ut_aud_admin', 'ADMIN', '192.168.30.36')
+        pages = [c.get(f'/api/audit-log?limit=15&offset={o}').get_json() for o in (0, 15, 30, 45)]
+        got = [e['details'] for p in pages for e in p['entries']]
+        check('AL1 pages cover every record once, newest first', got == [str(i) for i in range(36, -1, -1)], got)
+        check('AL2 page sizes 15/15/7/0 and total on every page',
+              [len(p['entries']) for p in pages] == [15, 15, 7, 0] and {p['total'] for p in pages} == {37})
+        j = c.get('/api/audit-log?limit=5&action=LOGIN').get_json()
+        check('AL3 total follows the action filter', j['total'] == 18 and len(j['entries']) == 5, j['total'])
+        check('AL4 bad or negative offset falls back to the first page',
+              c.get('/api/audit-log?limit=1&offset=-5').get_json()['entries'][0]['details'] == '36'
+              and c.get('/api/audit-log?limit=1&offset=abc').get_json()['entries'][0]['details'] == '36')
+        check('AL5 OPERATOR still cannot read the audit log',
+              _zt_client('ut_aud_oper', 'OPERATOR', '192.168.30.36').get('/api/audit-log').status_code == 403)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3890,6 +3923,7 @@ def main():
         test_agent_tray,
         test_pc_tray,
         test_agent_uninstaller_matches_agent,
+        test_audit_log_pages,
     ):
         try:
             fn()

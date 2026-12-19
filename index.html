@@ -5465,7 +5465,7 @@ function renderSecuritySkeleton(){
     <div class="card" id="audit-log-card" style="display:none">
       <div class="card-head"><div><h3>감사 로그</h3><span class="sub">모든 사용자의 로그인/장비/설정/백업·복원 등 작업 기록 (ADMIN 전용). 인증정보(비밀번호/토큰/SNMP community 등)는 어떤 항목에도 기록되지 않습니다.</span></div></div>
       <div id="audit-log-body"></div>
-      <div class="pcf-pager" id="audit-log-pager"></div>
+      <div id="audit-log-pagination" style="margin-top:12px"></div>
     </div>
   `;
   wireSecurityHandlers();
@@ -5759,25 +5759,21 @@ async function renderSecurityPolicy(){
   });
 }
 // 감사 로그: 한 번에 200건씩 펼치면 카드가 끝없이 길어져(사용자 요청 2026-12-19)
-// 15건씩 이전/다음으로 넘긴다. 새 기록이 계속 쌓여도 페이지가 밀리지 않게 번호가
-// 아니라 "이 id보다 오래된 것" 커서를 페이지마다 기억한다.
+// 15건씩, 이벤트/장애 화면과 같은 번호(1/2/3/4) 페이지로 나눈다.
 const AUDIT_PAGE_SIZE = 15;
-let auditCursors = [null];   // auditCursors[n] = n번째 페이지의 beforeId
 let auditLoadSeq = 0;
-async function renderAuditLog(page = 0){
-  const body = $('#audit-log-body'), pager = $('#audit-log-pager');
+async function renderAuditLog(page = 1){
+  const body = $('#audit-log-body'), pager = $('#audit-log-pagination');
   if(!body || !pager) return;
-  if(page === 0) auditCursors = [null];
-  const before = auditCursors[page], seq = ++auditLoadSeq;
-  pager.querySelectorAll('button').forEach(b=>{ b.disabled = true; });
-  // 한 건 더 받아서 다음 페이지가 있는지 안다
-  const r = await apiFetch(`/api/audit-log?limit=${AUDIT_PAGE_SIZE+1}${before ? `&beforeId=${before}` : ''}`);
+  const seq = ++auditLoadSeq;   // 빠르게 여러 번 누르면 마지막에 누른 페이지만 그린다
+  const r = await apiFetch(`/api/audit-log?limit=${AUDIT_PAGE_SIZE}&offset=${(page-1)*AUDIT_PAGE_SIZE}`);
   if(seq !== auditLoadSeq) return;
   if(!r.ok){ body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; pager.innerHTML = ''; return; }
-  const all = (await r.json()).entries || [];
-  const entries = all.slice(0, AUDIT_PAGE_SIZE), hasNext = all.length > AUDIT_PAGE_SIZE;
+  const j = await r.json();
+  const entries = j.entries || [];
+  const totalPages = Math.max(1, Math.ceil((j.total || 0) / AUDIT_PAGE_SIZE));
+  if(page > totalPages) return renderAuditLog(totalPages);   // 오래된 기록이 정리돼 페이지가 줄어든 경우
   if(!entries.length){ body.innerHTML = '<div class="empty-note">기록이 없습니다</div>'; pager.innerHTML = ''; return; }
-  if(hasNext) auditCursors[page+1] = entries[entries.length-1].id;
   const clip = (v, cls) => `<div class="audit-clip ${cls}" title="${escapeHtml(v||'')}">${escapeHtml(v||'-')}</div>`;
   body.innerHTML = `<div class="table-wrap"><table class="data reg-device-table">
     <thead><tr><th>시각</th><th>사용자</th><th>작업</th><th>대상</th><th>상세</th><th>IP</th></tr></thead>
@@ -5791,12 +5787,7 @@ async function renderAuditLog(page = 0){
       <td class="mono" style="font-size:11px">${escapeHtml(e.source_ip||'-')}</td>
     </tr>`).join('')}</tbody></table></div>`;
   body.querySelectorAll('.audit-clip').forEach(d=> d.addEventListener('click', ()=> d.classList.toggle('open')));
-  pager.innerHTML = (page === 0 && !hasNext) ? '' : `
-    <button type="button" class="btn" data-pg="0" ${page===0?'disabled':''}>최신</button>
-    <button type="button" class="btn" data-pg="${page-1}" ${page===0?'disabled':''}>이전</button>
-    <span>${page+1} 페이지</span>
-    <button type="button" class="btn" data-pg="${page+1}" ${hasNext?'':'disabled'}>다음</button>`;
-  pager.querySelectorAll('button[data-pg]').forEach(b=> b.addEventListener('click', ()=> renderAuditLog(+b.dataset.pg)));
+  renderPagination(pager, page, totalPages, renderAuditLog);
 }
 
 /* ================= PC 보안 현황 (제로 트러스트, 2026-12-18) ================= */
