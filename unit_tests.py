@@ -3170,6 +3170,35 @@ def test_agent_version_file_matches_agent_version():
     tup = '(' + ', '.join(agent.AGENT_VERSION.split('.') + ['0']) + ')'
     check('X27 exe version info matches AGENT_VERSION', vers == {agent.AGENT_VERSION} and txt.count(tup) == 2,
           (vers, agent.AGENT_VERSION))
+    check('X28 storage.AGENT_VERSION (구버전 표시 기준) matches agent.py', storage.AGENT_VERSION == agent.AGENT_VERSION,
+          (storage.AGENT_VERSION, agent.AGENT_VERSION))
+
+
+def test_linux_agent_install():
+    info = server._agent_install_info({'os': 'linux'}, '192.168.0.10', 'TOK')
+    check('LX1 Linux 설치 명령에 막힐 수 있는 pip 명령이 없다',
+          'pip' not in info['agentCommand'] + info['agentOneLinerCommand']
+          and info['agentOneLinerCommand'].endswith('&& python3 InfraSightAgent.py'), info)
+    html = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8').read()
+    check('LX2 화면 안내에도 pip 명령이 없다', 'pip install psutil' not in html)
+
+    m = agent._is_agent_script_cmdline
+    f = '/home/u/.config/InfraSightAgent/InfraSightAgent.py'
+    check('LX3 실행 중인 에이전트를 알아본다', m(['/usr/bin/python3', f]) and m(['python3', '-u', 'InfraSightAgent.py', '--uninstall']))
+    check('LX4 설치 셸/sudo/편집기/pip은 에이전트로 보지 않는다', not any(m(c) for c in (
+        ['bash', '-c', 'curl x -o InfraSightAgent.py && python3 InfraSightAgent.py'], ['sudo', 'python3', f],
+        ['vi', f], ['python3', '-m', 'pip', 'install', 'psutil'], ['python3', 'other.py', f], ['python3'], [], None)))
+
+    steps = agent._psutil_install_steps
+    only = lambda *names: (lambda n: n in names)
+    managed = steps(True, True, ['sudo'], only('apt-get'))
+    check('LX5 pip이 막힌 Ubuntu는 apt로 설치하고 다른 서비스를 재시작하지 않는다',
+          managed and all('pip' not in c and c[0] == 'sudo' and 'NEEDRESTART_MODE=l' in c for c in managed)
+          and managed[0][-3:] == ['install', '-y', 'python3-psutil'], managed)
+    plain = steps(False, True, [], only('dnf'))
+    check('LX6 pip이 되는 배포판은 pip 먼저, 안 되면 dnf', 'pip' in plain[0] and plain[1] == ['dnf', 'install', '-y', 'python3-psutil'], plain)
+    check('LX7 배포판 파이썬이 아니거나 sudo가 없으면 시스템 패키지를 건드리지 않는다',
+          len(steps(False, False, [], only('apt-get'))) == 1 and steps(True, True, None, only('apt-get')) == [])
 
 
 # ======================================================================
@@ -3946,6 +3975,7 @@ def main():
         test_pc_security_assessment_rules,
         test_pc_security_ingest_and_incident_lifecycle,
         test_agent_version_file_matches_agent_version,
+        test_linux_agent_install,
         test_step_up_reconfirmation_for_sensitive_actions,
         test_login_watch_alerts,
         test_netsec_unknown_devices_quarantine_snmp,

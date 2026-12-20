@@ -1387,15 +1387,13 @@ def _agent_install_info(fields, lan_ip, token):
             'agentInstallerUrl': f'/download/installer/{token}',
             'agentInstallerAbsoluteUrl': installer_url,
             'agentDownloadUrl': '/download/agent-source',
-            # 'pip'(심볼릭 링크)가 아니라 'python3 -m pip'를 쓰는 이유: 많은
-            # Linux 배포판이 python3-pip 패키지만 설치해도 'pip' 명령 자체는
-            # 안 깔려 있거나(최소 설치 이미지 등), 있어도 다른 파이썬을
-            # 가리킬 수 있음 -- 이미 이 명령 자체가 명시적으로 python3를
-            # 쓰므로, pip도 반드시 같은 인터프리터에 설치되도록 일관되게.
-            'agentCommand': f"python3 -m pip install psutil && python3 agent.py --server {server_url} --token {token} --install-startup",
+            # psutil 설치는 명령에 넣지 않는다(2026-12-20): 최신 Ubuntu/Debian은
+            # "pip install"을 막아서(PEP 668) 명령이 거기서 멈췄다. 이제
+            # agent.py(_ensure_psutil)가 배포판에 맞는 방법으로 직접 설치한다.
+            'agentCommand': f"python3 agent.py --server {server_url} --token {token} --install-startup",
             'agentOneLinerCommand': (
                 f"curl -fsSL \"{installer_url}\" -o InfraSightAgent.py "
-                f"&& python3 -m pip install psutil && python3 InfraSightAgent.py"
+                f"&& python3 InfraSightAgent.py"
             ),
         }
     return {

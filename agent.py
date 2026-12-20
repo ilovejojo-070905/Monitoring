@@ -24,6 +24,7 @@ Remove the agent completely (auto-start + running process + installed files):
 
 Requirements when run as a .py script (not needed for the packaged .exe):
     pip install psutil pywin32
+    (Linux: psutil이 없으면 설치 파일이 스스로 설치한다 -- _ensure_psutil)
 """
 import argparse
 import json
@@ -38,7 +39,10 @@ import time
 import urllib.parse
 import urllib.request
 
-import psutil
+try:
+    import psutil
+except ImportError:   # Linux 첫 설치 -- main()의 _ensure_psutil()이 설치한다
+    psutil = None
 
 IS_WINDOWS = os.name == 'nt'
 
@@ -59,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.8.0'
+AGENT_VERSION = '1.8.1'
 
 _START_TIME = time.time()
 SILENT = False
@@ -134,11 +138,99 @@ def read_sidecar_config():
         return None
 
 
+def _is_agent_script_cmdline(cmdline):
+    """Linux: "python3 [옵션] .../InfraSightAgent.py ..." 로 실행 중인 프로세스인지.
+    명령줄 어디든 파일 이름이 있으면 맞다고 보면 설치 명령을 실행한 셸(bash -c "curl ... -o
+    InfraSightAgent.py && ..."), sudo, 그 파일을 연 편집기까지 에이전트로 잘못 알고 종료시킨다."""
+    if not cmdline or 'python' not in os.path.basename(cmdline[0]).lower():
+        return False
+    for a in cmdline[1:]:
+        if not a.startswith('-'):
+            return os.path.basename(a) == 'InfraSightAgent.py'
+    return False
+
+
+def _other_user_agents():
+    """Linux: 다른 계정으로 실행 중인 에이전트의 [(계정, pid)]. 그 에이전트의 자동 시작(crontab)과
+    설치 폴더는 그 계정 것이라 여기서 바꿀 수 없다."""
+    out = []
+    for p in _find_agent_processes():
+        try:
+            if p.uids().real != os.getuid():
+                out.append((p.username(), p.pid))
+        except Exception:
+            pass
+    return out
+
+
+def _psutil_install_steps(externally_managed, system_python, sudo, has):
+    """Linux에서 psutil을 설치할 명령을 시도할 순서대로 돌려준다.
+    externally_managed: 배포판이 pip 설치를 막아 둔 파이썬(PEP 668, Ubuntu 23.04+/Debian 12+)
+    system_python: 배포판 기본 파이썬(/usr) -- 아니면 배포판 패키지를 깔아도 이 파이썬에는 안 보인다
+    sudo: root면 [], sudo가 있으면 ['sudo'...], 둘 다 아니면 None.  has(name): 명령이 있는지"""
+    pip = [[sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', 'psutil']]
+    pkg = []
+    if system_python and sudo is not None:
+        if has('apt-get'):
+            # NEEDRESTART_MODE=l: 설치 뒤 다른 서비스를 재시작하거나 묻지 않고 목록만 보여주게 한다
+            apt = sudo + ['env', 'DEBIAN_FRONTEND=noninteractive', 'NEEDRESTART_MODE=l', 'apt-get']
+            pkg = [apt + ['install', '-y', 'python3-psutil'], apt + ['update'], apt + ['install', '-y', 'python3-psutil']]
+        elif has('dnf'):
+            pkg = [sudo + ['dnf', 'install', '-y', 'python3-psutil']]
+        elif has('yum'):
+            pkg = [sudo + ['yum', 'install', '-y', 'python3-psutil']]
+        elif has('zypper'):
+            pkg = [sudo + ['zypper', '--non-interactive', 'install', 'python3-psutil']]
+        elif has('apk'):
+            pkg = [sudo + ['apk', 'add', 'py3-psutil']]
+    return pkg if externally_managed else pip + pkg
+
+
+def _ensure_psutil():
+    """psutil이 없으면(Linux 첫 설치) 설치하고 자신을 다시 실행한다. 예전에는 설치 명령에
+    "python3 -m pip install psutil"을 넣었는데, 최신 Ubuntu/Debian은 이 명령을 막아 설치가 실패했다."""
+    if psutil is not None:
+        return
+    import sysconfig
+    tty = sys.stdin is not None and sys.stdin.isatty()
+    installed_copy = os.path.realpath(__file__) == os.path.realpath(_linux_installed_script())
+    # 부팅 때 자동 실행된 설치본은 패키지를 깔지 않는다 -- 사람이 실행했을 때만
+    if not IS_WINDOWS and (tty or not installed_copy) and not os.environ.get('INFRASIGHT_PSUTIL_TRIED'):
+        if os.getuid() == 0:
+            sudo = []
+        elif shutil.which('sudo'):
+            sudo = ['sudo'] if tty else ['sudo', '-n']
+        else:
+            sudo = None
+        managed = os.path.exists(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED')) and sys.prefix == sys.base_prefix
+        print('[agent] 필요한 구성 요소(psutil)가 없어 설치합니다.', flush=True)
+        for cmd in _psutil_install_steps(managed, sys.prefix == '/usr', sudo, shutil.which):
+            print('[agent] 실행:', ' '.join(cmd), flush=True)
+            try:
+                subprocess.run(cmd)
+            except Exception as e:
+                print('[agent] 실행 실패:', e)
+            # 새로 깔린 위치(사용자 폴더 등)는 새 파이썬에서만 보이므로 따로 확인하고 다시 실행한다
+            if subprocess.run([sys.executable, '-c', 'import psutil'], stderr=subprocess.DEVNULL).returncode == 0:
+                os.environ['INFRASIGHT_PSUTIL_TRIED'] = '1'
+                sys.stdout.flush()
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+    print('[agent] psutil이 없어 실행할 수 없습니다. 아래 중 맞는 명령으로 설치한 뒤 다시 실행해주세요.\n'
+          '  Ubuntu/Debian : sudo apt-get install -y python3-psutil\n'
+          '  Rocky/RHEL    : sudo dnf install -y python3-psutil\n'
+          '  그 외         : python3 -m pip install psutil')
+    sys.exit(1)
+
+
+def _linux_installed_script():
+    return os.path.join(os.path.expanduser('~/.config'), 'InfraSightAgent', 'InfraSightAgent.py')
+
+
 def _find_agent_processes():
     """이미 실행 중인 다른 에이전트 프로세스 전부 -- 이 프로세스 자신은
     제외. Windows는 exe 이름(InfraSightAgent.exe)으로 찾지만, Linux는
     스크립트라 프로세스 이름 자체가 보통 python/python3이라 cmdline에
-    InfraSightAgent.py가 들어있는지로 찾는다."""
+    InfraSightAgent.py를 실행 중인지로 찾는다(_is_agent_script_cmdline)."""
     my_pid = os.getpid()
     found = []
     for p in psutil.process_iter(['pid', 'name', 'cmdline']):
@@ -149,7 +241,7 @@ def _find_agent_processes():
                 if (p.info['name'] or '').lower() == 'infrasightagent.exe':
                     found.append(p)
             else:
-                if 'InfraSightAgent.py' in ' '.join(p.info['cmdline'] or []):
+                if _is_agent_script_cmdline(p.info['cmdline']):
                     found.append(p)
         except Exception:
             pass
@@ -260,18 +352,28 @@ def relocate_and_relaunch_if_needed(server, token):
             return False
     if IS_WINDOWS:
         return False  # a non-frozen .py run on Windows (dev/testing) has nothing to relocate
-    target_dir = os.path.join(os.path.expanduser('~/.config'), 'InfraSightAgent')
-    target = os.path.join(target_dir, 'InfraSightAgent.py')
-    current = os.path.abspath(__file__)
-    if os.path.normcase(current) == os.path.normcase(target):
+    target = _linux_installed_script()
+    target_dir = os.path.dirname(target)
+    current = os.path.realpath(__file__)
+    if current == os.path.realpath(target):
         return False
     try:
         os.makedirs(target_dir, exist_ok=True)
-        shutil.copy2(current, target)
+        # 임시 파일에 다 쓴 뒤 바꿔치기 -- 중간에 실패해도 기존 설치본이 깨지지 않는다
+        shutil.copy2(current, target + '.new')
+        os.replace(target + '.new', target)
         if server and token:
             save_config({'server': server, 'token': token})
-        subprocess.Popen([sys.executable, target], start_new_session=True,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 버그 수정(2026-12-20): 기존 에이전트를 멈추지 않아서, 다시 설치해도 새로 띄운 쪽이
+        # "이미 실행 중"으로 물러나고 예전 토큰/예전 버전이 계속 돌았다.
+        _stop_other_running_instances()
+        child = subprocess.Popen([sys.executable, target], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            child.wait(timeout=3)
+            raise RuntimeError(f'백그라운드 실행이 바로 끝났습니다 (종료 코드 {child.returncode})')
+        except subprocess.TimeoutExpired:
+            pass   # 3초 뒤에도 살아 있음 = 정상
         print(f'[agent] 백그라운드로 전환했습니다 (이 터미널을 닫아도 계속 실행됩니다): {target}')
         return True
     except Exception as e:
@@ -2094,10 +2196,14 @@ def main():
     ap.add_argument('--tray', action='store_true', help='(설치본이 로그인 때 자동으로 씀) 작업 표시줄 상태 아이콘만 띄움')
     args = ap.parse_args()
     if args.tray:
+        if not IS_WINDOWS:
+            print('[agent] 상태 아이콘은 Windows에서만 지원합니다.')
+            return
         hide_console_window()
         import agent_tray
         agent_tray.run(local_status_path(), _agent_install_dir())
         return
+    _ensure_psutil()
     global SILENT
     SILENT = args.silent
     if args.silent or args.after_update:
@@ -2202,12 +2308,25 @@ def main():
     is_upgrade_run = (not is_fresh_embedded and bool(embedded_cfg) and bool(embedded_cfg.get('token'))
                       and getattr(sys, 'frozen', False) and IS_WINDOWS
                       and os.path.normcase(os.path.abspath(sys.executable)) != os.path.normcase(installed_exe_path()))
+    # Linux도 같다(2026-12-20): 설치 위치가 아닌 곳에서 설치 파일(토큰 내장)을 실행했거나
+    # "agent.py --server --token --install-startup"으로 실행했으면, 토큰이 같아도 다시 설치하는 것이다.
+    linux_install = (not IS_WINDOWS and not args.setup_only
+                     and (bool((embedded_cfg or {}).get('token')) or bool(args.server and args.token and args.install_startup))
+                     and os.path.realpath(__file__) != os.path.realpath(_linux_installed_script()))
+    if linux_install:
+        others = _other_user_agents()
+        if others:
+            names = ', '.join(sorted({u for u, _ in others}))
+            print(f'[agent] 이 서버에 다른 계정({names})으로 설치된 에이전트가 실행 중이라 설치를 중단했습니다 (바뀐 것 없음).\n'
+                  f'        그 계정으로 로그인해서 이 설치 파일을 실행하거나, 그 계정에서 먼저 제거해주세요.')
+            sys.exit(1)
+    had_install = linux_install and os.path.exists(_linux_installed_script())
 
     # Computed before the relocate call (not after, as before) so the
     # resolved server/token can be handed to the relaunched copy explicitly
     # -- see relocate_and_relaunch_if_needed's docstring for why that matters
     # for a sidecar-file config specifically.
-    server = args.server or (embedded_cfg.get('server') if is_fresh_embedded else None) or existing_cfg.get('server')
+    server = args.server or (embedded_cfg.get('server') if is_fresh_embedded or (linux_install and embedded_cfg) else None) or existing_cfg.get('server')
     token = args.token or (embedded_cfg.get('token') if is_fresh_embedded else None) or existing_cfg.get('token')
 
     # Hide as early as possible -- not just right before the report loop --
@@ -2233,7 +2352,7 @@ def main():
     # 원인): 기존 에이전트는 예약 작업(S4U, 다른 로그온 세션)으로 돌고 있어 일반 권한으로는 멈출 수 없고
     # exe 파일도 잠겨 있다. 관리자 권한(UAC)으로 도는 작업 등록 스크립트가 그 프로세스를 멈추고 작업을
     # 다시 등록해야 아래 재배치(파일 교체)가 성공한다.
-    if (is_fresh_embedded or is_upgrade_run) and server and token:
+    if (is_fresh_embedded or is_upgrade_run or linux_install) and server and token:
         if AGENT_MODE == 'pc':
             save_config({'server': server, 'token': token})
         install_startup(allow_elevate=not args.silent)
@@ -2241,9 +2360,11 @@ def main():
         if AGENT_MODE == 'pc' and not args.no_shortcut:
             create_check_shortcut()
 
-    if (is_fresh_embedded or is_upgrade_run) and relocate_and_relaunch_if_needed(server, token):
+    if (is_fresh_embedded or is_upgrade_run or linux_install) and relocate_and_relaunch_if_needed(server, token):
         if is_upgrade_run:
             print('[agent] 새 버전으로 업데이트했습니다.')
+        elif had_install:
+            print(f'[agent] 기존 에이전트를 멈추고 이번에 받은 설치 파일(버전 {AGENT_VERSION})로 교체했습니다.')
         return  # the relocated copy takes over from here; this process is done
 
     from_prompt = False
@@ -2265,7 +2386,7 @@ def main():
 
     # is_fresh_embedded 쪽은 위에서 이미 처리됐으니(재배치 성공/실패 어느
     # 쪽이든) 여기서 또 부르면 중복 호출 -- not is_fresh_embedded로 막는다.
-    if args.install_startup and not is_fresh_embedded:
+    if args.install_startup and not startup_registered:
         install_startup(allow_elevate=True)
         startup_registered = True
 
