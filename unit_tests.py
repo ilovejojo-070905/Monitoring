@@ -4458,6 +4458,92 @@ def test_security_policy_operator_totp_and_hours():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_reset_admin_2fa_tool():
+    """ops/reset_admin_2fa.py: 서버 PC에서만 쓰는 관리자 2FA 비상 초기화."""
+    import builtins
+    import contextlib
+    import io
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ops'))
+    import reset_admin_2fa as tool
+    d = tempfile.mkdtemp(prefix='infrasight_r2fa_')
+    orig_path, orig_input, orig_alert = storage.DB_PATH, builtins.input, storage._dispatch_alert
+    orig_audit, sent = storage.write_audit, []
+
+    def run(args, typed=None):
+        def fake_input(prompt=''):
+            if typed is None:
+                raise EOFError
+            return typed
+        builtins.input = fake_input
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = tool.main(args)
+        return code, out.getvalue()
+
+    def state(name):
+        u = storage.get_user_by_username(name)
+        conn = storage.get_db()
+        n = conn.execute('SELECT COUNT(*) FROM totp_recovery_codes WHERE user_id=?', (u['id'],)).fetchone()[0]
+        conn.close()
+        return u['totp_enabled'], storage.get_credential(f"user:{u['id']}", 'totp_secret'), n, u['session_version']
+
+    try:
+        storage.DB_PATH = os.path.join(d, 'none.db')
+        code, out = run(['a'])
+        check('RF1 DB가 없으면 멈추고 새로 만들지 않는다', code == 1 and not os.path.exists(storage.DB_PATH), out)
+        storage.DB_PATH = os.path.join(d, 'infrasight.db')
+        storage.init_db()
+        storage._dispatch_alert = lambda *a, **k: sent.append(a)
+        for n, role in (('rf_admin', 'ADMIN'), ('rf_admin2', 'ADMIN'), ('rf_op', 'OPERATOR')):
+            storage.create_user(n, 'Unittest-Pass-123!', role)
+        for n in ('rf_admin', 'rf_op'):
+            uid = storage.get_user_by_username(n)['id']
+            storage.set_credential(f'user:{uid}', 'totp_secret', 'JBSWY3DPEHPK3PXP')
+            storage.generate_recovery_codes(uid)
+            storage.set_user_totp_enabled(uid, True)
+        start, op_start = state('rf_admin'), state('rf_op')
+        code, out = run([])
+        check('RF2 계정 이름 없이 실행하면 관리자 목록만 보여준다', code == 0 and 'rf_admin ' in out and '사용 중' in out
+              and 'rf_op' not in out and state('rf_admin') == start, out)
+        check('RF3 관리자가 아닌 계정은 초기화하지 않는다', run(['rf_op'], 'rf_op')[0] == 1 and state('rf_op') == op_start)
+        check('RF4 2FA를 등록하지 않은 관리자는 바꿀 것이 없다', run(['rf_admin2'], 'rf_admin2')[0] == 0)
+        check('RF5 확인 입력이 다르거나 없으면 바꾸지 않는다', run(['rf_admin'], 'y')[0] == 1 and run(['rf_admin'])[0] == 1
+              and state('rf_admin') == start and not sent)
+
+        def broken(*a, **k):
+            raise sqlite3.OperationalError('database is locked')
+        storage.write_audit = broken
+        try:
+            run(['rf_admin'], 'rf_admin')
+            raised = False
+        except sqlite3.OperationalError:
+            raised = True
+        storage.write_audit = orig_audit
+        check('RF6 감사 로그에 기록하지 못하면 초기화하지 않는다', raised and state('rf_admin') == start)
+
+        client = _zt_client('rf_admin', 'ADMIN', '127.0.0.1')
+        alive = client.get('/api/auth/me').status_code
+        code, out = run(['rf_admin'], 'rf_admin')
+        after = state('rf_admin')
+        check('RF7 2FA 등록과 복구 코드를 지운다', code == 0 and after[:3] == (0, None, 0), (code, after[0], after[2], out))
+        check('RF8 그 계정으로 열려 있던 화면은 로그아웃된다', alive == 200 and client.get('/api/auth/me').status_code == 401, alive)
+        check('RF9 다른 계정의 2FA는 그대로다', state('rf_op') == op_start)
+        conn = storage.get_db()
+        rows = conn.execute("SELECT target, details FROM audit_log WHERE action='TOTP_RESET_LOCAL'").fetchall()
+        inc = conn.execute("SELECT message FROM incidents WHERE category='SECURITY' AND severity='crit'").fetchall()
+        conn.close()
+        check('RF10 감사 로그에 한 번 기록되고 위·변조 확인도 정상', len(rows) == 1 and rows[0][0] == 'rf_admin' and '서버 PC' in rows[0][1]
+              and storage.verify_audit_chain()['ok'], [tuple(r) for r in rows])
+        check('RF11 이벤트와 알림으로도 알린다', len(inc) == 1 and 'rf_admin' in inc[0][0] and len(sent) == 1, sent)
+        r = server.app.test_client().post('/api/auth/login', json={'username': 'rf_admin', 'password': 'Unittest-Pass-123!'},
+                                          environ_base={'REMOTE_ADDR': '127.0.0.1'})
+        check('RF12 초기화한 뒤에는 비밀번호만으로 로그인된다', r.status_code == 200 and r.get_json().get('ok') is True, r.get_json())
+    finally:
+        storage.write_audit, storage._dispatch_alert, builtins.input = orig_audit, orig_alert, orig_input
+        storage.DB_PATH = orig_path
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ======================================================================
 # BV. 암호화 백업 (제로 트러스트 2단계, 2026-12-20): backup_vault.py, /api/backup/*, 새 PC 복원 스크립트
 # ======================================================================
@@ -5806,6 +5892,7 @@ def main():
         test_vuln_check,
         test_siem_forward,
         test_zero_trust_status,
+        test_reset_admin_2fa_tool,
     ):
         try:
             fn()
