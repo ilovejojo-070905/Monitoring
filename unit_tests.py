@@ -4456,6 +4456,339 @@ def test_security_policy_operator_totp_and_hours():
         shutil.rmtree(d, ignore_errors=True)
 
 
+# ======================================================================
+# BV. 암호화 백업 (제로 트러스트 2단계, 2026-12-20): backup_vault.py, /api/backup/*, 새 PC 복원 스크립트
+# ======================================================================
+def _vault_env(d):
+    """격리된 설치 폴더처럼 꾸민다 -> 되돌리는 함수."""
+    import secrets_crypto
+    base = os.path.join(d, 'app')
+    os.makedirs(os.path.join(base, 'certs'))
+    os.makedirs(os.path.join(d, 'ca'))
+    saved = (storage.DB_PATH, storage.BASE_DIR, secrets_crypto._KEY_PATH, secrets_crypto._fernet, os.environ.get('CAROOT'))
+    storage.DB_PATH, storage.BASE_DIR = os.path.join(base, 'infrasight.db'), base
+    secrets_crypto._KEY_PATH, secrets_crypto._fernet = os.path.join(base, '.infrasight_credentials_key'), None
+    os.environ['CAROOT'] = os.path.join(d, 'ca')
+    for p, t in (('app/.infrasight_secret_key', 'flask-secret'), ('app/certs/infrasight.crt', 'CRT'), ('app/certs/infrasight.key', 'CRTKEY'),
+                 ('ca/rootCA.pem', 'CA'), ('ca/rootCA-key.pem', 'CAKEY')):
+        with open(os.path.join(d, p), 'w') as f:
+            f.write(t)
+    import audit_chain
+    audit_chain.reset_memory()
+    storage.init_db()
+
+    def undo():
+        storage.DB_PATH, storage.BASE_DIR, secrets_crypto._KEY_PATH, secrets_crypto._fernet = saved[:4]
+        if saved[4] is None:
+            os.environ.pop('CAROOT', None)
+        else:
+            os.environ['CAROOT'] = saved[4]
+        audit_chain.reset_memory()
+        shutil.rmtree(d, ignore_errors=True)
+    return base, undo
+
+
+def _vault_wait():
+    import backup_vault as bv
+    t = time.time()
+    while bv._JOB['running'] and time.time() - t < 60:
+        time.sleep(0.05)
+    return bv._JOB
+
+
+def test_backup_vault_file_format():
+    import io
+    import backup_vault as bv
+    code = bv.new_recovery_code()
+    raw = bv.parse_recovery_code(code)
+    check('BV1 복구 코드는 소문자·띄어쓰기로 적어도 읽는다',
+          len(code) == 39 and bv.parse_recovery_code(code.lower().replace('-', ' ')) == raw)
+    wrong = ('', 'abcd', code[:-1], ('A' if code[0] != 'A' else 'C') + code[1:], code + 'A')
+    n = 0
+    for w in wrong:
+        try:
+            bv.parse_recovery_code(w)
+        except bv.VaultError:
+            n += 1
+    check('BV2 한 글자라도 틀리거나 빠지면 알려준다', n == len(wrong), n)
+    amb = next(c for c in (bv.new_recovery_code() for _ in range(500)) if 'O' in c and 'I' in c and 'B' in c)
+    check('BV3 O/0, I/1, B/8을 헷갈려 적어도 된다',
+          bv.parse_recovery_code(amb.translate(str.maketrans('OIB', '018'))) == bv.parse_recovery_code(amb))
+
+    d = tempfile.mkdtemp(prefix='infrasight_vault_')
+    try:
+        dbp = os.path.join(d, 'src.db')
+        conn = sqlite3.connect(dbp)
+        conn.execute('CREATE TABLE devices(id, blob)')
+        conn.executemany('INSERT INTO devices VALUES (?,?)', [(i, os.urandom(40000)) for i in range(80)])
+        conn.commit()
+        conn.close()
+        keyf = os.path.join(d, 'k')
+        server_key = b'server-key-bytes'
+        with open(keyf, 'wb') as f:
+            f.write(server_key)
+        path, pub = os.path.join(d, 'a.isbak'), bv.recovery_public(code)
+        with open(path, 'wb') as f:
+            bv.build(f, [('infrasight.db', dbp), ('keys/.infrasight_credentials_key', keyf)], {'devices': 80}, pub, server_key, 'H', 1000)
+        data = open(path, 'rb').read()
+        check('BV4 여러 조각으로 나뉘고 원본 내용이 그대로 보이지 않는다',
+              len(data) > 2 * bv.CHUNK and b'SQLite format' not in data and server_key not in data and raw not in data)
+
+        def opens(blob=None, **k):
+            p = path
+            if blob is not None:
+                p = os.path.join(d, 'x.isbak')
+                with open(p, 'wb') as f:
+                    f.write(blob)
+            out = os.path.join(d, 'out')
+            shutil.rmtree(out, ignore_errors=True)
+            try:
+                bv.extract(p, out, **k)
+                return bv._sha256(os.path.join(out, 'infrasight.db')) == bv._sha256(dbp)
+            except bv.VaultError:
+                return None
+        check('BV5 서버 키로도, 복구 코드만으로도 풀린다', opens(server_key=server_key) and opens(code=code)
+              and opens(server_key=b'other', code=code))
+        check('BV6 다른 서버 키나 다른 복구 코드로는 풀리지 않는다',
+              opens(server_key=b'other') is None and opens(code=bv.new_recovery_code()) is None and opens() is None)
+        hl = len(bv.MAGIC) + 4 + int.from_bytes(data[len(bv.MAGIC):len(bv.MAGIC) + 4], 'big')
+        size = bv.CHUNK + 16
+        chunks = [data[i:i + size] for i in range(hl, len(data), size)]
+        flip = lambda i: data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+        bad = {'가운데 1비트': flip(len(data) // 2), '끝 1비트': flip(len(data) - 1), '헤더(만든 서버 이름)': data.replace(b'"host": "H"', b'"host": "X"', 1),
+               '마지막 조각 삭제': data[:hl] + b''.join(chunks[:-1]), '중간에서 잘림': data[:len(data) // 2], '조각 순서 바꿈': data[:hl] + chunks[1] + chunks[0] + b''.join(chunks[2:]),
+               '뒤에 덧붙임': data + b'x' * 50, '빈 파일': b'', '다른 파일': b'PK' + os.urandom(500)}
+        res = {k: opens(v, server_key=server_key) for k, v in bad.items()}
+        check('BV7 바꾸거나 자르거나 순서를 섞은 파일은 모두 거부', all(v is None for v in res.values()) and bad['헤더(만든 서버 이름)'] != data, res)
+
+        ok = True
+        for n in (0, 1, bv.CHUNK - 1, bv.CHUNK, bv.CHUNK + 1, 2 * bv.CHUNK):
+            buf, plain = io.BytesIO(), os.urandom(n)
+            w = bv._Writer(buf, pub, server_key, {})
+            w.write(plain)
+            w.finish()
+            buf.seek(0)
+            head, aad = bv.read_header(buf)
+            ok = ok and io.BufferedReader(bv._Reader(buf, bv._unlock(head, server_key), aad)).read() == plain
+        check('BV8 조각 크기 경계에서도 원본과 같다', ok)
+
+        evil = os.path.join(d, 'evil.isbak')
+        with open(evil, 'wb') as f:
+            bv.build(f, [('../../evil.txt', keyf)], {}, pub, server_key, 'H', 1)
+        with open(evil, 'rb') as f:
+            blob = f.read()
+        check('BV9 폴더 밖을 가리키는 이름은 거부', opens(blob, server_key=server_key) is None and not os.path.exists(os.path.join(d, '..', 'evil.txt')))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_backup_vault_server():
+    import backup_vault as bv
+    import secrets_crypto
+    from datetime import datetime as dt
+    d = tempfile.mkdtemp(prefix='infrasight_vaultsrv_')
+    base, undo = _vault_env(d)
+    try:
+        dest = os.path.join(d, 'dest')
+        storage.create_user('unittest_bv_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('unittest_bv_op', 'Unittest-Pass-123!', 'OPERATOR')
+        storage.set_credential('dev:1', 'snmp_community', 'top-secret-community')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        a = _zt_client('unittest_bv_admin', 'ADMIN', '127.0.0.1')
+        op = _zt_client('unittest_bv_op', 'OPERATOR', '127.0.0.1')
+        nostep = _zt_client('unittest_bv_admin', 'ADMIN', '127.0.0.1', stepped_up=False)
+        check('BV20 관리자만 볼 수 있다', op.get('/api/backup/status').status_code == 403 and a.get('/api/backup/status').status_code == 200)
+        codes = [nostep.post('/api/backup/recovery-code', json={}, headers=hdr), nostep.put('/api/backup/config', json={}, headers=hdr),
+                 nostep.post('/api/backup/restore', json={}, headers=hdr)]
+        check('BV21 코드 만들기·설정·복원은 본인 확인이 필요하다', all(r.status_code == 403 and r.get_json().get('stepUp') for r in codes))
+        put = lambda **k: a.put('/api/backup/config', json=dict({'dest': dest, 'keepDays': 30, 'enabled': True}, **k), headers=hdr)
+        check('BV22 복구 코드 없이는 켤 수 없다', put().status_code == 400 and not bv.get_config()['enabled'])
+        r = a.post('/api/backup/recovery-code', json={}, headers=hdr).get_json()
+        conf = lambda c: a.post('/api/backup/recovery-code/confirm', json={'code': c}, headers=hdr)
+        check('BV23 만든 코드는 다시 입력해 확인해야 쓰인다', bv.get_config()['pub'] is None and conf(bv.new_recovery_code()).status_code == 400
+              and conf(r['code'].lower()).status_code == 200 and bv.status()['kid'] == r['kid'])
+        conn = storage.get_db()
+        dump = '\n'.join(conn.iterdump())
+        conn.close()
+        check('BV24 복구 코드 원문은 DB와 감사 로그 어디에도 없다', r['code'] not in dump and r['code'].replace('-', '') not in dump and r['kid'] in dump)
+        bad = [base, os.path.join(base, 'backups'), 'relative', '..\\x', 'E:\\a\\..\\b', '\\\\server', '\\\\?\\C:\\x', 'E:\\a?b', '']
+        check('BV25 설치 폴더 안이나 잘못된 경로는 거부', all(put(dest=x).status_code == 400 for x in bad), [x for x in bad if put(dest=x).status_code != 400])
+        check('BV26 없는 드라이브·잘못된 보관 기간도 거부', put(dest='Q:\\x').status_code == 400 and put(keepDays=3).status_code == 400 and put(keepDays='x').status_code == 400)
+        check('BV27 드라이브만 고르면 전용 폴더를 쓴다', bv.normalize_dest('e:', base) == 'E:\\InfraSight-Backup' and bv.normalize_dest('e:\\', base) == 'E:\\InfraSight-Backup')
+
+        r = put()
+        check('BV28 켤 때 실제로 써 보고 시험 파일은 남기지 않는다', r.status_code == 200 and os.path.isdir(dest) and os.listdir(dest) == [], r.get_json())
+        check('BV29 지금 백업', a.post('/api/backup/run', json={}, headers=hdr).status_code == 200 and _vault_wait()['error'] is None, dict(bv._JOB))
+        fs = a.get('/api/backup/files').get_json()['files']
+        st = bv.get_state()
+        check('BV30 파일 하나가 생기고 상태에 기록된다', len(fs) == 1 and fs[0]['file'] == st['lastFile'] and fs[0]['kid'] == bv.status()['kid']
+              and st['lastCounts']['users'] == 2 and os.listdir(dest) == [fs[0]['file']], (fs, st))
+        check('BV31 암호화 안 된 임시 사본이 남지 않는다', not [n for n in os.listdir(os.path.join(base, 'backups')) if n.startswith('.vault')])
+        name = fs[0]['file']
+        a.post('/api/backup/test', json={'file': name}, headers=hdr)
+        check('BV32 고른 파일 복원 시험', _vault_wait()['error'] is None and bv._JOB['file'] == name, dict(bv._JOB))
+        a.post('/api/backup/test', json={'file': '..\\x.isbak'}, headers=hdr)
+        check('BV33 목록 밖의 이름은 거부', '이름' in (_vault_wait()['error'] or ''), dict(bv._JOB))
+
+        # 저장이 잘못되면(디스크가 다른 내용을 돌려줌) 성공으로 치지 않는다
+        real = bv._Writer._emit
+        bv._Writer._emit = lambda self, data, last: real(self, data[:-1] + bytes([data[-1] ^ 1]) if last and data else data, last)
+        before = bv.get_state()['lastOkAt']
+        try:
+            bv.start('backup', bv.run_backup)
+            j = dict(_vault_wait())
+        finally:
+            bv._Writer._emit = real
+        check('BV34 복원 시험에 실패하면 실패로 기록하고 불완전한 파일을 남기지 않는다',
+              j['error'] and bv.get_state()['lastOkAt'] == before and bv.get_state()['lastError'] and os.listdir(dest) == [name], (j, os.listdir(dest)))
+
+        # 실행 시점
+        at = lambda day, h, m=0: dt(2026, 12, day, h, m).timestamp()
+        check('BV35 기준 시각은 가장 최근의 03:30', bv.last_slot(at(16, 3, 29)) == at(15, 3, 30) and bv.last_slot(at(16, 3, 31)) == at(16, 3, 30))
+        ran = []
+        real_run, bv.run_backup = bv.run_backup, lambda *x: ran.append(1) or 'f'
+        try:
+            def due(last, now):
+                bv._save_state(lastOkAt=int(last * 1000))
+                n = len(ran)
+                bv.tick(now)
+                return len(ran) > n
+            res = (due(at(15, 3, 35), at(16, 3, 10)), due(at(15, 3, 35), at(16, 3, 40)), due(at(16, 3, 40), at(16, 9)), due(at(14, 3, 40), at(16, 9)))
+            check('BV36 하루 한 번, PC가 꺼져 있었으면 켜진 뒤 실행', res == (False, True, False, True), res)
+            bv._save_config(enabled=False)
+            check('BV37 꺼져 있으면 실행하지 않는다', not due(0, at(16, 9)))
+            bv._save_config(enabled=True)
+        finally:
+            bv.run_backup = real_run
+
+        # 실패 알림: 이틀 뒤 한 번, 복구되면 알림
+        def incs():
+            conn = storage.get_db()
+            n = [x[0] for x in conn.execute("SELECT severity FROM incidents WHERE source='InfraSight 백업' ORDER BY id")]
+            conn.close()
+            return n
+        cfg_dest = bv.get_config()['dest']
+        bv._save_config(dest='Q:\\gone', enabledAt=1)
+        bv._save_state(lastOkAt=int((time.time() - 30 * 3600) * 1000), alerted=False)
+        bv.tick()
+        n1 = incs()
+        bv._save_state(lastOkAt=int((time.time() - 50 * 3600) * 1000))
+        bv.tick()
+        bv.tick()
+        n2 = incs()
+        stale = bv.status()['stale']
+        bv._save_config(dest=cfg_dest)
+        time.sleep(1.1)
+        bv.tick()
+        check('BV38 USB를 하루 뺀 정도는 조용히, 이틀이 넘으면 한 번만 알리고 복구도 알린다',
+              n1 == [] and n2 == ['warn'] and stale and incs() == ['warn', 'info'] and not bv.status()['stale'], (n1, n2, incs(), bv.get_state()))
+
+        # 정리 규칙
+        with open(os.path.join(dest, name), 'rb') as f:
+            data = f.read()
+        mk = lambda host, day: f'InfraSight_{host}_2026-01-{day:02d}_000000.isbak'
+        for n in [mk(bv._host(), i) for i in range(1, 6)] + [mk('OTHER', 1), 'my-photo.jpg']:
+            with open(os.path.join(dest, n), 'wb') as f:
+                f.write(data if n.endswith('.isbak') else b'x')
+        removed = bv.prune(dest, 30, now=time.time() + 60 * 86400)
+        left = os.listdir(dest)
+        check('BV39 오래된 것만 지우고 최신 3개와 남의 파일은 남긴다', len([n for n in left if bv._host() in n]) == 3 and len(removed) == 4
+              and mk('OTHER', 1) in left and 'my-photo.jpg' in left, (removed, left))
+
+        # 화면에서 복원
+        keep = a.post('/api/backup/run', json={}, headers=hdr) and _vault_wait() and bv.get_state()['lastFile']
+        storage.create_user('unittest_bv_later', 'Unittest-Pass-123!', 'VIEWER')
+        storage.set_credential('dev:1', 'snmp_community', 'changed')
+        bv._save_config(keepDays=99)
+        r = a.post('/api/backup/restore', json={'file': keep}, headers=hdr)
+        check('BV40 화면에서 복원하면 그 시점으로 돌아가고 백업 설정은 유지된다', r.status_code == 200 and not storage.get_user_by_username('unittest_bv_later')
+              and storage.get_credential('dev:1', 'snmp_community') == 'top-secret-community' and bv.get_config()['keepDays'] == 99, r.get_json())
+        left = os.listdir(os.path.join(base, 'backups'))
+        check('BV41 되돌릴 수 있게 복원 전 DB만 남기고 풀어 둔 사본은 지운다', left == [r.get_json()['safetyBackup']], left)
+        check('BV42 복원 뒤에도 감사 로그가 정상이고 복원이 기록된다', storage.verify_audit_chain()['ok']
+              and any(e['action'] == 'RESTORE_DATABASE' for e in storage.load_audit_log(limit=5)), storage.verify_audit_chain())
+
+        secrets_crypto._KEY_PATH, secrets_crypto._fernet = os.path.join(base, 'otherkey'), None
+        r = a.post('/api/backup/restore', json={'file': keep}, headers=hdr)
+        check('BV43 암호 키가 다른 서버에서는 화면 복원을 막고 스크립트로 안내', r.status_code == 400 and 'ops\\restore-encrypted-backup.ps1' in r.get_json()['error'], r.get_json())
+        secrets_crypto._KEY_PATH, secrets_crypto._fernet = os.path.join(base, '.infrasight_credentials_key'), None
+
+        # 공유 폴더 비밀번호
+        bv._save_config(dest='\\\\nas\\bk', user='u1', password=secrets_crypto.encrypt('share-pw'), enabled=False)
+        conn = storage.get_db()
+        dump = '\n'.join(conn.iterdump())
+        conn.close()
+        check('BV44 공유 폴더 비밀번호는 암호화해 저장하고 화면에는 주지 않는다', 'share-pw' not in dump and 'password' not in bv.status() and bv.status()['hasPassword'])
+        keep_pw = put(dest='\\\\NAS\\bk\\sub', user='u1', enabled=False).status_code == 200 and secrets_crypto.decrypt(bv.get_config()['password']) == 'share-pw'
+        r = put(dest='\\\\evil\\bk', user='u1', enabled=False)
+        check('BV45 서버 주소를 바꾸면 저장된 비밀번호를 그대로 쓰지 않는다', keep_pw and r.status_code == 400 and '다시 입력' in r.get_json()['error'], r.get_json())
+    finally:
+        undo()
+
+
+def test_backup_vault_new_pc_restore():
+    """디스크가 통째로 사라진 상황: 백업 파일과 복구 코드만으로 새 설치에 되살린다."""
+    import subprocess
+    import backup_vault as bv
+    repo = os.path.dirname(os.path.abspath(__file__))
+    d = tempfile.mkdtemp(prefix='infrasight_vaultpc_')
+    base, undo = _vault_env(d)
+    d2 = tempfile.mkdtemp(prefix='infrasight_newpc_')
+    try:
+        storage.create_user('unittest_old_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.set_credential('dev:1', 'snmp_community', 'old-community')
+        code, _ = bv.begin_recovery_code()
+        bv.confirm_recovery_code(code)
+        dest = os.path.join(d, 'usb')
+        bv.save_config(dest, '', None, 30, True)
+        path = os.path.join(dest, bv.run_backup())
+        shutil.rmtree(base)                      # 예전 서버의 DB와 키가 모두 사라짐
+
+        new = os.path.join(d2, 'new')
+        os.makedirs(os.path.join(new, 'ops'))
+        for n in os.listdir(repo):
+            if n.endswith('.py'):
+                shutil.copy(os.path.join(repo, n), new)
+        shutil.copy(os.path.join(repo, 'ops', 'restore-encrypted-backup.ps1'), os.path.join(new, 'ops'))
+        env = dict(os.environ, CAROOT=os.path.join(d2, 'ca'), PYTHONIOENCODING='utf-8')
+        py = [sys.executable, '-B', '-c']
+        subprocess.run(py + ["import storage; storage.init_db(); storage.create_user('newpc','Unittest-Pass-123!','ADMIN'); storage.set_credential('x','k','v')"],
+                       cwd=new, env=env, check=True, capture_output=True)
+        newkey = open(os.path.join(new, '.infrasight_credentials_key'), 'rb').read()
+
+        def script(text, *args):
+            # Read-Host는 콘솔이 필요해 -Yes로 건너뛰고, 복구 코드는 파이썬 쪽 입력으로 넣는다
+            return subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(new, 'ops', 'restore-encrypted-backup.ps1'),
+                                   '-File', path, '-NoService', '-Yes', *args], input=text.encode(), env=env, capture_output=True, timeout=90)
+        wrong = '\n'.join(bv.new_recovery_code() for _ in range(3)) + '\n'
+        r = script(wrong)
+        check('BV60 틀린 복구 코드로는 아무것도 바뀌지 않는다', r.returncode == 1 and open(os.path.join(new, '.infrasight_credentials_key'), 'rb').read() == newkey
+              and not os.path.exists(os.path.join(new, 'backups')), r.stdout[-400:])
+        r = script(code + '\n')
+        out = subprocess.run(py + ["import storage; print(bool(storage.get_user_by_username('unittest_old_admin')), bool(storage.get_user_by_username('newpc')), "
+                                   "storage.get_credential('dev:1','snmp_community'), storage.verify_audit_chain()['ok'])"], cwd=new, env=env, capture_output=True, text=True)
+        check('BV61 복구 코드로 새 PC에 사용자·장비 비밀번호까지 되살아난다', r.returncode == 0 and out.stdout.split() == ['True', 'False', 'old-community', 'True'],
+              (r.stdout[-600:].decode('utf-8', 'replace'), out.stdout, out.stderr[-300:]))
+        read = lambda *p: open(os.path.join(d2, *p)).read()
+        check('BV62 인증서와 로컬 인증 기관도 함께 돌아온다', read('new', 'certs', 'infrasight.crt') == 'CRT' and read('ca', 'rootCA-key.pem') == 'CAKEY')
+        left = os.listdir(os.path.join(new, 'backups'))
+        kept = [n for n in left if n.startswith('before-restore-')]
+        check('BV63 새 PC에 있던 자료는 따로 보관하고 풀어 둔 사본은 지운다', len(left) == 1 and len(kept) == 1
+              and os.path.exists(os.path.join(new, 'backups', kept[0], 'infrasight.db')), left)
+        # 중간에 실패하면 원래대로
+        with open(os.path.join(new, 'secrets_crypto.py'), 'a') as f:
+            f.write("\nraise RuntimeError('unittest')\n")
+        with open(os.path.join(new, 'certs', 'infrasight.crt'), 'w') as f:
+            f.write('CURRENT')
+        before = bv._sha256(os.path.join(new, 'infrasight.db'))
+        r = script(code + '\n')
+        check('BV64 바꾸는 도중 실패하면 원래 파일로 되돌린다', r.returncode == 1 and bv._sha256(os.path.join(new, 'infrasight.db')) == before
+              and read('new', 'certs', 'infrasight.crt') == 'CURRENT', r.stdout[-500:].decode('utf-8', 'replace'))
+    finally:
+        undo()
+        shutil.rmtree(d2, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -4530,6 +4863,9 @@ def main():
         test_agent_tls_server_side,
         test_agent_update_signature,
         test_security_policy_operator_totp_and_hours,
+        test_backup_vault_file_format,
+        test_backup_vault_server,
+        test_backup_vault_new_pc_restore,
     ):
         try:
             fn()

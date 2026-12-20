@@ -235,6 +235,16 @@ def _run_audit_chain_job():
         health.record_tick_error('scheduler', f"audit_chain: {e}")
 
 
+def _run_backup_vault_tick():
+    """암호화 백업 -- 실패 기록과 알림은 backup_vault가 한다."""
+    import backup_vault
+    try:
+        backup_vault.tick()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"backup_vault: {e}")
+
+
 def _run_weekly_report_job():
     try:
         report_delivery.run_due_schedules('weekly')
@@ -327,6 +337,8 @@ def start():
     # storage once a minute -- this scheduler's thread pool, not a new one,
     # same reasoning as every other periodic job here.
     _scheduler.add_job(_run_audit_chain_job, 'interval', minutes=60, id='audit_chain', replace_existing=True,
+                       max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_backup_vault_tick, 'interval', minutes=30, id='backup_vault', replace_existing=True,
                        max_instances=1, coalesce=True)
     _scheduler.add_job(flow_listener.flush, 'interval', seconds=60, id='flow_flush', replace_existing=True)
     # 사용자 요청("PuTTY로 직접 접속했는데 접속이력이 보이질 않아")으로

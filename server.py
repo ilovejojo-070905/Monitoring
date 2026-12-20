@@ -31,6 +31,7 @@ from waitress import serve
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import audit_chain
+import backup_vault
 import storage
 import validation
 import totp
@@ -4285,6 +4286,101 @@ def api_trigger_backup():
 def api_list_backups():
     backup_dir = os.path.join(BASE_DIR, 'backups')
     return jsonify({'backups': storage.list_backups(backup_dir)})
+
+
+# ----------------------------------- 암호화 백업 (제로 트러스트 2단계, 2026-12-20) --
+# 실제 동작은 backup_vault.py. 복구 코드는 만들 때 응답으로 한 번만 나가고 서버 어디에도 남기지 않는다.
+def _vault_error(e):
+    return jsonify({'error': str(e)}), 400
+
+
+@app.get('/api/backup/status')
+@require_role('ADMIN')
+def api_vault_status():
+    return jsonify(backup_vault.status())
+
+
+@app.post('/api/backup/recovery-code')
+@require_role('ADMIN')
+@require_step_up
+def api_vault_new_code():
+    code, kid = backup_vault.begin_recovery_code()
+    audit('BACKUP_RECOVERY_CODE_CREATED', target=kid)
+    resp = jsonify({'code': code, 'kid': kid})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.post('/api/backup/recovery-code/confirm')
+@require_role('ADMIN')
+def api_vault_confirm_code():
+    try:
+        kid = backup_vault.confirm_recovery_code((request.get_json(silent=True) or {}).get('code'))
+    except backup_vault.VaultError as e:
+        return _vault_error(e)
+    audit('BACKUP_RECOVERY_CODE_ACTIVATED', target=kid)
+    return jsonify(backup_vault.status())
+
+
+@app.put('/api/backup/config')
+@require_role('ADMIN')
+@require_step_up
+def api_vault_config():
+    b = request.get_json(silent=True) or {}
+    try:
+        res = backup_vault.save_config(b.get('dest'), b.get('user'), b.get('password'), b.get('keepDays'), bool(b.get('enabled')))
+    except backup_vault.VaultError as e:
+        return _vault_error(e)
+    audit('ENCRYPTED_BACKUP_CONFIG', target=res['dest'], details=f"enabled={res['enabled']} keepDays={res['keepDays']}")
+    return jsonify(res)
+
+
+@app.post('/api/backup/run')
+@require_role('ADMIN')
+def api_vault_run():
+    cfg = backup_vault.get_config()
+    if not cfg['pub'] or not cfg['dest']:
+        return jsonify({'error': '복구 코드와 저장 위치를 먼저 설정해주세요'}), 400
+    user = _current_username()
+    if not backup_vault.start('backup', lambda: backup_vault.run_backup(user)):
+        return jsonify({'error': '다른 백업 작업이 진행 중입니다'}), 409
+    return jsonify({'ok': True})
+
+
+@app.get('/api/backup/files')
+@require_role('ADMIN')
+def api_vault_files():
+    # 공유 폴더가 응답하지 않으면 오래 걸릴 수 있어 status와 따로 둔다
+    try:
+        return jsonify({'files': backup_vault.files()})
+    except backup_vault.VaultError as e:
+        return _vault_error(e)
+
+
+@app.post('/api/backup/test')
+@require_role('ADMIN')
+def api_vault_test():
+    name = str((request.get_json(silent=True) or {}).get('file') or '')
+    if not backup_vault.start('test', lambda: backup_vault.test_file(name)):
+        return jsonify({'error': '다른 백업 작업이 진행 중입니다'}), 409
+    return jsonify({'ok': True})
+
+
+@app.post('/api/backup/restore')
+@require_role('ADMIN')
+@require_step_up
+def api_vault_restore():
+    name = str((request.get_json(silent=True) or {}).get('file') or '')
+    try:
+        safety, warning = backup_vault.restore(name)
+    except backup_vault.VaultError as e:
+        audit('RESTORE_FAILURE', target=name[:120], details=str(e)[:300])
+        return _vault_error(e)
+    except Exception as e:
+        audit('RESTORE_FAILURE', target=name[:120], details=f'{type(e).__name__}: {e}'[:300])
+        return jsonify({'error': '복원에 실패했습니다. 감사 로그에서 자세한 내용을 확인하세요.'}), 500
+    audit('RESTORE_DATABASE', target=name, details=f'encrypted, safety_backup={safety}')
+    return jsonify({'ok': True, 'safetyBackup': safety, 'warning': warning})
 
 
 @app.get('/api/security/agent-tls')

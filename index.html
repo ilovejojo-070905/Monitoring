@@ -208,7 +208,7 @@
   #view-servers .card-head h3, #view-database .card-head h3, #view-network .card-head h3,
   #view-facility .card-head h3, #view-incidents .card-head h3, #view-register .card-head h3,
   #view-users .card-head h3, #view-flowanalysis .card-head h3, #view-sla .card-head h3,
-  #view-security .card-head h3, #view-channels .card-head h3, #view-publicstatus .card-head h3,
+  #view-security .card-head h3, #view-channels .card-head h3, #view-publicstatus .card-head h3, #view-backup .card-head h3,
   #view-overview .card-head h3{font-size:16px}
   /* 전체 현황은 한 화면에 카드 5줄(KPI+4행)이 다 들어가야 "장애 유형별
      요약"까지 스크롤 없이 보이는데, 다른 화면과 공유하는 .card/.card-head/
@@ -706,6 +706,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.2c1.7.5 3 2.1 3 4s-1.3 3.5-3 4"/><path d="M20 20c0-2.6-1.7-4.8-4-5.6"/></svg>
       사용자 관리
     </button>
+    <button class="nav-item" data-view="backup" id="nav-backup" style="display:none">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3.5" y="4" width="17" height="5" rx="1.2"/><path d="M5 9v9.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 13h4"/></svg>
+      백업 / 복원
+    </button>
     <button class="nav-item" data-view="publicstatus" id="nav-publicstatus" style="display:none">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
       공개 상태 페이지
@@ -780,6 +784,7 @@
     <section class="view" data-view="channels" id="view-channels"></section>
     <section class="view" data-view="publicstatus" id="view-publicstatus"></section>
     <section class="view" data-view="users" id="view-users"></section>
+    <section class="view" data-view="backup" id="view-backup"></section>
 
   </main>
 </div>
@@ -1241,6 +1246,8 @@ function applyRoleUI(){
   if(registerNav) registerNav.style.display = isOperatorPlus ? '' : 'none';
   const channelsNav = $('#nav-channels');
   if(channelsNav) channelsNav.style.display = isOperatorPlus ? '' : 'none';
+  const backupNav = $('#nav-backup');
+  if(backupNav) backupNav.style.display = isAdmin ? '' : 'none';
   const publicStatusNav = $('#nav-publicstatus');
   if(publicStatusNav) publicStatusNav.style.display = isOperatorPlus ? '' : 'none';
   // 1-4 완료 기준: 조회자는 "관리" 그룹에 들어갈 항목이 하나도 없으므로
@@ -7619,6 +7626,164 @@ function renderPublicStatus(){
 
 /* ================= USERS (ADMIN only -- server enforces this regardless) ================= */
 const ROLE_LABEL = {ADMIN:'관리자', OPERATOR:'운영자', VIEWER:'조회자'};
+/* ================= 백업 / 복원 (제로 트러스트 2단계, 2026-12-20) =================
+   backup_vault.py가 DB·암호 키·인증서를 묶어 암호화해 다른 디스크/공유 폴더에 저장한다.
+   입력 중인 값이 지워지지 않게, 진행 중일 때의 자동 갱신은 상태 카드만 다시 그린다. */
+let bkStatus = null, bkTimer = null, bkCodeShown = null, bkEntered = false, bkSeenAt = 0;
+function renderBackupSkeleton(){
+  $('#view-backup').innerHTML = `
+    <div class="card"><div class="card-head"><div><h3>암호화 백업 상태</h3><span class="sub">매일 새벽 DB·암호 키·인증서를 한 파일로 암호화해 저장하고, 저장한 파일을 실제로 풀어 확인합니다.</span></div></div>
+      <div id="bk-state"><div class="empty-note">불러오는 중…</div></div></div>
+    <div class="card"><div class="card-head"><div><h3>1. 복구 코드</h3><span class="sub">서버가 고장 나 새 PC에서 복원할 때 필요한 코드입니다. 서버에는 저장하지 않습니다.</span></div></div>
+      <div id="bk-code"></div></div>
+    <div class="card"><div class="card-head"><div><h3>2. 저장 위치</h3><span class="sub">InfraSight가 설치된 디스크와 다른 디스크, USB, 공유 폴더(NAS)를 권장합니다.</span></div></div>
+      <div id="bk-conf"></div></div>
+    <div class="card"><div class="card-head"><div><h3>백업 파일</h3><span class="sub">저장 위치에 있는 암호화 백업입니다.</span></div></div>
+      <div id="bk-files"><div class="empty-note">-</div></div></div>
+    <div class="card"><div class="card-head"><div><h3>서버가 고장 났을 때</h3></div></div>
+      <div style="font-size:12.5px;line-height:1.7">새 PC에 InfraSight를 설치하고, 백업 파일(.isbak)과 복구 코드를 준비한 뒤 PowerShell에서 실행합니다.
+        <div class="mono" style="margin-top:6px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:11.5px;overflow-wrap:anywhere">powershell -ExecutionPolicy Bypass -File ops\\restore-encrypted-backup.ps1 -File "백업파일 경로"</div></div></div>`;
+}
+function bkJson(method, body){ return {method, headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})}; }
+async function bkCall(url, opts){
+  const r = await apiFetch(url, opts), j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || '요청에 실패했습니다');
+  return j;
+}
+function bkMsg(id, text, bad){ const m = $('#'+id); if(m){ m.style.color = bad ? 'var(--crit)' : 'var(--good)'; m.textContent = text; } }
+async function renderBackup(){
+  if(CURRENT_ROLE !== 'ADMIN') return;
+  // 실시간 갱신이 1초마다 이 함수를 부른다 -- 화면에 들어올 때만 전부 그리고, 그 뒤에는 30초마다 상태만 새로 읽는다.
+  if(bkEntered){
+    if(Date.now() - bkSeenAt < 30000 || (bkStatus && bkStatus.job.running)) return;
+    bkSeenAt = Date.now();
+    try{ bkStatus = await bkCall('/api/backup/status'); bkRenderState(); bkPoll(); }catch(e){}
+    return;
+  }
+  bkEntered = true; bkSeenAt = Date.now(); bkCodeShown = null;
+  try{ bkStatus = await bkCall('/api/backup/status'); }
+  catch(e){ $('#bk-state').innerHTML = `<div class="empty-note">${escapeHtml(e.message)}</div>`; setTimeout(()=>{ bkEntered = false; }, 5000); return; }
+  bkRenderState(); bkRenderCode(); bkRenderConf(); bkRenderFiles(); bkPoll();
+}
+function bkPoll(){
+  clearTimeout(bkTimer);
+  if(!bkStatus || !bkStatus.job.running || currentView !== 'backup') return;
+  bkTimer = setTimeout(async ()=>{
+    try{ bkStatus = await bkCall('/api/backup/status'); }catch(e){ bkStatus.job.running = false; return; }   // 30초 갱신이 이어받는다
+    bkRenderState();
+    if(!bkStatus.job.running) bkRenderFiles();
+    bkPoll();
+  }, 1500);
+}
+function bkRenderState(){
+  const s = bkStatus, st = s.state || {}, job = s.job || {}, ready = s.kid && s.dest;
+  let pill = '<span class="pill">꺼짐</span>', note = '아래 1, 2번을 설정하면 시작됩니다.';
+  if(s.enabled){
+    if(st.lastError){ pill = `<span class="pill ${s.stale?'crit':'warn'}">실패</span>`; note = `마지막 시도 실패 (${fmtWhen(st.lastErrorAt)}): ${st.lastError}`; }
+    else if(st.lastOkAt){ pill = `<span class="pill ${s.stale?'warn':'good'}">${s.stale?'오래됨':'정상'}</span>`; note = `매일 ${s.runAt}에 자동 실행 · PC가 꺼져 있었으면 켜진 뒤 30분 안에 실행`; }
+    else{ pill = '<span class="pill warn">첫 백업 전</span>'; note = '30분 안에 자동으로 시작됩니다. 아래 버튼으로 바로 시작할 수도 있습니다.'; }
+  }else if(ready){ note = '설정은 되어 있지만 자동 백업이 꺼져 있습니다.'; }
+  const kind = job.kind === 'test' ? '복원 시험' : '백업';
+  const jobLine = job.running ? `<div style="margin-top:8px;color:var(--accent)">${kind} 진행 중: ${escapeHtml(job.step||'')}…</div>`
+    : (job.error && job.kind === 'test' ? `<div style="margin-top:8px;color:var(--crit)">복원 시험 실패: ${escapeHtml(job.error)}</div>`
+    : (job.finishedAt && job.kind === 'test' ? `<div style="margin-top:8px;color:var(--good)">복원 시험 통과: ${escapeHtml(job.file||'')}</div>`
+    : (job.error && !s.enabled ? `<div style="margin-top:8px;color:var(--crit)">백업 실패: ${escapeHtml(job.error)}</div>` : '')));
+  const c = st.lastCounts || {};
+  $('#bk-state').innerHTML = `<div style="font-size:12.5px;line-height:1.7">
+    <div>${pill} <span style="color:var(--text-dim)">${escapeHtml(note)}</span></div>
+    ${st.lastOkAt ? `<div style="margin-top:6px"><b>마지막 성공:</b> ${fmtWhen(st.lastOkAt)} · ${fmtBytes(st.lastSize)} · 복원 시험 통과 (장비 ${c.devices??'-'}대, 이벤트 ${c.incidents??'-'}건)</div>` : ''}
+    ${s.sameDisk ? '<div style="margin-top:6px;color:var(--warn)">저장 위치가 InfraSight와 같은 디스크입니다. 디스크가 고장 나면 함께 잃을 수 있습니다.</div>' : ''}
+    ${jobLine}
+    <div style="margin-top:10px"><button type="button" class="btn primary" id="bk-run" ${!ready||job.running?'disabled':''}>지금 백업</button> <span id="bk-run-msg" style="font-size:11.5px"></span></div></div>`;
+  $('#bk-run').addEventListener('click', async e=>{
+    e.target.disabled = true;
+    try{ await bkCall('/api/backup/run', bkJson('POST')); bkStatus = await bkCall('/api/backup/status'); bkRenderState(); bkPoll(); }
+    catch(err){ bkMsg('bk-run-msg', err.message, true); e.target.disabled = false; }
+  });
+}
+function bkRenderCode(){
+  const s = bkStatus, box = $('#bk-code');
+  if(bkCodeShown){
+    box.innerHTML = `<div style="border:1px solid var(--accent);background:var(--accent-soft);border-radius:8px;padding:12px;font-size:12.5px;line-height:1.7">
+      <b>이 코드를 종이에 적거나 인쇄해 서버와 다른 곳에 보관하세요. 이 화면을 벗어나면 다시 볼 수 없습니다.</b>
+      <div class="mono" id="bk-code-text" style="font-size:17px;font-weight:700;letter-spacing:.5px;margin:8px 0;overflow-wrap:anywhere">${escapeHtml(bkCodeShown.code)}</div>
+      <div>코드 번호 <b class="mono">${escapeHtml(bkCodeShown.kid)}</b> (코드를 구분하는 번호이며 비밀이 아닙니다)</div>
+      <div class="field" style="margin-top:10px"><label>적은 코드를 보고 다시 입력해주세요</label><input type="text" id="bk-code-in" class="mono" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"></div>
+      <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn primary" id="bk-code-ok">확인하고 사용</button><button type="button" class="btn" id="bk-code-cancel">취소</button><span id="bk-code-msg" style="font-size:11.5px"></span></div></div>`;
+    $('#bk-code-in').addEventListener('paste', e=>{ e.preventDefault(); bkMsg('bk-code-msg', '제대로 적었는지 확인하는 단계라 직접 입력해주세요', true); });
+    $('#bk-code-cancel').addEventListener('click', ()=>{ bkCodeShown = null; bkRenderCode(); });
+    $('#bk-code-ok').addEventListener('click', async ()=>{
+      try{ bkStatus = await bkCall('/api/backup/recovery-code/confirm', bkJson('POST', {code: $('#bk-code-in').value})); bkCodeShown = null; bkRenderCode(); bkRenderState(); bkConfSync(); }
+      catch(e){ bkMsg('bk-code-msg', e.message, true); }
+    });
+    return;
+  }
+  box.innerHTML = `<div style="font-size:12.5px;line-height:1.7">${s.kid ? `<span class="pill good">사용 중</span> 코드 번호 <b class="mono">${escapeHtml(s.kid)}</b>` : '<span class="pill warn">없음</span> 먼저 복구 코드를 만들어주세요.'}
+    <div style="margin-top:8px"><button type="button" class="btn ${s.kid?'':'primary'}" id="bk-code-new">${s.kid?'새 코드로 바꾸기':'복구 코드 만들기'}</button> <span id="bk-code-msg" style="font-size:11.5px"></span></div></div>`;
+  $('#bk-code-new').addEventListener('click', async ()=>{
+    if(s.kid && !await showConfirm('새 코드를 만들면 앞으로 만드는 백업부터 새 코드를 씁니다.\n이미 만든 백업은 예전 코드로만 복원할 수 있으니 예전 코드도 함께 보관하세요.', {title:'복구 코드 바꾸기', okText:'새로 만들기'})) return;
+    try{ bkCodeShown = await bkCall('/api/backup/recovery-code', bkJson('POST')); bkRenderCode(); }
+    catch(e){ bkMsg('bk-code-msg', e.message, true); }
+  });
+}
+function bkConfSync(){
+  const unc = $('#bk-dest').value.trim().startsWith('\\\\');
+  $('#bk-unc').style.display = unc ? '' : 'none';
+  const on = $('#bk-on'); on.disabled = !bkStatus.kid;
+  $('#bk-on-note').textContent = bkStatus.kid ? `매일 ${bkStatus.runAt}에 자동 백업` : '매일 자동 백업 (복구 코드를 먼저 만들어주세요)';
+}
+function bkRenderConf(){
+  const s = bkStatus;
+  const opts = (s.drives||[]).map(d=>`<option value="${d.letter}:\\${escapeHtml(s.defaultFolder)}">${d.letter}: ${escapeHtml(d.label||'')} (${d.removable?'이동식, ':''}여유 ${fmtBytes(d.freeBytes)}${d.sameDisk?', InfraSight와 같은 디스크':''})</option>`).join('');
+  $('#bk-conf').innerHTML = `<div style="display:flex;flex-direction:column;gap:10px;font-size:12.5px">
+    <div class="field"><label>드라이브에서 고르기</label><select id="bk-drive"><option value="">직접 입력 / 공유 폴더</option>${opts}</select></div>
+    <div class="field"><label>저장할 폴더</label><input type="text" id="bk-dest" autocomplete="off" spellcheck="false" maxlength="240" placeholder="예) E:\\InfraSight-Backup 또는 \\\\NAS\\backup" value="${escapeHtml(s.dest||'')}"></div>
+    <div id="bk-unc" style="display:none"><div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div class="field" style="flex:1;min-width:150px"><label>공유 폴더 아이디</label><input type="text" id="bk-user" autocomplete="off" maxlength="200" placeholder="예) NAS\\backup" value="${escapeHtml(s.user||'')}"></div>
+      <div class="field" style="flex:1;min-width:150px"><label>공유 폴더 비밀번호</label><input type="password" id="bk-pw" autocomplete="new-password" placeholder="${s.hasPassword?'저장됨 (바꿀 때만 입력)':''}"></div></div>
+      <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">백업 전용 계정을 만들어 이 폴더에만 쓸 수 있게 하는 것이 안전합니다.</div></div>
+    <div class="field" style="max-width:160px"><label>보관 기간 (일)</label><input type="number" id="bk-keep" min="7" max="365" value="${s.keepDays}"></div>
+    <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="bk-on" ${s.enabled?'checked':''}> <span id="bk-on-note"></span></label>
+    <div><button type="button" class="btn primary" id="bk-save">저장</button> <span id="bk-conf-msg" style="font-size:11.5px"></span></div></div>`;
+  $('#bk-drive').addEventListener('change', e=>{ if(e.target.value){ $('#bk-dest').value = e.target.value; bkConfSync(); } });
+  $('#bk-dest').addEventListener('input', bkConfSync);
+  bkConfSync();
+  $('#bk-save').addEventListener('click', async e=>{
+    const pw = $('#bk-pw').value;
+    e.target.disabled = true; bkMsg('bk-conf-msg', '저장 위치를 확인하는 중…');
+    try{
+      bkStatus = await bkCall('/api/backup/config', bkJson('PUT', {dest: $('#bk-dest').value, user: $('#bk-user').value, password: pw || null, keepDays: $('#bk-keep').value, enabled: $('#bk-on').checked}));
+      bkRenderConf(); bkRenderState(); bkRenderFiles();
+      bkMsg('bk-conf-msg', bkStatus.enabled ? '저장했습니다. 저장 위치에 쓰기도 확인했습니다' : '저장했습니다');
+    }catch(err){ bkMsg('bk-conf-msg', err.message, true); e.target.disabled = false; }
+  });
+}
+async function bkRenderFiles(){
+  const box = $('#bk-files');
+  if(!bkStatus.dest){ box.innerHTML = '<div class="empty-note">저장 위치를 설정하면 표시됩니다.</div>'; return; }
+  let files;
+  try{ files = (await bkCall('/api/backup/files')).files; }
+  catch(e){ box.innerHTML = `<div class="empty-note">${escapeHtml(e.message)}</div>`; return; }
+  if(!files.length){ box.innerHTML = '<div class="empty-note">아직 백업 파일이 없습니다.</div>'; return; }
+  const shown = files.slice(0, 40);
+  box.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>만든 시각</th><th>서버</th><th>크기</th><th>코드 번호</th><th></th></tr></thead><tbody>${shown.map(f=>`
+    <tr><td title="${escapeHtml(f.file)}">${f.created?fmtWhen(f.created):escapeHtml(f.file)}</td><td>${escapeHtml(f.host||'-')}</td><td>${f.sizeBytes==null?'-':fmtBytes(f.sizeBytes)}</td><td class="mono">${escapeHtml(f.kid||'-')}</td>
+    <td style="white-space:nowrap">${f.broken?'<span class="pill crit">손상</span>':`<button type="button" class="btn" data-bk-test="${escapeHtml(f.file)}" style="padding:2px 10px;font-size:11.5px">복원 시험</button> <button type="button" class="btn" data-bk-restore="${escapeHtml(f.file)}" data-when="${fmtWhen(f.created)}" style="padding:2px 10px;font-size:11.5px">이 시점으로 복원</button>`}</td></tr>`).join('')}</tbody></table></div>
+    ${files.length>shown.length?`<div style="font-size:11.5px;color:var(--text-dim);margin-top:6px">외 ${files.length-shown.length}개</div>`:''}<div id="bk-files-msg" style="font-size:12px;margin-top:8px"></div>`;
+  box.querySelectorAll('[data-bk-test]').forEach(b=>b.addEventListener('click', async ()=>{
+    try{ await bkCall('/api/backup/test', bkJson('POST', {file: b.dataset.bkTest})); bkStatus = await bkCall('/api/backup/status'); bkRenderState(); bkPoll(); bkMsg('bk-files-msg', '복원 시험을 시작했습니다. 결과는 위쪽 상태에 표시됩니다. 운영 DB는 바뀌지 않습니다'); }
+    catch(e){ bkMsg('bk-files-msg', e.message, true); }
+  }));
+  box.querySelectorAll('[data-bk-restore]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(!await showTypedConfirm(`InfraSight의 모든 자료(장비, 사용자, 설정, 이벤트)를 ${b.dataset.when} 시점으로 되돌립니다.\n그 뒤에 쌓인 자료는 사라집니다. 지금 DB는 먼저 백업해 둡니다.\n\n계속하려면 "복원"을 입력하세요.`, '복원', {title:'백업으로 복원'})) return;
+    bkMsg('bk-files-msg', '복원하는 중입니다. 창을 닫지 마세요…');
+    try{
+      const j = await bkCall('/api/backup/restore', bkJson('POST', {file: b.dataset.bkRestore}));
+      alert('복원했습니다. 화면을 새로 불러옵니다.\n복원 전 DB: backups\\' + j.safetyBackup + (j.warning ? '\n\n주의: ' + j.warning : ''));
+      location.reload();
+    }catch(e){ bkMsg('bk-files-msg', e.message, true); }
+  }));
+}
 function renderUsersSkeleton(){
   const el = $('#view-users');
   el.innerHTML = `
@@ -9216,6 +9381,7 @@ const VIEWS = {
   security: {skeleton:renderSecuritySkeleton, render:renderSecurity, title:'보안', sub:'2단계 인증(2FA)과 API 토큰 관리'},
   channels: {skeleton:renderChannelsSkeleton, render:renderChannels, title:'알림 채널', sub:'이메일·Slack·카카오톡·SMS 알림 채널 설정'},
   publicstatus: {skeleton:renderPublicStatusSkeleton, render:renderPublicStatus, title:'공개 상태 페이지', sub:'외부에 공개할 서비스와 장애/복구 공지 관리'},
+  backup: {skeleton:renderBackupSkeleton, render:renderBackup, title:'백업 / 복원', sub:'DB와 암호 키를 암호화해 다른 디스크에 보관하고 복원 (ADMIN)'},
   users: {skeleton:renderUsersSkeleton, render:renderUsers, title:'사용자 관리', sub:'로그인 계정 및 권한 관리 (ADMIN)'},
 };
 let currentView = 'overview';
@@ -9233,6 +9399,7 @@ function switchView(name){
     if(typeof window.exitRegisterEditMode==='function') window.exitRegisterEditMode();
     if(typeof clearScanResults==='function') clearScanResults();
   }
+  if(name!==currentView) bkEntered = false;     // 백업 화면은 들어올 때마다 새로 그린다(복구 코드도 지움)
   if(name==='register' && currentView!=='register'){
     if(typeof resetNetBulkUi==='function') resetNetBulkUi();
   }
