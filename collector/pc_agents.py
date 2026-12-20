@@ -195,7 +195,7 @@ def ingest_report(pc_row, report, remote_ip, now_ms=None):
     check = report.get('check')
     skew = _num(report.get('_clockSkewMs')) or 0   # 서버 시각 - PC 시각 (server.py가 넣어 줌)
     with _LOCK:
-        _LATEST[pc_id] = {'report': report, 'ts': now_ms, 'ip': ip}
+        _LATEST[pc_id] = {'report': report, 'ts': now_ms, 'ip': ip, 'remote': remote_ip}
         hist_due = now_ms - _LAST_HISTORY.get(pc_id, 0) >= HISTORY_EVERY_SEC * 1000
         if hist_due:
             _LAST_HISTORY[pc_id] = now_ms
@@ -260,6 +260,13 @@ def latest(pc_row):
     except Exception:
         rep = None
     return rep, pc_row.get('last_seen'), pc_row.get('ip')
+
+
+def pcs_at(remote_ip, now_ms=None):
+    """지금 이 주소에서 보고하고 있는 PC들의 id. 서버가 본 접속 주소만 쓴다 -- 보고 안의 IP는 PC가 적어 보낸 값이다."""
+    now_ms = now_ms or int(time.time() * 1000)
+    with _LOCK:
+        return [k for k, v in _LATEST.items() if remote_ip and v.get('remote') == remote_ip and now_ms - v['ts'] <= ONLINE_WINDOW_SEC * 1000]
 
 
 def summary(pc_row, events24h=0, now_ms=None):

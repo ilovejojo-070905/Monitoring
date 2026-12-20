@@ -161,6 +161,15 @@ def on_login_held(username, ip, reasons):
         return False
 
 
+def on_untrusted_device(username, ip, why, blocked):
+    try:
+        return _alert('warn', f'[보안] {_short(username)} 계정이 안전하지 않은 PC({ip or "-"})에서 중요 작업을 '
+                              + ('하려고 해 막았습니다' if blocked else '했습니다') + f' -- {why}', f'device:{username}:{ip}:{blocked}')
+    except Exception as e:
+        _log(e)
+        return False
+
+
 def on_session_moved(username, before, ip, ended):
     try:
         return _alert('warn', f'[보안] {_short(username)} 계정의 로그인 세션이 다른 위치에서 사용됐습니다 ({before or "-"} → {ip or "-"})'

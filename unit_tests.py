@@ -4978,6 +4978,114 @@ def test_login_guard():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# DT. 중요 작업은 안전한 PC에서만 (제로 트러스트 2단계, 2026-12-20): collector/device_trust.py
+# ======================================================================
+def test_device_trust():
+    from collector import device_trust as dt, login_watch, login_guard, pc_agents, pc_security
+    test_dir = tempfile.mkdtemp(prefix='infrasight_dt_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'dt.db')
+    latest, pc_agents._LATEST = pc_agents._LATEST, {}
+    login_watch.reset_dedup()
+    login_guard.reset_memory()
+    pc_security.reset_alert_limiter()
+    try:
+        storage.init_db()
+        storage.create_user('dt_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('dt_op', 'Unittest-Pass-123!', 'OPERATOR')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        now = int(time.time() * 1000)
+        day = lambda n: (datetime_mod.date.today() - datetime_mod.timedelta(days=n)).isoformat()
+
+        def posture(fw=(True, True, True), av=True):
+            return {'av': [{'name': 'Defender', 'enabled': av, 'upToDate': True}], 'defender': {'rtp': av, 'sigAgeDays': 1},
+                    'firewall': [{'name': n, 'enabled': e} for n, e in zip(('Domain', 'Private', 'Public'), fw)], 'lastUpdate': day(3),
+                    'os': {'product': 'Windows 11 Pro', 'build': 99999, 'edition': 'Professional'}}
+        pcs = {}
+
+        def report(name, remote, p=None, claim=None, at=None):
+            if name not in pcs:
+                pcs[name] = storage.enroll_pc_agent('m-' + name, name, None, 'Windows 11', 'tok-' + name)
+            rep = {'hostname': name, 'agentVersion': '1.9.0', 'net': {'ip': claim or remote}}
+            if p is not None:
+                rep['posture'] = p
+            return pc_agents.ingest_report(storage.load_pc_agent(pcs[name]), rep, remote, at or now)
+        report('GOOD', '10.1.0.1', posture())
+        report('WARN', '10.1.0.2', posture(fw=(True, False, False)))
+        report('CRIT', '10.1.0.3', posture(av=False))
+        report('OLDVER', '10.1.0.4')
+        st = lambda ip, **k: dt.evaluate(ip, **k)['state']
+        check('DT1 접속 주소의 PC를 찾아 점검 결과로 판단한다', [st(f'10.1.0.{i}') for i in (1, 2, 3, 4, 9)] == ['good', 'warn', 'crit', 'unknown', 'unknown'],
+              [dt.evaluate(f'10.1.0.{i}') for i in (1, 2, 3, 4, 9)])
+        check('DT2 서버 PC 자신은 언제나 서버 PC', [st(x) for x in ('127.0.0.1', '::1', storage.get_lan_ip())] == ['server'] * 3 and st('') == 'unknown')
+        report('LIAR', '10.1.0.66', posture(), claim='10.1.0.9')
+        check('DT3 다른 PC의 IP라고 적어 보내도 속지 않는다', st('10.1.0.9') == 'unknown' and st('10.1.0.66') == 'good')
+        check('DT4 보고가 끊기거나 점검 결과가 하루 넘으면 모르는 상태', st('10.1.0.1', now_ms=now + 10 * 60000) == 'unknown')
+        report('GOOD', '10.1.0.1', at=now + 25 * 3600000)
+        check('DT5 하루 넘은 점검 결과는 쓰지 않는다', st('10.1.0.1', now_ms=now + 25 * 3600000) == 'unknown')
+        report('GOOD', '10.1.0.1', at=now)
+        report('CRIT2', '10.1.0.1', posture(av=False))
+        check('DT6 한 주소에 여러 PC면 가장 나쁜 쪽으로', st('10.1.0.1') == 'crit')
+        pc_agents.forget(pcs['CRIT2'])
+        t = lambda state, **k: dt.is_trusted({'state': state}, dict(dt.DEFAULTS, **k))
+        check('DT7 기준 선택', t('warn') and not t('warn', level='warn') and not t('crit') and not t('unknown') and t('unknown', unknown='allow')
+              and t('server', level='warn') and not t('crit', unknown='allow'))
+
+        # 실제 작업: 사용자 만들기(중요 작업)와 조회
+        cl = {ip: _zt_client('dt_admin', 'ADMIN', ip) for ip in ('10.1.0.1', '10.1.0.2', '10.1.0.3', '10.1.0.4', '10.1.0.9', '127.0.0.1')}
+        n = [0]
+
+        def make(ip, c=None):
+            n[0] += 1
+            return (c or cl[ip]).post('/api/users', json={'username': f'dt_u{n[0]}', 'password': 'Unittest-Pass-123!', 'role': 'VIEWER'}, headers=hdr)
+        audits = lambda a: [e for e in storage.load_audit_log(limit=300) if e['action'] == a]
+        check('DT8 기본은 막지 않고 알림과 기록만', make('10.1.0.3').status_code == 200 and make('10.1.0.3').status_code == 200
+              and len(audits('UNTRUSTED_DEVICE')) == 1 and make('10.1.0.1').status_code == 200 and len(audits('UNTRUSTED_DEVICE')) == 1)
+        dt.set_settings(dict(dt.DEFAULTS, mode='block'))
+        res = {ip: make(ip).status_code for ip in cl}
+        check('DT9 막기: 안전한 PC·주의·서버 PC는 되고 위험·모르는 PC는 안 된다', res == {'10.1.0.1': 200, '10.1.0.2': 200, '127.0.0.1': 200,
+              '10.1.0.3': 403, '10.1.0.4': 403, '10.1.0.9': 403}, res)
+        r = make('10.1.0.3').get_json()
+        check('DT10 이유와 해결 방법을 알려준다', r.get('deviceBlocked') and 'CRIT' in r['error'] and '백신' in r['error'] and '서버 PC' in r['error'], r)
+        check('DT11 막혀도 조회는 된다', cl['10.1.0.3'].get('/api/users').status_code == 200 and cl['10.1.0.9'].get('/api/state').status_code == 200)
+        nostep = _zt_client('dt_admin', 'ADMIN', '10.1.0.3', stepped_up=False)
+        r = make(None, nostep).get_json()
+        check('DT12 안전하지 않은 PC에는 비밀번호를 묻지도 않는다', r.get('deviceBlocked') and not r.get('stepUp'), r)
+        op = _zt_client('dt_op', 'OPERATOR', '10.1.0.9')
+        check('DT13 운영자에게도 적용된다', op.post('/api/pc-agents/rotate-key', json={}, headers=hdr).status_code == 403)
+
+        check('DT14 막히면 그 PC에 다시 점검을 요청하고, 고치면 바로 풀린다', report('CRIT', '10.1.0.3')['runCheck'] is True
+              and report('CRIT', '10.1.0.3', posture()) and make('10.1.0.3').status_code == 200)
+        report('CRIT', '10.1.0.3', posture(av=False))
+        check('DT15 본인 확인을 통과한 세션이어도 PC가 위험해지면 막힌다', make('10.1.0.3').status_code == 403)
+
+        # 설정
+        pol = {'requireAdminTotp': False, 'adminAllowedNetworks': ''}
+        put = lambda ip, **d: cl[ip].put('/api/security/policy', json={**pol, 'deviceTrust': d}, headers=hdr)
+        check('DT16 막힌 PC에서는 설정도 못 바꾼다(서버 PC에서는 된다)', put('10.1.0.3', mode='off').status_code == 403
+              and put('127.0.0.1', mode='off').status_code == 200 and dt.get_settings()['mode'] == 'off')
+        r = put('10.1.0.2', mode='block', level='warn')
+        check('DT17 저장하면 스스로 막히는 설정은 거부', r.status_code == 400 and '방화벽' in r.get_json()['error'] and dt.get_settings()['mode'] == 'off', r.get_json())
+        check('DT18 잘못된 값 거부, 예전 화면이 저장해도 유지', put('127.0.0.1', mode='x').status_code == 400 and put('127.0.0.1', mode='block').status_code == 200
+              and cl['127.0.0.1'].put('/api/security/policy', json=pol, headers=hdr).status_code == 200 and dt.get_settings()['mode'] == 'block')
+        ss = {s['ip']: s['device'] for s in cl['127.0.0.1'].get('/api/security/logins').get_json()['sessions']}
+        check('DT19 세션 목록에 PC 상태가 보인다', ss['127.0.0.1']['state'] == 'server' and ss['10.1.0.3']['state'] == 'crit' and ss['10.1.0.3']['name'] == 'CRIT'
+              and cl['10.1.0.2'].get('/api/security/policy').get_json()['thisDevice']['state'] == 'warn', ss)
+        conn = storage.get_db()
+        msgs = [x[0] for x in conn.execute("SELECT message FROM incidents WHERE category='SECURITY'")]
+        conn.close()
+        check('DT20 알림과 감사 로그에 남는다', any('막았습니다' in m for m in msgs) and audits('UNTRUSTED_DEVICE_BLOCKED') and audits('DEVICE_TRUST_CHANGED'), msgs)
+    finally:
+        storage.DB_PATH = orig_path
+        pc_agents._LATEST = latest
+        pc_agents._CHECK_REQ.clear()
+        login_watch.reset_dedup()
+        login_guard.reset_memory()
+        pc_security.reset_alert_limiter()
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -5056,6 +5164,7 @@ def main():
         test_backup_vault_server,
         test_backup_vault_new_pc_restore,
         test_login_guard,
+        test_device_trust,
     ):
         try:
             fn()

@@ -49,6 +49,7 @@ from collector import agent_tls
 from collector import pc_security
 from collector import login_watch
 from collector import login_guard
+from collector import device_trust
 from collector import netsec
 from collector import pc_groups
 from collector import pc_correlate
@@ -573,6 +574,9 @@ def require_step_up(fn):
     def wrapper(*args, **kwargs):
         if getattr(g, 'api_token_row', None) is not None:
             return jsonify({'error': '이 작업은 API 토큰으로 할 수 없습니다. 화면에 로그인해서 진행해주세요'}), 403
+        refused = _untrusted_device()
+        if refused:
+            return refused
         now = time.time()
         if session.get('stepup_until', 0) > now:
             return fn(*args, **kwargs)
@@ -615,6 +619,27 @@ def require_step_up(fn):
         storage.write_audit(username, 'STEP_UP_OK', target=request.path, details=method, source_ip=ip)
         return fn(*args, **kwargs)
     return wrapper
+
+
+def _untrusted_device():
+    """중요 작업은 안전한 PC에서만(2026-12-20): 막아야 하면 응답을, 아니면 None. 본인 확인을 방금 통과한
+    세션이어도 매번 본다 -- PC 상태는 그 사이에도 바뀐다."""
+    s = device_trust.get_settings()
+    if s['mode'] == 'off':
+        return None
+    ip = request.remote_addr
+    ev = device_trust.evaluate(ip)
+    if device_trust.is_trusted(ev, s):
+        return None
+    blocked, why, username = s['mode'] == 'block', device_trust.explain(ev), _current_username()
+    if login_watch.on_untrusted_device(username, ip, why, blocked) or blocked:
+        audit('UNTRUSTED_DEVICE_BLOCKED' if blocked else 'UNTRUSTED_DEVICE', target=request.path, details=why)
+    device_trust.request_recheck(ev)
+    if not blocked:
+        return None
+    fix = '문제를 고치고 1~2분 뒤 다시 시도하거나' if ev['pcIds'] else 'PC 에이전트를 설치하거나'
+    return jsonify({'error': f'{why}. 중요 작업은 안전한 PC에서만 할 수 있습니다. {fix}, 서버 PC에서 작업해주세요',
+                    'deviceBlocked': True}), 403
 
 
 def _totp_missing(username):
@@ -1057,6 +1082,7 @@ def api_get_security_policy():
                     'adminsWithoutTotp': storage.list_admins_without_totp(),
                     'operatorsWithoutTotp': storage.list_admins_without_totp('OPERATOR'),
                     'serverTime': datetime.now().strftime('%H:%M'),
+                    'deviceTrust': device_trust.get_settings(), 'thisDevice': device_trust.evaluate(request.remote_addr),
                     'loginAlerts': login_watch.get_settings(), 'stepUpGraceSec': STEP_UP_GRACE_SEC})
 
 
@@ -1069,12 +1095,14 @@ def api_set_security_policy():
     - 허용 IP: 지금 접속 중인 IP가 목록에 없으면 저장 즉시 끊기므로 거부
       (서버 PC 자신=루프백은 항상 허용이라 예외).
     - 접속 허용 시간: 지금이 허용 시간이 아니면 같은 이유로 거부.
+    - 안전한 PC에서만: 지금 이 PC가 막히는 설정이면 같은 이유로 거부.
     보내지 않은 항목(예전 화면)은 지금 값을 그대로 둔다."""
     body = request.get_json(force=True) or {}
     require_totp = bool(body.get('requireAdminTotp'))
     try:
         nets = validation.parse_allowed_networks(body.get('adminAllowedNetworks'))
         login_alerts = login_watch.normalize_settings(body.get('loginAlerts'))
+        device = device_trust.normalize_settings(body.get('deviceTrust'))
         hours = validation.parse_admin_hours(body['adminHours']) if body.get('adminHours') is not None else None
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
@@ -1094,23 +1122,36 @@ def api_set_security_policy():
     if hours and not validation.admin_time_allowed(hours, datetime.now(), ip):
         return jsonify({'error': f"지금({datetime.now().strftime('%H:%M')})이 허용 시간({_hours_text(hours)})이 아니라 "
                                  '저장하면 바로 접속이 끊깁니다. 지금 시각이 들어가게 정해주세요'}), 400
+    if device['mode'] == 'block':
+        ev = device_trust.evaluate(ip)
+        if not device_trust.is_trusted(ev, device):
+            return jsonify({'error': f'{device_trust.explain(ev)}. 저장하면 이 PC에서 중요 작업을 할 수 없게 됩니다. '
+                                     '이 PC부터 고치거나 서버 PC에서 설정해주세요'}), 400
+    device_before = device_trust.get_settings()
     alerts_before = login_watch.get_settings()
     storage.set_security_policy(require_totp, nets, require_op, hours)
     login_watch.set_settings(login_alerts)
+    device_trust.set_settings(device)
+    if device_before != device:
+        audit('DEVICE_TRUST_CHANGED', details=_diff_str(device_before, device, tuple(device)))
     if alerts_before != login_alerts:
         audit('LOGIN_ALERT_SETTINGS_CHANGED', details=_diff_str(alerts_before, login_alerts, tuple(login_alerts)))
     after = storage.get_security_policy()
     flat = lambda p: {k: (', '.join(v) if isinstance(v, list) else
                           ((_hours_text(v) if v['enabled'] else '꺼짐') if isinstance(v, dict) else v)) for k, v in p.items()}
     audit('SECURITY_POLICY_CHANGED', details=_diff_str(flat(before), flat(after), tuple(after)) or '변경 없음')
-    return jsonify({'ok': True, **after, 'loginAlerts': login_alerts})
+    return jsonify({'ok': True, **after, 'loginAlerts': login_alerts, 'deviceTrust': device})
 
 
 @app.get('/api/security/logins')
 @require_role('ADMIN')
 def api_security_logins():
-    return jsonify({'pending': login_guard.list_pending(), 'current': session.get('sid'),
-                    'sessions': login_guard.list_sessions(app.config['PERMANENT_SESSION_LIFETIME'].total_seconds())})
+    sessions = login_guard.list_sessions(app.config['PERMANENT_SESSION_LIFETIME'].total_seconds())
+    devices = {ip: device_trust.evaluate(ip) for ip in {s['ip'] for s in sessions}}
+    for s in sessions:
+        ev = devices[s['ip']]
+        s['device'] = {'state': ev['state'], 'label': device_trust.LABELS[ev['state']], 'name': ev['name'], 'reasons': ev['reasons']}
+    return jsonify({'pending': login_guard.list_pending(), 'current': session.get('sid'), 'sessions': sessions})
 
 
 def _decide_login(rid, approve):
