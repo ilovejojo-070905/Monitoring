@@ -3,7 +3,7 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-20T07:58:38Z",
+    "timestamp": "2026-12-20T08:03:38Z",
     "component": {
       "type": "application",
       "bom-ref": "infrasight",
@@ -167,10 +167,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:pypi/pyasn1@0.6.4",
+      "bom-ref": "pkg:pypi/pyasn1@0.6.5",
       "name": "pyasn1",
-      "version": "0.6.4",
-      "purl": "pkg:pypi/pyasn1@0.6.4"
+      "version": "0.6.5",
+      "purl": "pkg:pypi/pyasn1@0.6.5"
     },
     {
       "type": "library",
