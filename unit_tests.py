@@ -5086,6 +5086,205 @@ def test_device_trust():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# QP. 위험 PC 격리 제안 (제로 트러스트 2단계, 2026-12-20): collector/quarantine_proposals.py
+# ======================================================================
+def test_quarantine_proposals():
+    from collector import netsec, pc_agents, pc_locator, pc_security, login_watch, login_guard, quarantine_proposals as qp, state as st
+    test_dir = tempfile.mkdtemp(prefix='infrasight_qp_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'qp.db')
+    saved = (pc_locator.reverse_name, netsec.server_macs, server.device_control.shutdown_interface, server.device_control.bring_up_interface, storage._dispatch_alert, pc_agents._LATEST)
+    live_backup = dict(st.LIVE)
+    calls, sent, fail = [], [], []
+
+    def shut(row, prof, ifn):
+        if fail:
+            raise server.device_control.DeviceControlError('unittest')
+        calls.append(('shut', row['id'], ifn))
+    netsec.server_macs = lambda: {'aa:bb:cc:00:00:11'}       # PC17 = InfraSight 서버 PC
+    pc_locator.reverse_name = lambda ip: None               # 실제 DNS에 묻지 않게
+    server.device_control.shutdown_interface = shut
+    server.device_control.bring_up_interface = lambda row, prof, ifn: calls.append(('up', row['id'], ifn))
+    storage._dispatch_alert = lambda sev, src, msg, force=False: sent.append(msg)
+    pc_agents._LATEST = {}
+    pc_agents._CHECK_REQ.clear()
+    for m in (login_watch.reset_dedup, login_guard.reset_memory, pc_security.reset_alert_limiter):
+        m()
+    try:
+        storage.init_db()
+        conn = storage.get_db()
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES ('sw1','net','SW-1F','snmp','10.2.0.250',NULL,'{}',0)")
+        conn.commit()
+        conn.close()
+        st.LIVE['sw1'] = {'name': 'SW-1F', 'interfaces': [{'idx': str(i), 'name': f'1/1/{i}'} for i in range(1, 9)]}
+        T0 = int(time.time() * 1000)
+        H, M = 3600000, 60000
+        mac = lambda i: 'aa:bb:cc:00:00:%02x' % i
+        e = lambda m, idx: {'mac': m, 'ifIndex': str(idx), 'ifName': f'1/1/{idx}', 'vlanId': 30}
+        storage.replace_mac_table('sw1', [e(mac(i), i) for i in range(1, 7)])
+        pcs = {}
+
+        def report(i, now, av=None, programs=(), wifi=False):
+            if i not in pcs:
+                pcs[i] = storage.enroll_pc_agent(f'm{i}', f'PC{i}', mac(i), 'Windows 11', f'tok{i}')
+            # 무선 PC는 MAC 표기가 다른 경우까지 함께 확인
+            rep = {'hostname': f'PC{i}', 'agentVersion': '1.9.0', 'net': {'ip': f'10.2.0.{i}', 'mac': mac(i).upper().replace(':', '-') if wifi else mac(i), 'adapter': 'Wi-Fi' if wifi else '이더넷'}}
+            if av is not None:
+                rep['posture'] = {'av': [{'name': 'Defender', 'enabled': av, 'upToDate': True}], 'firewall': [{'name': 'Private', 'enabled': True}],
+                                  'lastUpdate': time.strftime('%Y-%m-%d'), 'programs': list(programs)}
+            return pc_agents.ingest_report(storage.load_pc_agent(pcs[i]), rep, f'10.2.0.{i}', now)
+        items = lambda now=None: {p['label']: p for p in qp.overview(now)['items']}
+
+        # 제안이 만들어지기까지
+        report(1, T0, av=False)
+        report(2, T0, av=True)
+        check('QP1 위험을 발견해도 바로 제안하지 않고 고칠 시간을 준다', qp.tick(T0) == 0 and not items() and qp.overview()['watching'] == 1 and not calls)
+        t = T0 + 59 * M
+        report(1, t)
+        check('QP2 기다리는 시간 안에는 제안하지 않는다', qp.tick(t) == 0 and not items())
+        t = T0 + 61 * M
+        report(1, t)
+        check('QP3 시간이 지나면 먼저 다시 점검을 요청한다(오래된 결과로 제안하지 않음)', qp.tick(t) == 0 and not items() and report(1, t)['runCheck'] is True)
+        report(1, t + M, av=False)
+        check('QP4 다시 점검해도 위험이면 제안한다', qp.tick(t + 2 * M) == 1 and list(items()) == ['PC1'] and items()['PC1']['plan']['ifName'] == '1/1/1'
+              and any('PC1 PC 격리를 제안' in m and '백신' in m for m in sent), (items(), sent))
+        check('QP5 제안만으로는 포트를 끄지 않고, 같은 PC를 두 번 제안하지 않는다', not calls and qp.tick(t + 7 * M) == 0 and len(items()) == 1
+              and sum('제안합니다' in m for m in sent) == 1)
+        report(1, t + 8 * M, av=True)
+        qp.tick(t + 9 * M)
+        check('QP6 고치면 제안이 저절로 사라진다', not items() and qp.overview()['history'][0]['status'] == 'resolved'
+              and not storage.has_open_incident('pc:' + pcs[1], qp.EVENT_TYPE))
+        report(3, T0, av=False)
+        qp.tick(T0)
+        report(17, T0, av=False)
+        qp.tick(T0)
+        check('QP7a InfraSight 서버 PC 자신은 제안하지 않는다', qp.overview()['watching'] == 1, qp.overview()['watching'])
+        check('QP7 꺼진 PC는 제안하지 않는다', qp.tick(T0 + 5 * H) == 0 and not items())
+        report(3, int(time.time() * 1000), av=True)     # 아래부터는 실제 시각을 쓰므로 PC3이 섞이지 않게
+
+        # 화면에서 승인
+        def propose(*ids, **k):
+            for i in ids:
+                report(i, now_ms := int(time.time() * 1000), av=False, **k)
+            conn = storage.get_db()
+            qp.tick(now_ms)
+            conn.execute("UPDATE quarantine_proposals SET since=since-? WHERE status='watching'", (2 * H,))
+            conn.commit()
+            conn.close()
+            n = qp.tick(now_ms)
+            return {p['label']: p for p in qp.overview()['items']}, n
+        conn = storage.get_db()
+        conn.execute('DELETE FROM quarantine_proposals')
+        conn.commit()
+        conn.close()
+        for u, r in (('qp_admin', 'ADMIN'), ('qp_op', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        lan = storage.get_lan_ip()
+        a, op = _zt_client('qp_admin', 'ADMIN', lan), _zt_client('qp_op', 'OPERATOR', lan)
+        nostep = _zt_client('qp_admin', 'ADMIN', lan, stepped_up=False)
+        post = lambda c, pid, act, **b: c.post(f'/api/netsec/proposals/{pid}/{act}', json=b, headers=hdr)
+        it, n = propose(1)
+        pid = it['PC1']['id']
+        plan = post(a, pid, 'preview').get_json()
+        ok = {'deviceId': plan['deviceId'], 'ifName': plan['ifName'], 'otherMacs': plan['otherMacs']}
+        check('QP8 운영자는 볼 수만 있고, 승인은 본인 확인 후에만', n == 1 and op.get('/api/netsec/proposals').status_code == 200
+              and post(op, pid, 'approve', **ok).status_code == 403 and post(op, pid, 'dismiss', period='1d').status_code == 403
+              and post(nostep, pid, 'approve', **ok).get_json().get('stepUp') and not calls)
+        check('QP9 관리자에게만 제안 수를 알린다', a.get('/api/state').get_json()['quarantineProposals'] == 1 and 'quarantineProposals' not in op.get('/api/state').get_json())
+        r1 = post(a, pid, 'approve', **dict(ok, ifName='1/1/9'))
+        storage.replace_mac_table('sw1', [e(mac(i), i) for i in range(1, 7)] + [e('aa:bb:cc:00:00:99', 1)])
+        r2 = post(a, pid, 'approve', **ok)
+        check('QP10 확인한 뒤 포트나 같은 포트의 기기가 바뀌면 끄지 않는다', r1.status_code == 409 and r2.status_code == 409 and not calls and len(items()) == 1, (r1.get_json(), r2.get_json()))
+        storage.replace_mac_table('sw1', [e(mac(i), i) for i in range(1, 7)])
+        fail.append(1)
+        r = post(a, pid, 'approve', **ok)
+        fail.clear()
+        check('QP11 포트를 못 끄면 제안이 그대로 남는다', r.status_code == 400 and items()['PC1']['status'] == 'open' and not storage.quarantine_active_for(mac=mac(1)))
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            clients = [_zt_client('qp_admin', 'ADMIN', lan) for _ in range(4)]
+            codes = sorted(f.result().status_code for f in [ex.submit(post, c, pid, 'approve', **ok) for c in clients])
+        q = storage.quarantine_active_for(mac=mac(1))
+        check('QP12 승인하면 포트를 한 번만 끄고 격리로 기록한다', codes == [200, 404, 404, 404] and calls == [('shut', 'sw1', '1/1/1')] and q and '백신' in q['reason']
+              and not items() and qp.overview()['history'][0]['status'] == 'approved', (codes, calls, q))
+        check('QP13 격리 중인 PC는 다시 제안하지 않는다', propose(1)[1] == 0 and not items())
+        r = a.post(f"/api/netsec/quarantine/{q['id']}/release", json={'approve': True}, headers=hdr)
+        check('QP14 해제는 기존 격리와 같다', r.status_code == 200 and calls[-1] == ('up', 'sw1', '1/1/1'))
+        qp.tick()
+        w0 = qp.overview()['watching']
+        report(1, int(time.time() * 1000) + 1000, av=False)
+        qp.tick(int(time.time() * 1000) + 1000)
+        check('QP14a 해제 직후에는 옛 점검 결과로 다시 제안하지 않고, 새로 점검해도 위험이면 지켜본다', (w0, qp.overview()['watching']) == (0, 1), w0)
+        report(1, int(time.time() * 1000) + 2000, av=True)
+
+        it, _ = propose(2)
+        report(2, int(time.time() * 1000), av=True)
+        r = post(a, it['PC2']['id'], 'approve', deviceId='sw1', ifName='1/1/2', otherMacs=[])
+        check('QP15 승인하는 순간 이미 고쳐졌으면 격리하지 않는다', r.status_code == 409 and '해결' in r.get_json()['error'] and len(calls) == 2, r.get_json())
+
+        # 보류
+        it, _ = propose(4)
+        pid = it['PC4']['id']
+        check('QP16 보류하면 같은 이유로는 다시 제안하지 않는다', post(a, pid, 'dismiss', period='x').status_code == 400 and post(a, pid, 'dismiss', period='7d').status_code == 200
+              and post(a, pid, 'dismiss', period='7d').status_code == 404 and propose(4)[1] == 0 and 'PC4' not in items())
+        pol = dict(pc_security.DEFAULT_POLICY, forbiddenPrograms=['uTorrent'])
+        pc_security.set_policy(pol)
+        check('QP17 다른 위험이 새로 생기면 다시 제안한다', 'PC4' in propose(4, programs=['uTorrent 3.6'])[0])
+        pc_security.set_policy(pc_security.DEFAULT_POLICY)
+        qp.tick()
+        check('QP18 보류 취소', 'PC4' not in items() and post(a, pid, 'undo-dismiss').status_code == 200 and post(a, pid, 'undo-dismiss').status_code == 404
+              and 'PC4' in propose(4)[0])
+        late = int(time.time() * 1000) + 8 * 24 * H
+        check('QP19 보류 기간이 끝나면 다시 지켜본다', qp.dismiss(items()['PC4']['id'], 'x', '7d') and (report(4, late, av=False), qp.tick(late)) and qp.overview(late)['watching'] >= 1)
+
+        # 격리하면 안 되는 경우
+        it, _ = propose(5, wifi=True)
+        r = post(a, it['PC5']['id'], 'approve', deviceId='sw1', ifName='1/1/5', otherMacs=[])
+        check('QP20 무선 PC는 무선AP 포트를 끄지 않도록 막고 이유를 보여준다', it['PC5']['plan'] is None and '무선' in it['PC5']['planError'] and r.status_code == 400 and len(calls) == 2, it['PC5'])
+        it, _ = propose(6)
+        self6 = _zt_client('qp_admin', 'ADMIN', '10.2.0.6')
+        r = self6.post('/api/netsec/quarantine/preview', json={'pcId': pcs[6]}, headers=hdr)
+        check('QP21 지금 쓰고 있는 PC는 격리할 수 없다', post(self6, it['PC6']['id'], 'preview').status_code == 400 and '지금 이 화면' in r.get_json()['error'], r.get_json())
+        conn = storage.get_db()
+        conn.execute("UPDATE quarantine_proposals SET status='approving', decided_at=? WHERE id=?", (int(time.time() * 1000) - 6 * M, it['PC6']['id']))
+        conn.commit()
+        conn.close()
+        qp.tick()
+        check('QP22 승인 처리 도중 서버가 꺼져도 제안이 사라지지 않는다', items()['PC6']['status'] == 'open')
+        storage.delete_pc_agent(pcs[6])
+        pc_agents.forget(pcs[6])
+        qp.tick()
+        check('QP23 삭제된 PC의 제안은 정리된다', 'PC6' not in items())
+
+        # 한꺼번에 많이
+        sent.clear()
+        storage.replace_mac_table('sw1', [e(mac(20 + i), 1 + i % 8) for i in range(8)])
+        _, n = propose(*range(20, 28))
+        msgs = [m for m in sent if '격리' in m]
+        check('QP24 여러 대가 한꺼번에 위험해지면 알림을 묶는다', n == 8 and len(msgs) == 4 and any('8건' in m for m in msgs), (n, msgs))
+
+        # 설정
+        put = lambda c, **b: c.put('/api/netsec/proposals/settings', json=b, headers=hdr)
+        check('QP25 설정 검증', put(op, enabled=False).status_code == 403 and put(a, graceHours=3).status_code == 400 and put(a, kinds=['x']).status_code == 400
+              and put(a, enabled=True, kinds=[]).status_code == 400 and put(a, kinds=['fw']).status_code == 200)
+        qp.tick()
+        check('QP26 고르지 않은 위험은 제안하지 않는다', not items())
+        check('QP27 끄면 제안도 사라진다', put(a, kinds=['av', 'fw'], graceHours=0).status_code == 200 and qp.tick() >= 1 and items() and put(a, enabled=False).status_code == 200
+              and qp.tick() == 0 and not items())
+        acts = {x['action'] for x in storage.load_audit_log(limit=300)}
+        check('QP28 감사 로그에 남는다', {'QUARANTINE', 'QUARANTINE_FAILED', 'QUARANTINE_PROPOSAL_DISMISSED', 'QUARANTINE_PROPOSAL_SETTINGS'} <= acts, acts)
+    finally:
+        (pc_locator.reverse_name, netsec.server_macs, server.device_control.shutdown_interface, server.device_control.bring_up_interface, storage._dispatch_alert, pc_agents._LATEST) = saved
+        pc_agents._CHECK_REQ.clear()
+        st.LIVE.clear()
+        st.LIVE.update(live_backup)
+        storage.DB_PATH = orig_path
+        for m in (login_watch.reset_dedup, login_guard.reset_memory, pc_security.reset_alert_limiter):
+            m()
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -5165,6 +5364,7 @@ def main():
         test_backup_vault_new_pc_restore,
         test_login_guard,
         test_device_trust,
+        test_quarantine_proposals,
     ):
         try:
             fn()

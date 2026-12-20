@@ -1575,6 +1575,7 @@ async function syncState(){
     }));
     if(j.serverInfo) SERVER_INFO = j.serverInfo;
     PENDING_LOGINS = j.pendingLogins || 0;
+    QUARANTINE_PROPOSALS = j.quarantineProposals || 0;
     DEVICE_LLDP_LINKS = j.deviceLinks || [];
     rebuildTopology();
     notifyNewIncidents(INCIDENTS);
@@ -6435,6 +6436,12 @@ function renderNetSecSkeleton(){
       <div id="netsec-learn" style="margin-top:10px;font-size:12px"></div>
     </div>
     <div class="card">
+      <div class="card-head"><div><h3>격리 제안</h3><span class="sub">PC 보안 점검이 "위험"인 채로 해결되지 않는 PC를 찾아 격리를 제안합니다. 관리자가 승인하기 전에는 포트를 끄지 않습니다.</span></div></div>
+      <div id="netsec-prop-msg" style="font-size:12px"></div>
+      <div id="netsec-prop"><div class="empty-note">불러오는 중…</div></div>
+      <div id="netsec-prop-settings"></div>
+    </div>
+    <div class="card">
       <div class="card-head"><div><h3>격리</h3><span class="sub">격리하면 그 기기가 꽂힌 스위치 포트를 끕니다(장비 화면의 포트 차단과 같음, 장비에 SSH 계정 필요). 다른 기기도 같이 끊기는 포트(업링크·허브·무선AP 아래)는 격리할 수 없습니다.</span></div></div>
       <div id="netsec-quarantine"><div class="empty-note">불러오는 중…</div></div>
     </div>
@@ -6465,15 +6472,16 @@ function renderNetSecSkeleton(){
   $('#netsec-search').addEventListener('input', e=>{ netSecSearch = e.target.value.trim().toLowerCase(); renderNetSecList(); });
 }
 async function renderNetSec(force){
-  if(!force && Date.now() - netSecLoadedAt < 30000) return;
-  netSecLoadedAt = Date.now();
-  const [r1, r2, r3] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp')]);
+  if(!force && Date.now() - netSecLoadedAt < 30000 && qpSeenCount === QUARANTINE_PROPOSALS) return;
+  netSecLoadedAt = Date.now(); qpSeenCount = QUARANTINE_PROPOSALS;
+  const [r1, r2, r3, r4] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp'), apiFetch('/api/netsec/proposals')]);
+  if(r4.ok) renderQuarantineProposals(await r4.json());
   if(!r1.ok){ $('#netsec-list').innerHTML = '<div class="empty-note">불러오기 실패</div>'; netSecLoadedAt = 0; return; }
   NETSEC = await r1.json();
   NETSEC_Q = r2.ok ? ((await r2.json()).items||[]) : [];
   NETSEC_SNMP = r3.ok ? await r3.json() : null;
   const c = NETSEC.counts || {}, sc = (NETSEC_SNMP && NETSEC_SNMP.counts) || {};
-  const nav = $('#nav-count-netsec'); if(nav) nav.textContent = (c.new||0) + (c.quarantined||0) || '0';
+  netSecNavCount = (c.new||0) + (c.quarantined||0); refreshNetSecNav();
   const kpi = (label, val, color) => `<div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2)">
       <div style="font-size:11.5px;color:var(--text-dim)">${label}</div><div style="font-size:24px;font-weight:700;color:${color}">${val||0}</div></div>`;
   $('#netsec-kpis').innerHTML = kpi('미등록 기기', c.new, 'var(--warn)') + kpi('격리 중', c.quarantined, 'var(--crit)') +
@@ -6486,6 +6494,61 @@ async function renderNetSec(force){
   renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp();
   const card = $('#netsec-settings-card');
   if(CURRENT_ROLE==='ADMIN'){ card.style.display = ''; if(force || !card.dataset.rendered){ renderNetSecSettings(); card.dataset.rendered = '1'; } }
+}
+/* 위험 PC 격리 제안 (collector/quarantine_proposals.py, 2026-12-20) */
+let QUARANTINE_PROPOSALS = 0, qpSeenCount = 0, netSecNavCount = null;
+function refreshNetSecNav(){
+  const nav = $('#nav-count-netsec'); if(!nav) return;
+  if(netSecNavCount === null && !QUARANTINE_PROPOSALS) return;      // 아직 모름("-") 그대로
+  nav.textContent = (netSecNavCount || 0) + QUARANTINE_PROPOSALS;
+}
+function renderQuarantineProposals(d){
+  const admin = CURRENT_ROLE==='ADMIN', el = $('#netsec-prop');
+  const st = {approved:'<span class="pill crit">격리함</span>', dismissed:'<span class="pill neutral">보류</span>', resolved:'<span class="pill good">해결됨</span>'};
+  el.innerHTML = (d.items.length ? d.items.map(p=>`<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px 14px;margin-bottom:10px;border:1px solid var(--crit);border-radius:8px;background:var(--crit-soft)">
+      <div style="flex:1;min-width:220px;font-size:12.5px;line-height:1.6"><b style="font-size:14px">${escapeHtml(p.label)}</b> <span class="mono">${escapeHtml(p.ip||'-')}</span>${p.user?' · 사용자 '+escapeHtml(p.user):''}${p.online?'':' · <span style="color:var(--text-dim)">지금은 보고 없음</span>'}<br>
+        위험: <b>${p.reasons.map(escapeHtml).join(', ')}</b> <span style="color:var(--text-dim)">(${fmtWhen(p.since)}부터)</span><br>
+        ${p.plan ? `끄게 될 포트: <b>${escapeHtml(p.plan.deviceName)} <span class="mono">${escapeHtml(p.plan.ifName)}</span></b>${p.plan.otherMacs.length?` · 같은 포트의 다른 기기 ${p.plan.otherMacs.length}대도 끊깁니다`:''}`
+          : `<span style="color:var(--warn)">포트로 격리할 수 없음:</span> ${escapeHtml(p.planError||'연결 위치를 확인하는 중입니다')}`}</div>
+      ${admin?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button type="button" class="btn primary" data-qp-approve="${p.id}" ${p.plan && p.status==='open'?'':'disabled'}>승인(포트 차단)</button>
+        <select data-qp-period="${p.id}" style="font-size:12px"><option value="1d">하루</option><option value="7d" selected>7일</option><option value="forever">계속</option></select>
+        <button type="button" class="btn" data-qp-dismiss="${p.id}">보류</button></div>`:''}</div>`).join('')
+    : `<div class="empty-note">지금 격리를 제안할 PC가 없습니다.${d.watching?` (위험한 PC ${d.watching}대를 지켜보는 중)`:''}</div>`)
+    + (d.history.length ? `<details style="font-size:12px;margin-top:4px"><summary style="cursor:pointer;color:var(--text-dim)">지난 제안 ${d.history.length}건</summary>
+      <div class="table-wrap" style="margin-top:6px"><table class="data"><thead><tr><th>결과</th><th>PC</th><th>위험</th><th>처리</th><th></th></tr></thead><tbody>${d.history.map(h=>`
+        <tr><td>${st[h.status]||''}</td><td><b>${escapeHtml(h.label)}</b></td><td>${h.reasons.map(escapeHtml).join(', ')}</td><td style="font-size:11px">${escapeHtml(h.by||'자동')} · ${fmtWhen(h.decidedAt)}</td>
+        <td style="font-size:11px;white-space:nowrap">${h.snoozing?`${h.snoozeUntil?fmtWhen(h.snoozeUntil)+'까지':'계속'} 보류${admin?` <button type="button" class="btn" style="padding:2px 8px;font-size:11px" data-qp-undo="${h.id}">보류 취소</button>`:''}`:''}</td></tr>`).join('')}</tbody></table></div></details>` : '');
+  const say = (ok, t)=>{ const m = $('#netsec-prop-msg'); m.style.color = ok ? 'var(--good)' : 'var(--crit)'; m.textContent = t; m.style.marginBottom = '8px'; };
+  const send = (path, body, method)=> apiFetch('/api/netsec/proposals/' + path, {method: method||'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{})})
+    .then(async r=>{ const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error || '처리 실패'); return j; });
+  const act = async (btn, fn)=>{ btn.disabled = true; try{ const t = await fn(); if(t) say(true, t); }catch(e){ say(false, e.message); } btn.disabled = false; renderNetSec(true); };
+  el.querySelectorAll('[data-qp-approve]').forEach(b=>b.addEventListener('click', ()=>act(b, async ()=>{
+    const p = d.items.find(x=>x.id == b.dataset.qpApprove), plan = await send(p.id + '/preview');
+    const others = plan.otherMacs.length ? `\n\n※ 이 포트에 같이 연결된 다른 기기 ${plan.otherMacs.length}대도 끊깁니다:\n${plan.otherMacs.join(', ')}` : '';
+    if(!await showConfirm(`${p.label} PC를 네트워크에서 끊을까요?\n\n위험: ${p.reasons.join(', ')}\n끄는 포트: ${plan.deviceName} ${plan.ifName}${plan.vlan?' (VLAN '+plan.vlan+')':''}${others}\n\n사용자가 하던 작업이 바로 끊깁니다. 문제를 고친 뒤 아래 "격리"의 [해제]로 다시 연결합니다.`, {title:'격리 승인', okText:'포트 차단'})) return;
+    const j = await send(p.id + '/approve', {deviceId: plan.deviceId, ifName: plan.ifName, otherMacs: plan.otherMacs});
+    return `${p.label} PC를 격리했습니다: ${j.deviceName} ${j.ifName} 포트를 껐습니다.`;
+  })));
+  el.querySelectorAll('[data-qp-dismiss]').forEach(b=>b.addEventListener('click', ()=>act(b, async ()=>{
+    await send(b.dataset.qpDismiss + '/dismiss', {period: el.querySelector(`[data-qp-period="${b.dataset.qpDismiss}"]`).value}); return '보류했습니다. 다른 위험이 새로 생기면 다시 제안합니다.'; })));
+  el.querySelectorAll('[data-qp-undo]').forEach(b=>b.addEventListener('click', ()=>act(b, async ()=>{ await send(b.dataset.qpUndo + '/undo-dismiss'); return '보류를 취소했습니다. 위험이 계속되면 다시 제안합니다.'; })));
+  const box = $('#netsec-prop-settings');
+  if(!admin || box.dataset.rendered) return;       // 고르는 중에 다시 그려 지우지 않게 한 번만
+  box.dataset.rendered = '1';
+  const s = d.settings;
+  box.innerHTML = `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+    <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="qp-on" ${s.enabled?'checked':''}> <b>격리 제안 사용</b></label>
+    <label>고칠 시간 <select id="qp-grace">${[[0,'바로 제안'],[1,'1시간'],[4,'4시간'],[24,'24시간']].map(([v,t])=>`<option value="${v}" ${v===s.graceHours?'selected':''}>${t}</option>`).join('')}</select></label>
+    ${Object.entries(d.kinds).map(([k,t])=>`<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-qp-kind="${k}" ${s.kinds.includes(k)?'checked':''}> ${escapeHtml(t)}</label>`).join('')}
+    <button type="button" class="btn" id="qp-save">저장</button><span id="qp-save-msg" style="font-size:11.5px"></span></div>`;
+  $('#qp-save').addEventListener('click', async ()=>{
+    const m = $('#qp-save-msg');
+    try{
+      await send('settings', {enabled: $('#qp-on').checked, graceHours: parseInt($('#qp-grace').value), kinds: $$('#netsec-prop-settings [data-qp-kind]').filter(x=>x.checked).map(x=>x.dataset.qpKind)}, 'PUT');
+      m.style.color = 'var(--good)'; m.textContent = '저장했습니다. 5분 안에 반영됩니다';
+    }catch(e){ m.style.color = 'var(--crit)'; m.textContent = e.message; }
+  });
 }
 function renderNetSecQuarantine(){
   const el = $('#netsec-quarantine');
@@ -9480,6 +9543,7 @@ function refreshBadges(){
   $('#nav-count-net').textContent = NETS.length;
   $('#nav-count-fac').textContent = FACS.length;
   $('#nav-count-inc').textContent = INCIDENTS.filter(i=>i.status==='open').length;
+  refreshNetSecNav();
   $('#nav-count-logins').textContent = PENDING_LOGINS;
   $('#nav-count-logins').style.display = PENDING_LOGINS ? '' : 'none';
   $('#foot-total').textContent = all.length + '대';

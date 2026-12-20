@@ -286,8 +286,16 @@ class QuarantineError(Exception):
     pass
 
 
-def quarantine_plan(target_mac):
-    """격리하면 어느 스위치의 어느 포트가 꺼지는지, 같이 끊기는 기기는 없는지 미리 계산한다."""
+def _is_wireless(report):
+    """PC 에이전트 보고가 무선으로 연결됐다고 하는지. 무선 상세(wifi)는 못 읽을 때가 있어 어댑터 이름도 본다."""
+    net = (report or {}).get('net') or {}
+    name = str(net.get('adapter') or '').lower()
+    return bool(net.get('wifi')) or any(w in name for w in ('wi-fi', 'wifi', 'wlan', 'wireless', '무선'))
+
+
+def quarantine_plan(target_mac, requester_ip=None):
+    """격리하면 어느 스위치의 어느 포트가 꺼지는지, 같이 끊기는 기기는 없는지 미리 계산한다.
+    requester_ip: 격리를 누른 관리자의 위치 -- 자기 PC를 끊어 스스로 해제할 수 없게 되는 것을 막는다."""
     from collector import pc_locator
     mac = _norm(target_mac)
     if not mac:
@@ -296,6 +304,15 @@ def quarantine_plan(target_mac):
         raise QuarantineError('이미 격리 중인 기기입니다')
     if mac in server_macs():
         raise QuarantineError('InfraSight 서버 자신은 격리할 수 없습니다')
+    from collector import pc_agents
+    pc = pc_agents.find_pc(mac=mac)
+    if pc:
+        report, _, pc_ip = pc_agents.latest(pc)
+        if requester_ip and (pc_ip == requester_ip or pc['id'] in pc_agents.pcs_at(requester_ip)):
+            raise QuarantineError('지금 이 화면을 쓰고 있는 PC입니다. 격리하면 해제할 수 없게 되므로 다른 PC나 서버 PC에서 해주세요')
+        if _is_wireless(report):
+            raise QuarantineError('무선(Wi-Fi)으로 연결된 PC입니다. 스위치 포트를 끄면 무선AP가 꺼져 다른 사용자도 모두 끊기므로 포트로는 격리할 수 없습니다. '
+                                  '사용자에게 연락하거나 무선AP에서 이 기기를 차단해주세요')
     res = pc_locator.locate(mac, do_ping=False)
     access, sw = res.get('access'), res.get('switch')
     if not access or not sw:
@@ -318,12 +335,6 @@ def quarantine_plan(target_mac):
         raise QuarantineError('이 포트에 등록된 네트워크 장비도 연결돼 있어 끌 수 없습니다')
     if storage.quarantine_active_for(device_id=sw['id'], if_name=if_name):
         raise QuarantineError('이 포트는 이미 다른 격리로 꺼져 있습니다')
-    pc = None
-    try:
-        from collector import pc_agents
-        pc = pc_agents.find_pc(mac=mac)
-    except Exception:
-        pass
     return {'mac': mac, 'ip': res.get('ip'), 'hostname': (pc or {}).get('hostname') or res.get('hostname'),
             'deviceId': sw['id'], 'deviceName': sw['name'], 'ifIndex': access.get('ifIndex'), 'ifName': if_name,
             'vlan': access.get('vlan'), 'otherMacs': others}

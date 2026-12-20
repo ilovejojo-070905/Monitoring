@@ -760,6 +760,25 @@ def init_db():
         released_by TEXT,
         released_at INTEGER
     )''')
+    # 위험 PC 격리 제안 (collector/quarantine_proposals.py, 2026-12-20)
+    conn.execute('''CREATE TABLE IF NOT EXISTS quarantine_proposals(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pc_id TEXT NOT NULL,
+        mac TEXT,
+        label TEXT,
+        keys TEXT NOT NULL,
+        reasons TEXT NOT NULL,
+        status TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        created_at INTEGER,
+        plan TEXT,
+        plan_error TEXT,
+        plan_at INTEGER,
+        decided_by TEXT,
+        decided_at INTEGER,
+        snooze_until INTEGER,
+        quarantine_id INTEGER
+    )''')
     # ARP(IP <-> MAC) -- 사용자 요청("일반 사용자 PC가 네트워크가 느려지고 안
     # 되는 원인을 찾을 수 있게", 1단계): 스위치 MAC 테이블은 MAC만 알아서, 사용자가
     # 아는 PC의 IP로 찾으려면 L3 장비(게이트웨이/코어)의 ARP가 필요하다. MAC

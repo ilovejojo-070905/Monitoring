@@ -235,6 +235,16 @@ def _run_audit_chain_job():
         health.record_tick_error('scheduler', f"audit_chain: {e}")
 
 
+def _run_quarantine_proposals_tick():
+    """위험 PC 격리 제안 -- 제안만 만든다. 포트를 끄는 것은 관리자가 승인할 때뿐이다."""
+    from collector import quarantine_proposals
+    try:
+        quarantine_proposals.tick()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"quarantine_proposals: {e}")
+
+
 def _run_backup_vault_tick():
     """암호화 백업 -- 실패 기록과 알림은 backup_vault가 한다."""
     import backup_vault
@@ -337,6 +347,8 @@ def start():
     # storage once a minute -- this scheduler's thread pool, not a new one,
     # same reasoning as every other periodic job here.
     _scheduler.add_job(_run_audit_chain_job, 'interval', minutes=60, id='audit_chain', replace_existing=True,
+                       max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_quarantine_proposals_tick, 'interval', minutes=5, id='quarantine_proposals', replace_existing=True,
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_run_backup_vault_tick, 'interval', minutes=30, id='backup_vault', replace_existing=True,
                        max_instances=1, coalesce=True)

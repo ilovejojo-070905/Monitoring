@@ -302,8 +302,9 @@ def find_pc(ip=None, mac=None, hostname=None):
     for r in rows:
         if ip and (mem_ip.get(r['id']) or r.get('ip')) == ip:
             return r
+    plain = lambda m: (m or '').replace('-', '').replace(':', '').replace('.', '').lower()
     for r in rows:
-        if mac and (r.get('mac') or '').lower() == mac.lower():
+        if mac and plain(r.get('mac')) == plain(mac):      # 'AA-BB-..'로 보고해도 찾게
             return r
     for r in rows:
         if hostname and (r.get('hostname') or '').lower() == hostname.lower():

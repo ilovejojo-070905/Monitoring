@@ -51,6 +51,7 @@ from collector import login_watch
 from collector import login_guard
 from collector import device_trust
 from collector import netsec
+from collector import quarantine_proposals
 from collector import pc_groups
 from collector import pc_correlate
 from collector import report_clock
@@ -1382,6 +1383,7 @@ def api_state():
     out['serverInfo'] = {'lanIp': storage.get_lan_ip(), 'port': PORT}
     if session.get('role') == 'ADMIN':
         out['pendingLogins'] = login_guard.pending_count()
+        out['quarantineProposals'] = quarantine_proposals.open_count()
     # Phase 7 LLDP groundwork (collector/lldp.py) has been populating this
     # table every 300s for any registered 'net' device all along; this is the
     # first thing that actually reads it back out, for the topology map to
@@ -3886,7 +3888,7 @@ def api_netsec_quarantine_list():
 def api_netsec_quarantine_preview():
     body = request.get_json(force=True) or {}
     try:
-        plan = netsec.quarantine_plan(_quarantine_target_mac(body))
+        plan = netsec.quarantine_plan(_quarantine_target_mac(body), request.remote_addr)
     except netsec.QuarantineError as e:
         return jsonify({'error': str(e)}), 400
     return jsonify(plan)
@@ -3900,22 +3902,121 @@ def api_netsec_quarantine():
     body = request.get_json(force=True) or {}
     reason = str(body.get('reason') or '').strip()[:200]
     try:
-        plan = netsec.quarantine_plan(_quarantine_target_mac(body))
+        plan = netsec.quarantine_plan(_quarantine_target_mac(body), request.remote_addr)
     except netsec.QuarantineError as e:
         return jsonify({'error': str(e)}), 400
+    qid, error = _shut_for_quarantine(plan, reason)
+    if error:
+        return error
+    return jsonify({'ok': True, 'id': qid, **plan})
+
+
+def _shut_for_quarantine(plan, reason):
+    """계획된 포트를 끄고 격리로 기록한다 -> (격리 번호, 오류 응답). 직접 격리와 제안 승인이 같이 쓴다."""
     device_row = storage.load_device(plan['deviceId'])
     if not device_row:
-        return jsonify({'error': '스위치를 찾지 못했습니다'}), 404
+        return None, (jsonify({'error': '스위치를 찾지 못했습니다'}), 404)
     try:
         device_control.shutdown_interface(device_row, _control_profile_name(device_row), plan['ifName'])
     except device_control.DeviceControlError as e:
         audit('QUARANTINE_FAILED', target=plan['mac'], details=f"{plan['deviceName']} {plan['ifName']}: {e}")
-        return jsonify({'error': f'포트를 끄지 못했습니다: {e}'}), 400
+        return None, (jsonify({'error': f'포트를 끄지 못했습니다: {e}'}), 400)
     _patch_interface_admin_status(plan['deviceId'], plan['ifName'], admin_up=False)
     _force_extended_repoll(plan['deviceId'])
     qid = netsec.record_quarantine(plan, reason, _current_username())
     audit('QUARANTINE', target=plan['mac'], details=f"{plan['deviceName']} {plan['ifName']}" + (f' / {reason}' if reason else ''))
-    return jsonify({'ok': True, 'id': qid, **plan})
+    return qid, None
+
+
+# ---- 위험 PC 격리 제안 (제로 트러스트 2단계, 2026-12-20) ----
+@app.get('/api/netsec/proposals')
+@require_role('VIEWER')
+def api_quarantine_proposals():
+    return jsonify(quarantine_proposals.overview())
+
+
+@app.put('/api/netsec/proposals/settings')
+@require_role('ADMIN')
+@require_step_up
+def api_quarantine_proposal_settings():
+    before = quarantine_proposals.get_settings()
+    try:
+        after = quarantine_proposals.normalize_settings(request.get_json(force=True))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    quarantine_proposals.set_settings(after)
+    flat = lambda s: {**s, 'kinds': ', '.join(s['kinds'])}
+    audit('QUARANTINE_PROPOSAL_SETTINGS', details=_diff_str(flat(before), flat(after), tuple(after)) or '변경 없음')
+    return jsonify({'ok': True, 'settings': after})
+
+
+@app.post('/api/netsec/proposals/<int:pid>/preview')
+@require_role('ADMIN')
+def api_quarantine_proposal_preview(pid):
+    p = quarantine_proposals.get(pid)
+    if not p or p['status'] != 'open':
+        return jsonify({'error': '이미 처리된 제안입니다'}), 404
+    try:
+        return jsonify(netsec.quarantine_plan(p['mac'], request.remote_addr))
+    except netsec.QuarantineError as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@app.post('/api/netsec/proposals/<int:pid>/approve')
+@require_role('ADMIN')
+@require_step_up
+def api_quarantine_proposal_approve(pid):
+    """body: 관리자가 확인한 계획 {deviceId, ifName, otherMacs}. 그 사이 PC가 다른 포트로 옮겨 갔거나 같은 포트에
+    기기가 늘었으면 끄지 않고 다시 확인하게 한다."""
+    body = request.get_json(force=True) or {}
+    me = _current_username()
+    if not quarantine_proposals.claim(pid, me):
+        return jsonify({'error': '이미 처리된 제안입니다'}), 404
+    p, done = quarantine_proposals.get(pid), False
+    try:
+        if not quarantine_proposals.current_dangers(p['pc_id']):
+            quarantine_proposals.resolved(p)
+            done = True
+            return jsonify({'error': '그 사이 위험이 해결되어 격리하지 않았습니다'}), 409
+        try:
+            plan = netsec.quarantine_plan(p['mac'], request.remote_addr)
+        except netsec.QuarantineError as e:
+            return jsonify({'error': str(e)}), 400
+        if (plan['deviceId'], plan['ifName']) != (body.get('deviceId'), body.get('ifName')) or set(plan['otherMacs']) - set(body.get('otherMacs') or []):
+            return jsonify({'error': '확인하신 뒤에 이 PC의 연결 위치나 같은 포트의 기기가 바뀌었습니다. 다시 확인해주세요'}), 409
+        qid, error = _shut_for_quarantine(plan, '격리 제안 승인: ' + ', '.join(json.loads(p['reasons']))[:180])
+        if error:
+            return error
+        quarantine_proposals.approved(p, me, qid)
+        done = True
+        return jsonify({'ok': True, 'id': qid, **plan})
+    finally:
+        if not done:
+            quarantine_proposals.unclaim(pid)
+
+
+@app.post('/api/netsec/proposals/<int:pid>/dismiss')
+@require_role('ADMIN')
+def api_quarantine_proposal_dismiss(pid):
+    period = (request.get_json(force=True) or {}).get('period')
+    try:
+        p = quarantine_proposals.dismiss(pid, _current_username(), period)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not p:
+        return jsonify({'error': '이미 처리된 제안입니다'}), 404
+    audit('QUARANTINE_PROPOSAL_DISMISSED', target=p['label'], details={'1d': '하루', '7d': '7일', 'forever': '계속'}[period])
+    return jsonify({'ok': True})
+
+
+@app.post('/api/netsec/proposals/<int:pid>/undo-dismiss')
+@require_role('ADMIN')
+def api_quarantine_proposal_undo(pid):
+    p = quarantine_proposals.undo_dismiss(pid)
+    if not p:
+        return jsonify({'error': '보류 중인 제안이 아닙니다'}), 404
+    audit('QUARANTINE_PROPOSAL_DISMISS_UNDONE', target=p['label'])
+    return jsonify({'ok': True})
 
 
 @app.post('/api/netsec/quarantine/<int:qid>/release')
