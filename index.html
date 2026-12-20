@@ -197,6 +197,9 @@
   .collapse-wrap{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s ease}
   .collapse-wrap.collapsed{grid-template-rows:0fr}
   .collapse-inner{overflow:hidden;min-height:0}
+  /* QR 그림은 mm 단위 고정 크기라 칸에 맞추지 않으면 넘친 아래쪽이 접히는 카드에서 잘린다 */
+  .qr-box{width:200px;height:200px;background:#fff;border-radius:8px;padding:8px;flex:none;box-sizing:border-box}
+  .qr-box svg{display:block;width:100%;height:100%}
   #view-security .card{scroll-margin-top:84px}
   .mini-toggle{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;user-select:none;margin-top:7px;padding:2px 0}
   .mini-toggle span{font-size:13px;color:var(--text-faint)}
@@ -5739,7 +5742,7 @@ async function renderTotpBody(){
       if(!r2.ok){ return; }
       $('#totp-enroll-box').innerHTML = `
         <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-          <div style="width:180px;height:180px;background:#fff;border-radius:8px;padding:8px;flex:none">${j2.qrSvg}</div>
+          <div class="qr-box">${j2.qrSvg}</div>
           <div style="flex:1;min-width:200px">
             <div style="font-size:13px;color:var(--text-dim);margin-bottom:6px">인증 앱으로 QR을 스캔하거나, 아래 키를 직접 입력하세요.</div>
             <div class="mono" style="font-size:13px;background:var(--surface-2);padding:8px;border-radius:6px;word-break:break-all;margin-bottom:12px">${escapeHtml(j2.secret)}</div>
@@ -6301,7 +6304,7 @@ function renderPcSecList(){
     const open = pcSecOpen.has(p.id);
     const f = p.facts || {};
     const detail = open ? `<tr class="pcsec-detail"><td colspan="8" style="background:var(--surface-2);padding:12px 14px">
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px 18px;font-size:13px;margin-bottom:10px">
+        <div style="display:flex;flex-wrap:wrap;gap:6px 22px;font-size:13px;margin-bottom:10px">
           <div><span style="color:var(--text-dim)">OS</span> ${escapeHtml(f.os||'-')}${f.osSupportEnd?` <span style="color:var(--text-dim)">(지원 종료 ${escapeHtml(f.osSupportEnd)})</span>`:''}</div>
           <div><span style="color:var(--text-dim)">백신</span> ${escapeHtml(f.antivirus||'-')}</div>
           <div><span style="color:var(--text-dim)">방화벽</span> ${escapeHtml(f.firewall||'-')}</div>
