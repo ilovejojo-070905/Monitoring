@@ -411,6 +411,18 @@
   }
   .field input::placeholder{color:var(--text-faint)}
   .field input:focus,.field select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
+  /* 보안 정책 카드: 선택·입력 칸을 누르기 쉬운 크기로 (설명 글자는 그대로) */
+  #policy-body select,#policy-body input[type=number]{
+    background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:var(--radius-sm);
+    height:38px;padding:0 12px;font-size:14px;font-family:inherit;box-sizing:border-box;vertical-align:middle}
+  #policy-body select{min-width:150px;cursor:pointer}
+  #policy-body select.hour{min-width:88px}
+  #policy-body input[type=number]{width:84px}
+  #policy-body textarea{background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:var(--radius-sm);
+    width:100%;box-sizing:border-box;min-height:120px;padding:10px 12px;font-family:var(--mono,monospace);font-size:14px;line-height:1.6;resize:vertical}
+  #policy-body select:focus,#policy-body input[type=number]:focus,#policy-body textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
+  #policy-body input[type=checkbox]{width:18px;height:18px;flex:none;cursor:pointer}
+  #policy-body #pol-save-btn{font-size:13.5px;padding:10px 24px}
   .form-actions{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:16px}
   @media (max-width:600px){ .form-grid{grid-template-columns:1fr} }
 
@@ -5891,12 +5903,12 @@ async function renderSecurityPolicy(){
     </label>
     <div class="field">
       <label>관리자 접속 허용 IP / 대역 (한 줄에 하나, 비워 두면 제한 없음)</label>
-      <textarea id="pol-networks" rows="4" placeholder="예)&#10;192.168.30.0/24&#10;192.168.30.36" style="width:100%;box-sizing:border-box;font-family:var(--mono,monospace);font-size:12.5px">${escapeHtml((p.adminAllowedNetworks||[]).join('\n'))}</textarea>
+      <textarea id="pol-networks" rows="4" placeholder="예)&#10;192.168.30.0/24&#10;192.168.30.36">${escapeHtml((p.adminAllowedNetworks||[]).join('\n'))}</textarea>
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">목록 밖의 위치에서는 관리자 계정으로 로그인할 수 없고, 이미 로그인한 세션도 끊깁니다. 지금 접속 IP: <b class="mono">${escapeHtml(p.clientIp||'-')}</b> (목록에 없으면 저장되지 않습니다). 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다.</div>
     </div>
     <div style="margin-top:14px">
       <label style="display:flex;gap:8px;align-items:center;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-ah-on" ${ah.enabled?'checked':''}> <b>관리자 접속 허용 시간</b>
-        <select id="pol-ah-start">${hourOpts(ah.start, 0, 23)}</select> ~ <select id="pol-ah-end">${hourOpts(ah.end, 1, 24)}</select>
+        <select class="hour" id="pol-ah-start">${hourOpts(ah.start, 0, 23)}</select> ~ <select class="hour" id="pol-ah-end">${hourOpts(ah.end, 1, 24)}</select>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-ah-weekend" ${ah.weekend?'checked':''}> 주말도 허용</label></label>
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">허용 시간이 아니면 관리자 계정으로 로그인할 수 없고, 열려 있던 관리자 화면도 로그아웃됩니다. 밤이나 주말에 장애를 처리하거나 관리자 계정으로 화면을 계속 띄워 두면 켜지 마세요. 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다. 서버 시각: <b class="mono">${escapeHtml(p.serverTime||'-')}</b></div>
     </div>
@@ -5904,13 +5916,13 @@ async function renderSecurityPolicy(){
       <b>의심 로그인 감지와 대응</b> <span style="font-size:11.5px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-newip">처음 보는 위치(IP)에서 로그인</label> ${respSel('pol-la-newip', la.newIp, la.newIpVerify)}</div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-off">근무 시간 외 관리자 로그인</label> ${respSel('pol-la-off', la.offHours, la.offHoursVerify)}
-        <span>근무 시간 <select id="pol-la-start">${hourOpts(la.workStart, 0, 23)}</select> ~ <select id="pol-la-end">${hourOpts(la.workEnd, 1, 24)}</select></span>
+        <span>근무 시간 <select class="hour" id="pol-la-start">${hourOpts(la.workStart, 0, 23)}</select> ~ <select class="hour" id="pol-la-end">${hourOpts(la.workEnd, 1, 24)}</select></span>
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-la-weekend" ${la.weekendOff?'checked':''}> 주말은 근무 시간 외</label></div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-move">로그인한 뒤 위치(IP)가 바뀜</label>
         <select id="pol-la-move">${[['off','사용 안 함'],['alert','알림만'],['end','세션 끊기']].map(([v,t])=>`<option value="${v}" ${la.ipChange===v?'selected':''}>${t}</option>`).join('')}</select></div>
       <div style="font-size:11.5px;color:var(--text-dim);margin:6px 0 4px;line-height:1.5"><b>승인 후 로그인:</b> 2FA가 없는 계정은 로그인 중인 관리자가 아래 "로그인 승인 · 접속 중인 세션"에서 승인해야 들어올 수 있습니다. 2FA 계정은 인증 코드로 이미 확인했으므로 바로 로그인됩니다. 승인해 줄 관리자가 없으면 서버 PC에서 직접(localhost) 로그인하세요. 서버 PC는 승인을 기다리지 않습니다.</div>
       <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''}> 같은 IP에서 10분 동안 로그인·인증 실패
-        <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}" style="width:60px"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
+        <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
     </div>
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
       <b>중요 작업은 안전한 PC에서만</b> <span style="font-size:11.5px;color:var(--text-dim)">-- PC 에이전트의 보안 점검 결과로 판단합니다. 조회는 막지 않습니다</span>
