@@ -197,6 +197,7 @@
   .collapse-wrap{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s ease}
   .collapse-wrap.collapsed{grid-template-rows:0fr}
   .collapse-inner{overflow:hidden;min-height:0}
+  #view-security .card{scroll-margin-top:84px}
   .mini-toggle{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;user-select:none;margin-top:7px;padding:2px 0}
   .mini-toggle span{font-size:13px;color:var(--text-faint)}
   .mini-toggle .chev{width:12px;height:12px;flex:none;stroke:var(--text-faint);transition:transform .2s}
@@ -1291,6 +1292,7 @@ async function apiFetch(url, opts){
         alert('이 계정은 2단계 인증(2FA) 설정이 필요합니다. 보안 화면에서 먼저 설정해주세요.');
         const nav = document.querySelector('[data-view="security"]');
         if(nav) nav.click();
+        openSecCard('totp');
       }
     }catch(e){}
   }
@@ -5586,30 +5588,41 @@ function renderSecuritySkeleton(){
   const el = $('#view-security');
   el.innerHTML = `
     <div class="card" id="totp-card">
-      <div class="card-head"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 아래 보안 정책에서 의무화를 켜면 해당 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-totp-wrap"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 아래 보안 정책에서 의무화를 켜면 해당 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-totp-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="totp-body"></div>
+      </div></div>
     </div>
     <div class="card" id="policy-card" style="display:none">
-      <div class="card-head"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에 적용되고, 2FA 의무화는 운영자까지 넓힐 수 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-policy-wrap"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에 적용되고, 2FA 의무화는 운영자까지 넓힐 수 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-policy-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="policy-body"><div class="empty-note">불러오는 중…</div></div>
+      </div></div>
     </div>
     <div class="card" id="logins-card" style="display:none">
-      <div class="card-head"><div><h3>로그인 승인 · 접속 중인 세션</h3><span class="sub">승인을 기다리는 로그인과 지금 접속 중인 화면입니다. 모르는 접속은 종료하고, 그 계정의 비밀번호를 바꾸세요.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-logins-wrap"><div><h3>로그인 승인 · 접속 중인 세션</h3><span class="sub">승인을 기다리는 로그인과 지금 접속 중인 화면입니다. 모르는 접속은 종료하고, 그 계정의 비밀번호를 바꾸세요.</span></div><span class="pill warn" id="logins-wait" style="display:none;margin-left:auto;flex:none"></span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-logins-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="logins-msg" style="font-size:13px"></div>
       <div id="logins-body"><div class="empty-note">불러오는 중…</div></div>
+      </div></div>
     </div>
     <div class="card" id="elev-card">
-      <div class="card-head"><div><h3>임시 권한</h3><span class="sub">평소에는 낮은 권한으로 쓰고, 필요할 때만 이유를 적어 잠깐 높은 권한을 받습니다. 시간이 지나면 저절로 돌아갑니다. 임시 관리자는 계정·보안 정책·백업 설정을 바꿀 수 없습니다.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-elev-wrap"><div><h3>임시 권한</h3><span class="sub">평소에는 낮은 권한으로 쓰고, 필요할 때만 이유를 적어 잠깐 높은 권한을 받습니다. 시간이 지나면 저절로 돌아갑니다. 임시 관리자는 계정·보안 정책·백업 설정을 바꿀 수 없습니다.</span></div><span class="pill warn" id="elev-wait" style="display:none;margin-left:auto;flex:none"></span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-elev-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="elev-form"></div>
       <div id="elev-msg" style="font-size:13px;margin-bottom:6px"></div>
       <div id="elev-body"><div class="empty-note">불러오는 중…</div></div>
+      </div></div>
     </div>
     <div class="card" id="agenttls-card" style="display:none">
-      <div class="card-head"><div><h3>에이전트 통신 암호화</h3><span class="sub">서버·PC 에이전트(1.9.0 이상)가 HTTPS로 보고합니다. 연결이 안 되면 자동으로 예전 방식으로 보고를 이어갑니다.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-agenttls-wrap"><div><h3>에이전트 통신 암호화</h3><span class="sub">서버·PC 에이전트(1.9.0 이상)가 HTTPS로 보고합니다. 연결이 안 되면 자동으로 예전 방식으로 보고를 이어갑니다.</span></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-agenttls-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="agenttls-body"><div class="empty-note">불러오는 중…</div></div>
+      </div></div>
     </div>
     <div class="card" id="token-card">
-      <div class="card-head"><div><h3>API 토큰</h3><span class="sub">발급 시 토큰 원문이 한 번만 표시됩니다. 분실 시 재발급하세요. 요청 시 <span class="mono">Authorization: Bearer &lt;토큰&gt;</span> 헤더를 사용합니다.</span></div></div>
+      <div class="card-head collapsible collapsed" data-collapse="sec-token-wrap"><div><h3>API 토큰</h3><span class="sub">발급 시 토큰 원문이 한 번만 표시됩니다. 분실 시 재발급하세요. 요청 시 <span class="mono">Authorization: Bearer &lt;토큰&gt;</span> 헤더를 사용합니다.</span></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="sec-token-wrap"><div class="collapse-inner" style="padding-top:12px">
       <form id="token-create-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px">
         <div class="field" style="flex:1;min-width:140px"><label>이름 (용도)</label><input type="text" id="tok-name" placeholder="예: 모니터링 대시보드 연동" maxlength="80" required></div>
         <div class="field" style="width:190px"><label>권한 범위</label>
@@ -5626,6 +5639,7 @@ function renderSecuritySkeleton(){
       <div id="token-new-box" style="display:none;margin-bottom:12px;padding:12px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft)"></div>
       <div id="token-list"></div>
       <div id="token-usage-panel" style="display:none;margin-top:12px"></div>
+      </div></div>
     </div>
     <div class="card" id="audit-log-card" style="display:none">
       <div class="card-head"><div><h3>감사 로그</h3><span class="sub">모든 사용자의 로그인/장비/설정/백업·복원 등 작업 기록 (ADMIN 전용). 인증정보(비밀번호/토큰/SNMP community 등)는 어떤 항목에도 기록되지 않습니다.</span></div></div>
@@ -5635,6 +5649,28 @@ function renderSecuritySkeleton(){
     </div>
   `;
   wireSecurityHandlers();
+  // 알림 채널 화면처럼 제목을 누르면 내용이 아래로 펼쳐진다. 감사 로그 카드는 항상 펼쳐 둔다.
+  $$('.card-head.collapsible', el).forEach(head=> head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed'))));
+}
+function setSecCard(head, collapsed){
+  head.classList.toggle('collapsed', collapsed);
+  $('#'+head.dataset.collapse).classList.toggle('collapsed', collapsed);
+}
+function openSecCard(name, scroll){
+  const card = $(`#${name}-card`), head = $('.card-head.collapsible', card);
+  if(head) setSecCard(head, false);
+  if(scroll) card.scrollIntoView({behavior:'smooth'});
+}
+/* 승인을 기다리는 요청 수를 접힌 제목에도 보여주고, 새로 생기면 그 카드를 펼친다(접어 두면 다시 늘 때까지 그대로). */
+const secWaiting = {logins:0, elev:0};
+function refreshSecWaiting(){
+  for(const [name, n] of [['logins', PENDING_LOGINS], ['elev', PENDING_ELEVATIONS]]){
+    const pill = $(`#${name}-wait`);
+    pill.textContent = `승인 대기 ${n}`;
+    pill.style.display = n ? '' : 'none';
+    if(n > secWaiting[name]) openSecCard(name);
+    secWaiting[name] = n;
+  }
 }
 function totpFieldWrap(labelText, inputHtml){
   return `<div class="field"><label>${labelText}</label>${inputHtml}</div>`;
@@ -5876,7 +5912,7 @@ function renderSecurity(){
 async function totpBlockedNote(r){
   // 관리자 2FA 의무화로 막힌 응답이면 그 사유 문구를, 아니면 ''.
   if(r.status !== 403) return '';
-  try{ const j = await r.clone().json(); if(j && j.error === 'totp_enrollment_required') return '2FA 의무화가 켜져 있습니다. 위 "2단계 인증" 카드에서 2FA를 등록하면 이용할 수 있습니다.'; }catch(e){}
+  try{ const j = await r.clone().json(); if(j && j.error === 'totp_enrollment_required'){ openSecCard('totp'); return '2FA 의무화가 켜져 있습니다. 위 "2단계 인증" 카드에서 2FA를 등록하면 이용할 수 있습니다.'; } }catch(e){}
   return '';
 }
 async function renderSecurityPolicy(){
@@ -9779,7 +9815,8 @@ async function ztSend(path, method, data){
 async function renderZtOverview(){
   const body = $('#zt-body'), d = await ztGet('/api/security/zero-trust', body);
   if(!d) return;
-  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln'};
+  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln'},
+    sec = {admin2fa:'policy', op2fa:'policy', adminip:'policy', risklogin:'policy', sessionip:'policy', trusted:'policy', agenttls:'agenttls', audit:'audit-log'};
   body.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px"><b>${d.total}개 항목 중 ${c.good}개 적용됨</b>
       ${c.crit?`<span class="pill crit">위험 ${c.crit}</span>`:''}${c.warn?`<span class="pill warn">주의 ${c.warn}</span>`:''}${c.unknown?`<span class="pill neutral">확인 안 됨 ${c.unknown}</span>`:''}
@@ -9788,9 +9825,10 @@ async function renderZtOverview(){
       ${d.items.filter(i=>i.pillar===p).map(i=>`<div style="display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--border);font-size:13px">
         <span class="pill ${ZT_LABEL[i.status][0]}" style="min-width:62px;justify-content:center">${ZT_LABEL[i.status][1]}</span><b style="min-width:170px">${escapeHtml(i.title)}</b>
         <span style="flex:1;min-width:200px;color:var(--text-dim)">${escapeHtml(i.text)}</span>
-        ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
+        ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}" data-zt-sec="${sec[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
   $$('#zt-body [data-zt-go]').forEach(b=> b.addEventListener('click', ()=>{
     if(b.dataset.ztCard) $('#'+b.dataset.ztCard).scrollIntoView({behavior:'smooth'}); else switchView(b.dataset.ztGo);
+    if(b.dataset.ztSec) openSecCard(b.dataset.ztSec, true);
   }));
 }
 function verCmp(a, b){
@@ -9890,6 +9928,7 @@ function refreshBadges(){
   refreshNetSecNav();
   $('#nav-count-logins').textContent = PENDING_LOGINS + PENDING_ELEVATIONS;
   $('#nav-count-logins').style.display = PENDING_LOGINS + PENDING_ELEVATIONS ? '' : 'none';
+  refreshSecWaiting();
   refreshElevationBadge();
   $('#foot-total').textContent = all.length + '대';
   $('#foot-addr').textContent = `${SERVER_INFO.lanIp}:${SERVER_INFO.port}`;
