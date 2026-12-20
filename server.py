@@ -52,6 +52,10 @@ from collector import login_guard
 from collector import device_trust
 from collector import netsec
 from collector import quarantine_proposals
+from collector import access
+from collector import siem
+from collector import vuln_check
+from collector import zt_status
 from collector import pc_groups
 from collector import pc_correlate
 from collector import report_clock
@@ -386,10 +390,12 @@ def _current_role():
     an API token's scope is rank-compared via the exact same storage.
     ROLE_RANK table a session role is, so this is the one place code that
     needs "what rank is this request allowed to act as" should read from."""
-    return session.get('role') or getattr(g, 'api_token_row', {}).get('scope')
+    return getattr(g, 'role', None) or session.get('role') or getattr(g, 'api_token_row', {}).get('scope')
 
 
 def audit(action, target=None, details=None):
+    if getattr(g, 'elevation', None):
+        details = f"{details + ' ' if details else ''}[임시 {g.elevation['to_role']} 권한]"
     storage.write_audit(_current_username(), action, target, details, request.remote_addr)
 
 
@@ -423,12 +429,53 @@ def _handle_token_auth(fn, token, min_role, args, kwargs):
         storage.write_audit(token_row['owner_username'], 'API_TOKEN_FORBIDDEN', target=request.path,
                              details=f"scope={token_row['scope']} needs {min_role}", source_ip=request.remote_addr)
         return jsonify({'error': 'forbidden'}), 403
+    refused = _scope_refused(token_row['owner_username'], min_role)
+    if refused:
+        return refused
     g.api_token_row = token_row
     storage.touch_api_token_last_used(token_row['id'])
     resp = fn(*args, **kwargs)
     status_code = resp[1] if isinstance(resp, tuple) else getattr(resp, 'status_code', 200)
     storage.record_api_token_usage(token_row['id'], request.method, request.path, status_code, request.remote_addr)
     return resp
+
+
+def _scope_refused(username, min_role):
+    """담당 장비가 정해진 운영자(제로 트러스트 3단계)의 변경 요청이면 막을 응답을, 아니면 None."""
+    if min_role != 'OPERATOR' or request.method not in CSRF_METHODS:
+        return None
+    why = access.refusal(username, request.endpoint, request.view_args)
+    if not why:
+        return None
+    storage.write_audit(username, 'DEVICE_SCOPE_REFUSED', target=request.path, source_ip=request.remote_addr)
+    return jsonify({'error': why, 'scopeRefused': True}), 403
+
+
+def _effective_role(username):
+    """로그인한 권한, 또는 관리자가 승인한 임시 권한이 살아 있으면 그 권한. 임시 관리자에게도 관리자 접속
+    위치/시간 정책을 그대로 적용한다(맞지 않으면 세션을 끊지 않고 원래 권한으로만 둔다)."""
+    role = session.get('role')
+    if role not in storage.ROLE_RANK or role == 'ADMIN':
+        return role
+    grant = access.active_grant(session.get('sid'))
+    if not grant:
+        return role
+    if request.method in CSRF_METHODS and request.path.startswith(access.PERSISTENT_PATHS):
+        return role
+    if grant['to_role'] == 'ADMIN' and _admin_place_refusal():
+        return role
+    g.elevation = grant
+    return grant['to_role']
+
+
+def _admin_place_refusal():
+    """관리자 권한을 쓸 수 없는 위치/시간이면 이유를, 아니면 None."""
+    policy = storage.get_security_policy()
+    if not validation.ip_allowed(request.remote_addr, policy['adminAllowedNetworks']):
+        return '관리자 접속이 허용된 위치가 아닙니다'
+    if not validation.admin_time_allowed(policy['adminHours'], datetime.now(), request.remote_addr):
+        return '관리자 접속이 허용된 시간이 아닙니다'
+    return None
 
 
 def _log_unauthorized_diag():
@@ -504,10 +551,11 @@ def require_role(min_role='VIEWER'):
             if sid_state != 'ok':
                 session.clear()
                 return jsonify({'error': 'session_expired' if sid_state == 'unknown' else 'session_' + sid_state}), 401
-            if storage.ROLE_RANK.get(session.get('role'), -1) < storage.ROLE_RANK.get(min_role, 0):
-                audit('AUTHORIZATION_FAILURE', target=request.path, details=f"role={session.get('role')} needs {min_role}")
+            role = g.role = _effective_role(username)
+            if storage.ROLE_RANK.get(role, -1) < storage.ROLE_RANK.get(min_role, 0):
+                audit('AUTHORIZATION_FAILURE', target=request.path, details=f"role={role} needs {min_role}")
                 return jsonify({'error': 'forbidden'}), 403
-            if session.get('role') == 'ADMIN':
+            if role == 'ADMIN':
                 policy = storage.get_security_policy()
                 # 보안 정책 1 -- 관리자 접속 허용 IP: 로그인 때만이 아니라
                 # 매 요청마다 확인한다(로그인 후 다른 위치로 옮겨 간 세션,
@@ -529,7 +577,7 @@ def require_role(min_role='VIEWER'):
                 if policy['requireAdminTotp'] and min_role != 'VIEWER' and _totp_missing(username):
                     return jsonify({'error': 'totp_enrollment_required'}), 403
             # 보안 정책 4(2026-12-20): 운영자까지 2FA 의무화 -- 관리자와 같은 방식(조회는 허용)
-            elif (session.get('role') == 'OPERATOR' and min_role != 'VIEWER'
+            elif (role == 'OPERATOR' and min_role != 'VIEWER'
                   and storage.get_security_policy()['requireOperatorTotp'] and _totp_missing(username)):
                 return jsonify({'error': 'totp_enrollment_required'}), 403
             # (2026-10-05에 주석 처리했던 2FA 강제 게이트는 2026-12-18부터 위의
@@ -540,6 +588,10 @@ def require_role(min_role='VIEWER'):
                 if not token or token != session.get('csrf'):
                     audit('CSRF_FAILURE', target=request.path)
                     return jsonify({'error': 'csrf_failed'}), 403
+            if role == 'OPERATOR':
+                refused = _scope_refused(username, min_role)
+                if refused:
+                    return refused
             return fn(*args, **kwargs)
         return wrapper
     return decorator
@@ -844,7 +896,7 @@ def api_me():
     # now rather than forcing a re-login just to get a token.
     if not session.get('csrf'):
         session['csrf'] = secrets.token_hex(16)
-    return jsonify({'username': session.get('user'), 'role': session.get('role'), 'csrfToken': session['csrf'],
+    return jsonify({'username': session.get('user'), 'role': _current_role(), 'csrfToken': session['csrf'],
                      'mustChangePassword': storage.get_must_change_password(session.get('user'))})
 
 
@@ -970,7 +1022,10 @@ def _operator_blocked_on_admin_target(target_role):
 @app.get('/api/users')
 @require_role('OPERATOR')
 def api_list_users():
-    return jsonify({'users': storage.list_users()})
+    users = storage.list_users()
+    for u in users:
+        u['device_scope'] = access.parse_scope(u['device_scope'])
+    return jsonify({'users': users})
 
 
 @app.post('/api/users')
@@ -1043,7 +1098,15 @@ def api_update_user(user_id):
             return jsonify({'error': '자기 자신은 비활성화할 수 없습니다'}), 400
         if target['role'] == 'ADMIN' and storage.count_active_admins() <= 1:
             return jsonify({'error': '마지막 활성 관리자 계정은 비활성화할 수 없습니다'}), 400
-    if role is None and not new_password and active is None:
+    scope_given, scope = 'deviceScope' in body, None
+    if scope_given:
+        if _current_role() != 'ADMIN':
+            return jsonify({'error': '담당 장비는 관리자만 정할 수 있습니다'}), 403
+        try:
+            scope = access.normalize_scope(body['deviceScope'])
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+    if role is None and not new_password and active is None and not scope_given:
         return jsonify({'error': '변경할 내용이 없습니다'}), 400
     if role is not None or new_password:
         storage.update_user(user_id, role=role, new_password=new_password or None)
@@ -1056,8 +1119,107 @@ def api_update_user(user_id):
         detail_parts.append('password_reset')
     if active is not None:
         detail_parts.append('activated' if active else 'deactivated')
+    if scope_given:
+        storage.set_device_scope(user_id, scope)
+        detail_parts.append('담당 장비: ' + access.describe_scope(access.parse_scope(scope)))
     audit('UPDATE_USER', target=target['username'], details=', '.join(detail_parts) or None)
     return jsonify({'ok': True})
+
+
+# ---- 임시 권한 · 계정 정기 점검 (제로 트러스트 3단계, 2026-12-20) ----
+@app.get('/api/access/elevations')
+@require_role('VIEWER')
+def api_elevations():
+    admin = session.get('role') == 'ADMIN'
+    return jsonify({'items': access.list_elevations(None if admin else _current_username()), 'minutes': access.MINUTES,
+                    'baseRole': session.get('role') or _current_role(), 'admin': admin})
+
+
+@app.post('/api/access/elevations')
+@require_role('VIEWER')
+def api_elevation_request():
+    if getattr(g, 'api_token_row', None) is not None:
+        return jsonify({'error': '임시 권한은 화면에 로그인해서 요청해주세요'}), 403
+    body = request.get_json(force=True) or {}
+    username, to_role = _current_username(), body.get('role')
+    if to_role == 'ADMIN':
+        why = _admin_place_refusal()
+        if not why and storage.get_security_policy()['requireAdminTotp'] and _totp_missing(username):
+            why = '관리자 권한을 쓰려면 먼저 2단계 인증(2FA)을 등록해야 합니다'
+        if why:
+            return jsonify({'error': why}), 400
+    try:
+        eid = access.request_elevation(username, session['sid'], session['role'], to_role, body.get('minutes'), body.get('reason'), request.remote_addr)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('ELEVATION_REQUESTED', target=to_role, details=f"{body['minutes']}분: {str(body['reason']).strip()}")
+    return jsonify({'ok': True, 'id': eid})
+
+
+@app.post('/api/access/elevations/<int:eid>/approve')
+@require_role('ADMIN')
+@require_step_up
+def api_elevation_approve(eid):
+    return _decide_elevation(eid, True)
+
+
+@app.post('/api/access/elevations/<int:eid>/deny')
+@require_role('ADMIN')
+def api_elevation_deny(eid):
+    return _decide_elevation(eid, False)
+
+
+def _decide_elevation(eid, approve):
+    e = access.decide(eid, approve, _current_username())
+    if not e:
+        return jsonify({'error': '이미 처리됐거나 시간이 지난 요청입니다'}), 404
+    audit('ELEVATION_APPROVED' if approve else 'ELEVATION_DENIED', target=e['username'],
+          details=f"{e['from_role']} -> {e['to_role']}, {e['minutes']}분: {e['reason']}")
+    return jsonify({'ok': True})
+
+
+@app.post('/api/access/elevations/<int:eid>/end')
+@require_role('VIEWER')
+def api_elevation_end(eid):
+    e = access.get_elevation(eid)
+    if not e or (e['username'] != _current_username() and _current_role() != 'ADMIN'):
+        return jsonify({'error': '임시 권한을 찾지 못했습니다'}), 404
+    if not access.end(eid, _current_username()):
+        return jsonify({'error': '이미 끝난 임시 권한입니다'}), 404
+    audit('ELEVATION_ENDED', target=e['username'], details=f"{e['to_role']}{' (요청 취소)' if e['status'] == 'pending' else ''}")
+    return jsonify({'ok': True})
+
+
+@app.get('/api/access/review')
+@require_role('ADMIN')
+def api_account_review():
+    return jsonify(access.review_overview())
+
+
+@app.put('/api/access/review/settings')
+@require_role('ADMIN')
+@require_step_up
+def api_account_review_settings():
+    before = access.review_settings()
+    try:
+        after = access.save_review_settings(request.get_json(force=True))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('ACCOUNT_REVIEW_SETTINGS', details=_diff_str(before, after, tuple(after)) or '변경 없음')
+    return jsonify({'ok': True, 'settings': after})
+
+
+@app.post('/api/access/review')
+@require_role('ADMIN')
+@require_step_up
+def api_account_review_submit():
+    body = request.get_json(force=True) or {}
+    try:
+        off = access.submit_review(body.get('decisions'), _current_username())
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('ACCOUNT_REVIEW_DONE', details=f"{len(body['decisions'])}개 점검, 중지: {', '.join(off) or '없음'}")
+    return jsonify({'ok': True, 'disabled': off})
 
 
 @app.post('/api/users/<int:user_id>/unlock')
@@ -1381,8 +1543,11 @@ def api_state():
     conn.close()
     out['incidents'] = [dict(r) for r in incidents]
     out['serverInfo'] = {'lanIp': storage.get_lan_ip(), 'port': PORT}
-    if session.get('role') == 'ADMIN':
+    grant = getattr(g, 'elevation', None)
+    out['me'] = {'role': _current_role(), 'elevation': grant and {'id': grant['id'], 'expiresAt': grant['expires_at']}}
+    if _current_role() == 'ADMIN':
         out['pendingLogins'] = login_guard.pending_count()
+        out['pendingElevations'] = access.pending_count()
         out['quarantineProposals'] = quarantine_proposals.open_count()
     # Phase 7 LLDP groundwork (collector/lldp.py) has been populating this
     # table every 300s for any registered 'net' device all along; this is the
@@ -1970,6 +2135,9 @@ def api_update_device(device_id):
             return jsonify({'error': str(e)}), 400
         if not fields['servicePorts']:
             del fields['servicePorts']
+    if (group_field != ((device_row.get('fields') or {}).get('group') or '') and _current_role() != 'ADMIN'
+            and access.user_scope(_current_username()) is not None):
+        return jsonify({'error': '담당 장비가 정해진 계정은 장비의 그룹을 바꿀 수 없습니다'}), 403
     old_thresholds = (device_row.get('fields') or {}).get('thresholds')
     if 'thresholds' in fields:
         try:
@@ -2230,6 +2398,7 @@ def api_update_group(name):
             return jsonify({'error': '그룹 이름에 사용할 수 없는 문자가 포함되어 있습니다 (60자 이하)'}), 400
         try:
             moved = storage.rename_device_group(name, new_name)
+            access.rename_group(name, new_name)
         except ValueError as e:
             return jsonify({'error': str(e)}), 400
         if description is not None:
@@ -2249,6 +2418,7 @@ def api_delete_group(name):
     if count > 0:
         return jsonify({'error': f'이 그룹에 {count}대의 장비가 속해 있어 삭제할 수 없습니다. 먼저 장비들의 그룹을 변경해주세요.'}), 400
     storage.delete_device_group(name)
+    access.rename_group(name, None)
     audit('DELETE_GROUP', target=name)
     return jsonify({'ok': True})
 
@@ -4624,6 +4794,94 @@ def api_vault_restore():
         return jsonify({'error': '복원에 실패했습니다. 감사 로그에서 자세한 내용을 확인하세요.'}), 500
     audit('RESTORE_DATABASE', target=name, details=f'encrypted, safety_backup={safety}')
     return jsonify({'ok': True, 'safetyBackup': safety, 'warning': warning})
+
+
+# ---- 제로 트러스트 현황 · 취약점 점검 · 보안 로그 외부 전송 (3단계, 2026-12-20) ----
+@app.get('/api/security/zero-trust')
+@require_role('ADMIN')
+def api_zero_trust_status():
+    return jsonify(zt_status.overview())
+
+
+@app.get('/api/security/vulnerabilities')
+@require_role('ADMIN')
+def api_vulnerabilities():
+    return jsonify(vuln_check.status())
+
+
+@app.post('/api/security/vulnerabilities/check')
+@require_role('ADMIN')
+def api_vulnerabilities_check():
+    if vuln_check.start():
+        audit('VULN_CHECK')
+    return jsonify(vuln_check.status())
+
+
+@app.put('/api/security/vulnerabilities/auto')
+@require_role('ADMIN')
+def api_vulnerabilities_auto():
+    on = bool((request.get_json(force=True) or {}).get('auto'))
+    vuln_check.set_auto(on)
+    audit('VULN_CHECK_AUTO', details='켬' if on else '끔')
+    return jsonify(vuln_check.status())
+
+
+@app.post('/api/security/vulnerabilities/ignore')
+@require_role('ADMIN')
+def api_vulnerability_ignore():
+    body = request.get_json(force=True) or {}
+    package, reason = str(body.get('package') or ''), str(body.get('reason') or '').strip()[:200] or None
+    if not vuln_check.set_ignored(package, _current_username(), reason):
+        return jsonify({'error': '목록에 없는 소프트웨어입니다'}), 404
+    audit('VULN_IGNORED' if reason else 'VULN_IGNORE_UNDONE', target=package, details=reason)
+    return jsonify(vuln_check.status())
+
+
+@app.get('/api/security/sbom')
+@require_role('ADMIN')
+def api_sbom():
+    try:
+        data = json.dumps(vuln_check.sbom(), ensure_ascii=False, indent=2).encode('utf-8')
+    except vuln_check.VulnError as e:
+        return jsonify({'error': str(e)}), 500
+    import io
+    return send_file(io.BytesIO(data), mimetype='application/json', as_attachment=True, download_name='infrasight-sbom.cdx.json')
+
+
+@app.get('/api/security/siem')
+@require_role('ADMIN')
+def api_siem():
+    return jsonify(siem.status())
+
+
+@app.put('/api/security/siem')
+@require_role('ADMIN')
+@require_step_up
+def api_siem_save():
+    before = siem.get_settings()
+    try:
+        after = siem.normalize_settings(request.get_json(force=True))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    # 끄는 순간의 기록까지는 밖에 남아야 한다 -- 몰래 끄고 하는 일을 나중에라도 알 수 있게
+    audit('SIEM_SETTINGS_CHANGED', details=_diff_str(before, after, ('enabled', 'host', 'port', 'protocol', 'format')) or '변경 없음')
+    siem.tick()
+    siem.set_settings(after)
+    return jsonify(siem.status())
+
+
+@app.post('/api/security/siem/test')
+@require_role('ADMIN')
+@require_step_up
+def api_siem_test():
+    """저장하기 전의 화면 값으로 한 건을 보내 본다."""
+    try:
+        s = siem.normalize_settings(dict(request.get_json(force=True), enabled=True))
+        siem.send_test(s, _current_username())
+    except (ValueError, siem.SiemError) as e:
+        return jsonify({'error': str(e)}), 400
+    audit('SIEM_TEST', target=f"{s['host']}:{s['port']}", details=f"{s['protocol']}/{s['format']}")
+    return jsonify({'ok': True, 'note': 'UDP는 받는 쪽이 꺼져 있어도 알 수 없습니다. 로그 서버에서 도착했는지 확인해주세요' if s['protocol'] == 'udp' else None})
 
 
 @app.get('/api/security/agent-tls')

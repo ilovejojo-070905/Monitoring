@@ -161,6 +161,16 @@ def on_login_held(username, ip, reasons):
         return False
 
 
+def on_elevation_requested(username, to_role, minutes, reason):
+    try:
+        role = {'ADMIN': '관리자', 'OPERATOR': '운영자'}.get(to_role, to_role)
+        return _alert('warn', f'[보안] {_short(username)} 계정이 {role} 권한을 {minutes}분 동안 요청했습니다 -- {reason}. 보안 화면에서 승인하거나 거절해주세요',
+                      f'elevation:{username}:{to_role}')
+    except Exception as e:
+        _log(e)
+        return False
+
+
 def on_untrusted_device(username, ip, why, blocked):
     try:
         return _alert('warn', f'[보안] {_short(username)} 계정이 안전하지 않은 PC({ip or "-"})에서 중요 작업을 '

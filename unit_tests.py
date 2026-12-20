@@ -5285,6 +5285,429 @@ def test_quarantine_proposals():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# AC. 최소 권한 (제로 트러스트 3단계, 2026-12-20): collector/access.py
+# ======================================================================
+def _ac_env():
+    """임시 DB + 초기화된 메모리 -> 되돌리는 함수"""
+    from collector import login_watch, login_guard
+    test_dir = tempfile.mkdtemp(prefix='infrasight_ac_')
+    saved = (storage.DB_PATH, storage._dispatch_alert)
+    storage.DB_PATH = os.path.join(test_dir, 'ac.db')
+    storage._dispatch_alert = lambda *a, **k: None
+    login_watch.reset_dedup()
+    login_guard.reset_memory()
+    storage.init_db()
+
+    def undo():
+        storage.DB_PATH, storage._dispatch_alert = saved
+        login_watch.reset_dedup()
+        login_guard.reset_memory()
+        shutil.rmtree(test_dir, ignore_errors=True)
+    return undo
+
+
+def _ac_devices():
+    conn = storage.get_db()
+    for did, name, group in (('d1', 'WEB-1', '본사'), ('d2', 'WEB-2', '지점'), ('d3', 'DB-1', None)):
+        conn.execute('INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES (?,?,?,?,?,?,?,?)',
+                     (did, 'server', name, 'agent', None, 'tok-' + did, json.dumps({'group': group} if group else {}), 0))
+    conn.commit()
+    conn.close()
+    storage.create_device_group('본사', None)
+
+
+def test_device_scope():
+    from collector import access
+    undo = _ac_env()
+    try:
+        _ac_devices()
+        for u, r in (('ac_admin', 'ADMIN'), ('ac_op', 'OPERATOR'), ('ac_free', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        uid = {u['username']: u['id'] for u in storage.list_users()}
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        admin, op, free = (_zt_client(u, r, '10.3.0.1') for u, r in (('ac_admin', 'ADMIN'), ('ac_op', 'OPERATOR'), ('ac_free', 'OPERATOR')))
+        maint = lambda c, d: c.put(f'/api/devices/{d}/maintenance', json={'enabled': False}, headers=hdr).status_code
+        check('AC1 담당 장비를 정하지 않은 운영자는 예전과 같다', [maint(op, d) for d in ('d1', 'd2', 'd3')] == [200] * 3)
+        setscope = lambda c, u, s: c.put(f'/api/users/{uid[u]}', json={'deviceScope': s}, headers=hdr)
+        check('AC2 담당 장비는 관리자만 정한다', setscope(free, 'ac_op', {'groups': ['본사']}).status_code == 403
+              and setscope(admin, 'ac_op', {'groups': ['없는그룹']}).status_code == 400 and setscope(admin, 'ac_op', {'groups': [], 'devices': []}).status_code == 400
+              and setscope(admin, 'ac_op', {'groups': ['본사'], 'devices': ['d3']}).status_code == 200)
+        check('AC3 담당 그룹과 장비만 바꿀 수 있다(로그인한 채로 바로 적용)', [maint(op, d) for d in ('d1', 'd2', 'd3')] == [200, 403, 200] and maint(free, 'd2') == 200)
+        st = op.get('/api/state').get_json()
+        check('AC4 조회는 그대로', {'WEB-1', 'WEB-2', 'DB-1'} <= {d['name'] for d in st['servers']})
+        i1 = storage.add_incident('warn', 'x', 'SMS', 'm1', device_id='d1', event_type='E1')
+        i2 = storage.add_incident('warn', 'x', 'SMS', 'm2', device_id='d2', event_type='E2')
+        conn = storage.get_db()
+        ids = {r['device_id']: r['id'] for r in conn.execute('SELECT id, device_id FROM incidents')}
+        conn.close()
+        ack = lambda d: op.post(f'/api/incidents/{ids[d]}/ack', json={}, headers=hdr).status_code
+        check('AC5 장애 확인도 담당 장비만', (ack('d1'), ack('d2')) == (200, 403), (i1, i2))
+        # 담당 장비와 관계없는 모든 운영자용 변경 API는 닫혀 있어야 한다(새 기능을 추가해도)
+        opened = []
+        for rule in server.app.url_map.iter_rules():
+            for m in rule.methods & {'POST', 'PUT', 'DELETE', 'PATCH'}:
+                if not rule.rule.startswith('/api/') or 'device_id' in rule.arguments or rule.endpoint in access.SCOPE_FREE_ENDPOINTS:
+                    continue
+                url = re.sub(r'<int:[^>]+>', '999999', rule.rule)
+                url = re.sub(r'<[^>]+>', 'zz', url)
+                with server.app.test_request_context(url, method=m):
+                    pass
+                fn = server.app.view_functions[rule.endpoint]
+                cells = [c.cell_contents for c in (fn.__closure__ or ()) if isinstance(c.cell_contents, str)]
+                if 'OPERATOR' not in cells:
+                    continue
+                r = op.open(url, method=m, json={}, headers=hdr)
+                if r.status_code != 403:
+                    opened.append((m, rule.rule, r.status_code))
+        check('AC6 전체에 영향을 주는 운영자용 변경 API는 모두 막힌다', not opened, opened)
+        names = {r.endpoint for r in server.app.url_map.iter_rules()}
+        check('AC7 예외로 둔 작업 이름이 실제로 있다', access.SCOPE_FREE_ENDPOINTS <= names, access.SCOPE_FREE_ENDPOINTS - names)
+        ed = lambda c, g: c.put('/api/devices/d1', json={'name': 'WEB-1', 'fields': {'group': g}}, headers=hdr)
+        check('AC8 담당 장비의 그룹은 못 바꾼다', ed(op, '지점').status_code == 403 and ed(op, '본사').status_code == 200, ed(op, '본사').get_json())
+        _, tok = storage.create_api_token(uid['ac_op'], 't', 'OPERATOR', None)
+        tc = server.app.test_client()
+        tput = lambda d: tc.put(f'/api/devices/{d}/maintenance', json={'enabled': False}, headers={'Authorization': 'Bearer ' + tok}).status_code
+        check('AC9 API 토큰에도 같은 제한', (tput('d1'), tput('d2')) == (200, 403))
+        admin.put('/api/groups/본사', json={'name': '본사2'}, headers=hdr)
+        check('AC10 그룹 이름을 바꾸면 담당도 따라간다', maint(op, 'd1') == 200 and access.user_scope('ac_op')['groups'] == ['본사2'], access.user_scope('ac_op'))
+        conn = storage.get_db()
+        conn.execute("UPDATE users SET device_scope='깨진 값' WHERE username='ac_op'")
+        conn.commit()
+        conn.close()
+        check('AC11 저장된 값이 깨지면 열지 않고 막는다', maint(op, 'd1') == 403)
+        check('AC12 모든 장비로 되돌리기', setscope(admin, 'ac_op', None).status_code == 200 and maint(op, 'd2') == 200)
+        acts = [(x['action'], x['details'] or '') for x in storage.load_audit_log(limit=200)]
+        check('AC13 감사 로그', any(a == 'DEVICE_SCOPE_REFUSED' for a, _ in acts) and any('담당 장비: 그룹 본사, DB-1' in d for _, d in acts), acts[:5])
+    finally:
+        undo()
+
+
+def test_temporary_elevation():
+    from collector import access
+    undo = _ac_env()
+    try:
+        _ac_devices()
+        for u, r in (('el_admin', 'ADMIN'), ('el_op', 'OPERATOR'), ('el_view', 'VIEWER')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        admin, op, op2, view = (_zt_client(u, r, '10.3.0.1') for u, r in (('el_admin', 'ADMIN'), ('el_op', 'OPERATOR'), ('el_op', 'OPERATOR'), ('el_view', 'VIEWER')))
+        ask = lambda c, role='ADMIN', minutes=30, reason='스위치 교체': c.post('/api/access/elevations', json={'role': role, 'minutes': minutes, 'reason': reason}, headers=hdr)
+        act = lambda c, eid, a: c.post(f'/api/access/elevations/{eid}/{a}', headers=hdr)
+        role = lambda c: c.get('/api/auth/me').get_json()['role']
+        can_admin = lambda c: c.get('/api/audit-log/integrity').status_code == 200
+        check('EL1 요청 값 검증', ask(op, 'OPERATOR').status_code == 400 and ask(op, minutes=999).status_code == 400 and ask(op, reason=' ').status_code == 400
+              and ask(admin).status_code == 400)
+        eid = ask(op).get_json()['id']
+        check('EL2 요청만으로는 권한이 오르지 않고, 겹쳐서 요청할 수 없다', not can_admin(op) and role(op) == 'OPERATOR' and ask(op).status_code == 400 and ask(op2).status_code == 400)
+        check('EL3 관리자에게만 대기 수를 알린다', admin.get('/api/state').get_json()['pendingElevations'] == 1 and 'pendingElevations' not in op.get('/api/state').get_json())
+        check('EL4 본인이나 다른 운영자가 승인할 수 없다', act(op, eid, 'approve').status_code == 403 and act(view, eid, 'end').status_code == 404)
+        nostep = _zt_client('el_admin', 'ADMIN', '10.3.0.1', stepped_up=False)
+        check('EL5 승인에는 본인 확인이 필요하다', act(nostep, eid, 'approve').get_json().get('stepUp') and not can_admin(op))
+        check('EL6 승인하면 요청한 그 로그인에만 권한이 생긴다', act(admin, eid, 'approve').status_code == 200 and can_admin(op) and role(op) == 'ADMIN'
+              and not can_admin(op2) and role(op2) == 'OPERATOR' and act(admin, eid, 'approve').status_code == 404)
+        st = op.get('/api/state').get_json()['me']
+        check('EL7 화면에 남은 시간을 알린다', st['role'] == 'ADMIN' and 0 < st['elevation']['expiresAt'] - time.time() * 1000 <= 30 * 60000, st)
+        r1 = op.post('/api/users', json={'username': 'x_admin', 'password': 'Unittest-Pass-123!', 'role': 'ADMIN'}, headers=hdr)
+        r2 = op.put('/api/security/policy', json={'requireAdminTotp': False, 'adminAllowedNetworks': ''}, headers=hdr)
+        vid = ask(view, 'OPERATOR').get_json()['id']
+        check('EL8 임시 관리자는 관리자 계정을 만들거나 정책을 바꾸거나 남의 요청을 승인할 수 없다',
+              (r1.status_code, r2.status_code, act(op, vid, 'approve').status_code) == (403, 403, 403) and not storage.get_user_by_username('x_admin'), (r1.get_json(), r2.status_code))
+        op.put('/api/devices/d1/maintenance', json={'enabled': False}, headers=hdr)
+        check('EL9 임시 권한으로 한 일은 감사 로그에 표시된다', any(x['action'] == 'SET_MAINTENANCE' and '[임시 ADMIN 권한]' in x['details'] for x in storage.load_audit_log(limit=50)))
+        storage.set_security_policy(False, ['192.168.99.0/24'])
+        moved = op.get('/api/auth/me')
+        check('EL10 관리자 접속 위치가 아니면 원래 권한으로만 쓴다', moved.status_code == 200 and moved.get_json()['role'] == 'OPERATOR' and not can_admin(op))
+        check('EL10a 그 위치에서는 관리자 권한을 요청할 수 없다', act(op, eid, 'end').status_code == 200 and ask(op).status_code == 400)
+        storage.set_security_policy(False, [])
+        check('EL11 먼저 끝내면 바로 돌아간다', role(op) == 'OPERATOR' and not can_admin(op))
+        check('EL12 조회자도 운영자 권한을 잠깐 받을 수 있다', act(admin, vid, 'approve').status_code == 200 and role(view) == 'OPERATOR'
+              and view.put('/api/devices/d2/maintenance', json={'enabled': False}, headers=hdr).status_code == 200)
+        conn = storage.get_db()
+        conn.execute('UPDATE elevations SET expires_at=? WHERE id=?', (int(time.time() * 1000) - 1, vid))
+        conn.commit()
+        conn.close()
+        check('EL13 시간이 지나면 저절로 돌아간다', role(view) == 'VIEWER' and view.put('/api/devices/d2/maintenance', json={'enabled': False}, headers=hdr).status_code == 403)
+        access.tick()
+        check('EL14 만료가 기록된다', access.get_elevation(vid)['status'] == 'expired')
+        eid = ask(op).get_json()['id']
+        check('EL15 거절', act(admin, eid, 'deny').status_code == 200 and role(op) == 'OPERATOR' and act(admin, eid, 'approve').status_code == 404)
+        eid = ask(op).get_json()['id']
+        now = int(time.time() * 1000)
+        check('EL16 오래된 요청은 승인할 수 없다', access.decide(eid, True, 'x', now + 31 * 60000) is None)
+        storage.set_security_policy(True, [])
+        check('EL17 2FA 의무화 중이면 2FA 없이 요청할 수 없다', '2FA' in ask(op).get_json()['error'])
+        storage.set_security_policy(False, [])
+        acts = {x['action'] for x in storage.load_audit_log(limit=200)}
+        check('EL18 감사 로그', {'ELEVATION_REQUESTED', 'ELEVATION_APPROVED', 'ELEVATION_DENIED', 'ELEVATION_ENDED', 'ELEVATION_EXPIRED'} <= acts, acts)
+        mine = op.get('/api/access/elevations').get_json()['items']
+        check('EL19 본인 요청만 보인다', mine and {x['username'] for x in mine} == {'el_op'} and len(admin.get('/api/access/elevations').get_json()['items']) > len(mine))
+    finally:
+        undo()
+
+
+def test_account_review():
+    from collector import access
+    undo = _ac_env()
+    try:
+        for u, r in (('rv_admin', 'ADMIN'), ('rv_admin2', 'ADMIN'), ('rv_old', 'VIEWER'), ('rv_busy', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        DAY = 86400000
+        now = int(time.time() * 1000)
+        uid = {u['username']: str(u['id']) for u in storage.list_users()}
+        conn = storage.get_db()
+        conn.execute('UPDATE users SET created_at=?, last_login_at=?', (now - 400 * DAY, now - 200 * DAY))
+        conn.commit()
+        conn.close()
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        admin, busy = _zt_client('rv_admin', 'ADMIN', '10.3.0.1'), _zt_client('rv_busy', 'OPERATOR', '10.3.0.1')
+        acc = {a['username']: a for a in admin.get('/api/access/review').get_json()['accounts']}
+        check('RV1 오래 로그인한 채 쓰는 계정은 안 쓰는 계정으로 보지 않는다', not acc['rv_busy']['idle'] and acc['rv_old']['idle'] and acc['rv_admin2']['idle']
+              and '2단계 인증 없음' in acc['rv_busy']['notes'], acc)
+        check('RV2 관리자만 볼 수 있다', busy.get('/api/access/review').status_code == 403)
+        access.review_tick(now)
+        check('RV3 처음에는 바로 알리지 않는다', not storage.has_open_incident('account-review', access.REVIEW_EVENT))
+        access.review_tick(now + 91 * DAY)
+        access.review_tick(now + 92 * DAY)
+        conn = storage.get_db()
+        n = conn.execute("SELECT COUNT(*) n FROM incidents WHERE event_type='ACCOUNT_REVIEW'").fetchone()['n']
+        conn.close()
+        check('RV4 점검할 때가 되면 한 번 알린다', n == 1 and storage.has_open_incident('account-review', access.REVIEW_EVENT), n)
+        send = lambda d: admin.post('/api/access/review', json={'decisions': d}, headers=hdr)
+        keep = {i: 'keep' for i in uid.values()}
+        check('RV5 모든 계정을 정해야 하고 자기 계정은 중지할 수 없다', send({uid['rv_old']: 'keep'}).status_code == 400
+              and send(dict(keep, **{uid['rv_admin']: 'disable'})).status_code == 400 and storage.get_user_by_username('rv_admin')['is_active'])
+        r = send(dict(keep, **{uid['rv_old']: 'disable'}))
+        check('RV6 점검을 마치면 고른 계정만 중지하고 알림을 닫는다', r.get_json().get('disabled') == ['rv_old'] and not storage.get_user_by_username('rv_old')['is_active']
+              and storage.get_user_by_username('rv_admin2')['is_active'] and not storage.has_open_incident('account-review', access.REVIEW_EVENT)
+              and admin.get('/api/access/review').get_json()['last']['by'] == 'rv_admin', r.get_json())
+        storage.create_user('rv_idle', 'Unittest-Pass-123!', 'VIEWER')
+        put = lambda **b: admin.put('/api/access/review/settings', json=b, headers=hdr)
+        check('RV7 설정 검증', put(idleDays=3).status_code == 400 and put(idleDays=30, autoDisable=True).status_code == 200)
+        access.review_tick(now + 31 * DAY)
+        check('RV8 자동 중지를 켜면 안 쓰는 계정을 중지하되 관리자는 건드리지 않는다', not storage.get_user_by_username('rv_idle')['is_active']
+              and storage.get_user_by_username('rv_admin2')['is_active'] and storage.get_user_by_username('rv_admin')['is_active'])
+    finally:
+        undo()
+
+
+# ======================================================================
+# VC/SI/ZS. 취약점 점검 · 보안 로그 외부 전송 · 제로 트러스트 현황 (3단계, 2026-12-20)
+# ======================================================================
+def test_vuln_check():
+    from collector import vuln_check as vc
+    undo = _ac_env()
+    saved = (vc._http, vc.components, vc._RETRY_AT)
+    sent = []
+    storage._dispatch_alert = lambda sev, src, msg, force=False: sent.append((sev, msg))
+    comps = [{'name': 'Pillow', 'version': '1.0', 'ecosystem': 'PyPI', 'purl': 'p1'}, {'name': 'flask', 'version': '2.0', 'ecosystem': 'PyPI', 'purl': 'p2'}]
+    rng = lambda name, fixed: [{'package': {'name': name}, 'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': fixed}]}]}]
+    db = {'GHSA-1': {'aliases': ['CVE-1'], 'database_specific': {'severity': 'HIGH'}, 'summary': '넘침', 'affected': rng('pillow', '1.10')},
+          'PYSEC-1': {'aliases': ['CVE-1', 'GHSA-1'], 'details': 'x', 'affected': rng('pillow', '1.9')},
+          'GHSA-OLD': {'withdrawn': '2026-01-01', 'affected': []}}
+    listed = {'Pillow': ['GHSA-1', 'PYSEC-1', 'GHSA-OLD']}
+    calls = []
+
+    def http(path, body=None):
+        calls.append(path)
+        if db.get('down'):
+            raise vc.VulnError('연결하지 못했습니다')
+        if path == '/querybatch':
+            return {'results': [{'vulns': [{'id': i} for i in listed.get(q['package']['name'], [])]} if listed.get(q['package']['name']) else {} for q in body['queries']]}
+        return db[path.split('/')[-1]]
+    vc._http, vc.components = http, lambda: comps
+    try:
+        check('VC1 처음에는 자동으로 외부에 묻지 않는다', vc.tick() is False and not calls and vc.status()['auto'] is False)
+        s = vc.run()
+        v = s['vulns'][0]
+        check('VC2 같은 취약점의 여러 번호는 하나로 묶고, 취소된 것은 뺀다', len(s['vulns']) == 1 and v['id'] == 'CVE-1' and v['level'] == 'HIGH'
+              and v['fixed'] == ['1.9', '1.10'] and v['package'] == 'Pillow' and s['packages'] == 2, s['vulns'])
+        check('VC3 새로 찾으면 한 번만 알린다', len(sent) == 1 and 'Pillow 1.0' in sent[0][1] and storage.has_open_incident('vuln-check', vc.EVENT_TYPE) and vc.run() and len(sent) == 1, sent)
+        check('VC4 해당 없음으로 두면 알림이 닫힌다', vc.set_ignored('Pillow', 'a', '이미지를 읽지 않음') and vc.status()['open'] == 0
+              and not storage.has_open_incident('vuln-check', vc.EVENT_TYPE) and not vc.set_ignored('없는것', 'a', 'x'))
+        db['GHSA-2'] = {'aliases': ['CVE-2'], 'database_specific': {'severity': 'CRITICAL'}, 'summary': 's', 'affected': []}
+        listed['Pillow'].append('GHSA-2')
+        s = vc.run()
+        check('VC5 같은 패키지라도 새로 나온 취약점은 다시 알린다', s['open'] == 1 and s['openHigh'] == 1 and len(sent) == 2 and sent[1][0] == 'crit', sent)
+        db['down'] = True
+        try:
+            vc.run()
+            failed = False
+        except vc.VulnError:
+            failed = True
+        s = vc.status()
+        check('VC6 연결에 실패하면 지난 결과를 지우지 않고 이유를 남긴다', failed and s['error'] and len(s['vulns']) == 2, s)
+        vc.set_auto(True)
+        now = int(time.time() * 1000)
+        calls.clear()
+        a = vc.tick(now + 8 * 86400000)
+        n = len(calls)
+        b = vc.tick(now + 8 * 86400000 + 60000)
+        check('VC7 자동 점검은 1주일마다, 실패하면 바로 되풀이하지 않는다', a is False and n == 1 and b is False and len(calls) == 1, calls)
+        db.pop('down')
+        listed.clear()
+        check('VC8 해결되면 알림을 닫는다', vc.tick(now + 9 * 86400000) and not vc.status()['vulns'] and not storage.has_open_incident('vuln-check', vc.EVENT_TYPE))
+        vc._http, vc.components, vc._RETRY_AT = saved
+        real = {c['name'].lower() for c in vc.components()}
+        check('VC9 실제 설치된 패키지를 의존성까지 모은다(스위치 제어용 netmiko/paramiko 포함)', {'flask', 'werkzeug', 'pysnmp', 'netmiko', 'paramiko', 'pillow'} <= real
+              and 'pytest' not in real, sorted(real))
+        b = vc.sbom()
+        check('VC10 구성 목록(SBOM) 형식', b['bomFormat'] == 'CycloneDX' and len({c['bom-ref'] for c in b['components']}) == len(b['components']) and all(c['version'] for c in b['components']))
+    finally:
+        vc._http, vc.components, vc._RETRY_AT = saved
+        undo()
+
+
+def test_siem_forward():
+    import socket
+    import threading
+    from collector import siem
+    undo = _ac_env()
+    siem.reset_memory()
+    saved_timeout, siem.TIMEOUT = siem.TIMEOUT, 1
+    got = []
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            buf = b''
+            with c:
+                while True:
+                    try:
+                        d = c.recv(65536)
+                    except OSError:
+                        break
+                    if not d:
+                        break
+                    buf += d
+            while buf:
+                n, _, rest = buf.partition(b' ')
+                if not n.isdigit():       # SI14의 TLS 연결 시도
+                    break
+                got.append(rest[:int(n)].decode('utf-8'))
+                buf = rest[int(n):]
+    threading.Thread(target=serve, daemon=True).start()
+
+    def wait(n):
+        end = time.time() + 5
+        while len(got) < n and time.time() < end:
+            time.sleep(0.02)
+        return len(got) == n
+    try:
+        storage.create_user('si_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.write_audit('old', 'LOGIN', source_ip='1.1.1.1')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        a = _zt_client('si_admin', 'ADMIN', '10.3.0.1')
+        put = lambda **b: a.put('/api/security/siem', json=b, headers=hdr)
+        check('SI1 설정 검증', put(enabled=True, host='').status_code == 400 and put(host='a b').status_code == 400 and put(port=0).status_code == 400
+              and put(protocol='http').status_code == 400 and put(caPem='엉터리').status_code == 400)
+        check('SI2 꺼져 있으면 보내지 않는다', siem.tick() == 0)
+        r = put(enabled=True, host='127.0.0.1', port=port, protocol='tcp', format='json')
+        check('SI3 켠 시점부터 보낸다(과거 로그는 보내지 않음)', r.status_code == 200 and siem.tick() == 0 and not got, r.get_json())
+        storage.write_audit('kim|=\\', 'LOGIN_FAILED', target='x', details='줄\n바꿈 = 값', source_ip='9.9.9.9')
+        storage.add_incident('crit', 's', 'SECURITY', '[보안] 시험 이벤트', device_id='mac:1', event_type='T1')
+        storage.add_incident('crit', 's', 'SMS', 'CPU 높음', device_id='d', event_type='T2')
+        n = siem.tick()
+        check('SI4 감사 로그와 보안 이벤트만 보낸다', n == 2 and wait(2) and siem.tick() == 0, (n, got))
+        body = json.loads(got[0].split(' - ', 1)[1])
+        check('SI5 syslog 형식과 내용', got[0].startswith('<108>1 20') and body['event'] == 'LOGIN_FAILED' and body['user'] == 'kim|=\\' and body['src'] == '9.9.9.9'
+              and got[1].startswith('<106>1 ') and '시험 이벤트' in got[1], got)
+        put(format='cef')
+        siem.tick()
+        wait(3)
+        got.clear()
+        storage.write_audit('kim|=\\', 'LOGIN_FAILED', target='x', details='줄\n바꿈 = 값')
+        siem.tick()
+        check('SI6 CEF 특수문자 처리와 한 줄', wait(1) and '|LOGIN_FAILED|LOGIN_FAILED|6|' in got[0] and 'suser=kim|\\=\\\\' in got[0] and 'msg=줄 바꿈 \\= 값' in got[0] and '\n' not in got[0], got)
+        # 받는 쪽이 꺼졌다 켜져도 빠짐없이
+        siem.set_settings(dict(siem.get_settings(), port=1))
+        got.clear()
+        for i in range(3):
+            storage.write_audit('u', f'EV{i}')
+        now = int(time.time() * 1000)
+        siem.tick(now)
+        st = siem.status()
+        check('SI7 받는 쪽이 꺼져 있으면 쌓아 둔다', st['waiting'] == 3 and st['error'] and not storage.has_open_incident('siem', siem.EVENT_TYPE), st)
+        siem.tick(now + 11 * 60000)
+        check('SI8 10분 넘게 못 보내면 알린다', storage.has_open_incident('siem', siem.EVENT_TYPE))
+        storage.set_setting(siem.SETTING_KEY, json.dumps(dict(siem.get_settings(), port=port)))
+        siem.tick()
+        check('SI9 다시 연결되면 빠짐없이 이어서 보낸다', wait(4) and [f'EV{i}' in got[i] for i in range(3)] == [True] * 3 and not storage.has_open_incident('siem', siem.EVENT_TYPE), got)
+        conn = storage.get_db()
+        conn.executemany("INSERT INTO incidents(ts,severity,source,category,message,status) VALUES (?,'warn','s','SECURITY',?,'open')", [(i, f'm{i}') for i in range(1, 1201)])
+        conn.commit()
+        conn.close()
+        siem.tick()
+        got.clear()
+        check('SI10 한 번에 많이 쌓여도 모두 보낸다', siem.status()['waiting'] == 0, siem.status())
+        siem._save_cursor({'audit_log': 10 ** 9, 'incidents': 10 ** 9})
+        siem.tick()
+        storage.write_audit('u', 'AFTER_RESTORE')
+        check('SI11 예전 백업으로 되돌려 번호가 줄어도 다시 이어진다', siem.tick() == 1)
+        t = a.post('/api/security/siem/test', json={'host': '127.0.0.1', 'port': 1, 'protocol': 'tcp'}, headers=hdr)
+        check('SI12 전송 시험은 실패 이유를 보여준다', t.status_code == 400 and '거부' in t.get_json()['error'] or '응답' in t.get_json()['error'], t.get_json())
+        time.sleep(0.3)
+        got.clear()
+        put(enabled=False)
+        end = time.time() + 5
+        while not any('SIEM_SETTINGS_CHANGED' in g for g in got) and time.time() < end:
+            time.sleep(0.02)
+        check('SI13 끄는 순간의 기록까지 밖에 남는다', any('SIEM_SETTINGS_CHANGED' in g for g in got) and siem.tick() == 0, got)
+        # TLS: 인증서를 확인하지 못하면 보내지 않는다
+        err = ''
+        try:
+            siem.deliver(dict(siem.DEFAULTS, host='127.0.0.1', port=port, protocol='tls'), [b'x'])
+        except siem.SiemError as e:
+            err = str(e)
+        check('SI14 암호화 연결이 안 되면 평문으로 보내지 않는다', bool(err), err)
+    finally:
+        srv.close()
+        siem.TIMEOUT = saved_timeout
+        siem.reset_memory()
+        undo()
+
+
+def test_zero_trust_status():
+    from collector import zt_status
+    undo = _ac_env()
+    saved = (zt_status._network,)
+    try:
+        for u, r in (('zs_admin', 'ADMIN'), ('zs_op', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, op = _zt_client('zs_admin', 'ADMIN', '10.3.0.1'), _zt_client('zs_op', 'OPERATOR', '10.3.0.1')
+        r = a.get('/api/security/zero-trust')
+        d = r.get_json()
+        it = {i['key']: i for i in d['items']}
+        check('ZS1 다섯 분야를 모두 확인하고 오류가 없다', {i['pillar'] for i in d['items']} == set(zt_status.PILLARS) and not [k for k in it if k.startswith('error-')]
+              and sum(d['counts'].values()) == d['total'] == len(it), [k for k in it if k.startswith('error-')])
+        check('ZS2 꺼진 것은 적용됨으로 보이지 않는다', it['admin2fa']['status'] == 'crit' and it['backup']['status'] == 'crit' and it['siem']['status'] == 'warn'
+              and it['scope']['status'] == 'warn' and 'zs_op' in it['scope']['text'] and it['audit']['status'] == 'good', it)
+        storage.set_security_policy(True, ['10.3.0.0/24'])
+        it = {i['key']: i for i in zt_status.overview()['items']}
+        check('ZS3 의무화해도 등록하지 않은 관리자가 있으면 주의', it['admin2fa']['status'] == 'warn' and 'zs_admin' in it['admin2fa']['text'] and it['adminip']['status'] == 'good', it['admin2fa'])
+        storage.set_security_policy(False, [])
+        check('ZS4 관리자만 볼 수 있다', op.get('/api/security/zero-trust').status_code == 403)
+
+        def boom(now):
+            raise RuntimeError('x')
+            yield
+        zt_status._network = boom
+        d = zt_status.overview()
+        check('ZS5 한 분야에서 오류가 나도 나머지는 보인다', any(i['key'] == 'error-네트워크' and i['status'] == 'unknown' for i in d['items']) and len(d['items']) > 5)
+        views = set(re.findall(r"^  (\w+): \{skeleton:", open('index.html', encoding='utf-8').read(), re.M))
+        check('ZS6 안내하는 화면이 실제로 있다', all(i['view'] in views for i in d['items'] if i['view']), views)
+    finally:
+        zt_status._network, = saved
+        undo()
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -5365,6 +5788,12 @@ def main():
         test_login_guard,
         test_device_trust,
         test_quarantine_proposals,
+        test_device_scope,
+        test_temporary_elevation,
+        test_account_review,
+        test_vuln_check,
+        test_siem_forward,
+        test_zero_trust_status,
     ):
         try:
             fn()

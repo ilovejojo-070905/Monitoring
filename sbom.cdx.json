@@ -1,458 +1,308 @@
 {
-  "components": [
-    {
-      "bom-ref": "requirements-L10",
-      "description": "requirements line 10: APScheduler==3.11.3",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/APScheduler/"
-        }
-      ],
-      "name": "APScheduler",
-      "purl": "pkg:pypi/apscheduler@3.11.3",
-      "type": "library",
-      "version": "3.11.3"
-    },
-    {
-      "bom-ref": "requirements-L11",
-      "description": "requirements line 11: Flask==3.1.3",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/Flask/"
-        }
-      ],
-      "name": "Flask",
-      "purl": "pkg:pypi/flask@3.1.3",
-      "type": "library",
-      "version": "3.1.3"
-    },
-    {
-      "bom-ref": "requirements-L12",
-      "description": "requirements line 12: Jinja2==3.1.6",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/Jinja2/"
-        }
-      ],
-      "name": "Jinja2",
-      "purl": "pkg:pypi/jinja2@3.1.6",
-      "type": "library",
-      "version": "3.1.6"
-    },
-    {
-      "bom-ref": "requirements-L13",
-      "description": "requirements line 13: MarkupSafe==3.0.3",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/MarkupSafe/"
-        }
-      ],
-      "name": "MarkupSafe",
-      "purl": "pkg:pypi/markupsafe@3.0.3",
-      "type": "library",
-      "version": "3.0.3"
-    },
-    {
-      "bom-ref": "requirements-L14",
-      "description": "requirements line 14: Werkzeug==3.1.8",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/Werkzeug/"
-        }
-      ],
-      "name": "Werkzeug",
-      "purl": "pkg:pypi/werkzeug@3.1.8",
-      "type": "library",
-      "version": "3.1.8"
-    },
-    {
-      "bom-ref": "requirements-L15",
-      "description": "requirements line 15: blinker==1.9.0",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/blinker/"
-        }
-      ],
-      "name": "blinker",
-      "purl": "pkg:pypi/blinker@1.9.0",
-      "type": "library",
-      "version": "1.9.0"
-    },
-    {
-      "bom-ref": "requirements-L16",
-      "description": "requirements line 16: cffi==2.1.1",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/cffi/"
-        }
-      ],
-      "name": "cffi",
-      "purl": "pkg:pypi/cffi@2.1.1",
-      "type": "library",
-      "version": "2.1.1"
-    },
-    {
-      "bom-ref": "requirements-L17",
-      "description": "requirements line 17: click==8.4.2",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/click/"
-        }
-      ],
-      "name": "click",
-      "purl": "pkg:pypi/click@8.4.2",
-      "type": "library",
-      "version": "8.4.2"
-    },
-    {
-      "bom-ref": "requirements-L18",
-      "description": "requirements line 18: colorama==0.4.6",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/colorama/"
-        }
-      ],
-      "name": "colorama",
-      "purl": "pkg:pypi/colorama@0.4.6",
-      "type": "library",
-      "version": "0.4.6"
-    },
-    {
-      "bom-ref": "requirements-L19",
-      "description": "requirements line 19: cryptography==50.0.1",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/cryptography/"
-        }
-      ],
-      "name": "cryptography",
-      "purl": "pkg:pypi/cryptography@50.0.1",
-      "type": "library",
-      "version": "50.0.1"
-    },
-    {
-      "bom-ref": "requirements-L20",
-      "description": "requirements line 20: itsdangerous==2.2.0",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/itsdangerous/"
-        }
-      ],
-      "name": "itsdangerous",
-      "purl": "pkg:pypi/itsdangerous@2.2.0",
-      "type": "library",
-      "version": "2.2.0"
-    },
-    {
-      "bom-ref": "requirements-L21",
-      "description": "requirements line 21: psutil==7.2.2",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/psutil/"
-        }
-      ],
-      "name": "psutil",
-      "purl": "pkg:pypi/psutil@7.2.2",
-      "type": "library",
-      "version": "7.2.2"
-    },
-    {
-      "bom-ref": "requirements-L22",
-      "description": "requirements line 22: pyasn1==0.6.4",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/pyasn1/"
-        }
-      ],
-      "name": "pyasn1",
-      "purl": "pkg:pypi/pyasn1@0.6.4",
-      "type": "library",
-      "version": "0.6.4"
-    },
-    {
-      "bom-ref": "requirements-L23",
-      "description": "requirements line 23: pycparser==3.0",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/pycparser/"
-        }
-      ],
-      "name": "pycparser",
-      "purl": "pkg:pypi/pycparser@3.0",
-      "type": "library",
-      "version": "3.0"
-    },
-    {
-      "bom-ref": "requirements-L24",
-      "description": "requirements line 24: pycryptodomex==3.23.0",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/pycryptodomex/"
-        }
-      ],
-      "name": "pycryptodomex",
-      "purl": "pkg:pypi/pycryptodomex@3.23.0",
-      "type": "library",
-      "version": "3.23.0"
-    },
-    {
-      "bom-ref": "requirements-L25",
-      "description": "requirements line 25: pysnmp==7.1.29",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/pysnmp/"
-        }
-      ],
-      "name": "pysnmp",
-      "purl": "pkg:pypi/pysnmp@7.1.29",
-      "type": "library",
-      "version": "7.1.29"
-    },
-    {
-      "bom-ref": "requirements-L26",
-      "description": "requirements line 26: tzdata==2026.2",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/tzdata/"
-        }
-      ],
-      "name": "tzdata",
-      "purl": "pkg:pypi/tzdata@2026.2",
-      "type": "library",
-      "version": "2026.2"
-    },
-    {
-      "bom-ref": "requirements-L27",
-      "description": "requirements line 27: tzlocal==5.4.4",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/tzlocal/"
-        }
-      ],
-      "name": "tzlocal",
-      "purl": "pkg:pypi/tzlocal@5.4.4",
-      "type": "library",
-      "version": "5.4.4"
-    },
-    {
-      "bom-ref": "requirements-L28",
-      "description": "requirements line 28: waitress==3.0.2",
-      "externalReferences": [
-        {
-          "comment": "implicit dist url",
-          "type": "distribution",
-          "url": "https://pypi.org/simple/waitress/"
-        }
-      ],
-      "name": "waitress",
-      "purl": "pkg:pypi/waitress@3.0.2",
-      "type": "library",
-      "version": "3.0.2"
-    }
-  ],
-  "dependencies": [
-    {
-      "ref": "requirements-L10"
-    },
-    {
-      "ref": "requirements-L11"
-    },
-    {
-      "ref": "requirements-L12"
-    },
-    {
-      "ref": "requirements-L13"
-    },
-    {
-      "ref": "requirements-L14"
-    },
-    {
-      "ref": "requirements-L15"
-    },
-    {
-      "ref": "requirements-L16"
-    },
-    {
-      "ref": "requirements-L17"
-    },
-    {
-      "ref": "requirements-L18"
-    },
-    {
-      "ref": "requirements-L19"
-    },
-    {
-      "ref": "requirements-L20"
-    },
-    {
-      "ref": "requirements-L21"
-    },
-    {
-      "ref": "requirements-L22"
-    },
-    {
-      "ref": "requirements-L23"
-    },
-    {
-      "ref": "requirements-L24"
-    },
-    {
-      "ref": "requirements-L25"
-    },
-    {
-      "ref": "requirements-L26"
-    },
-    {
-      "ref": "requirements-L27"
-    },
-    {
-      "ref": "requirements-L28"
-    }
-  ],
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
   "metadata": {
-    "timestamp": "2026-09-29T00:17:43.505553+00:00",
-    "tools": {
-      "components": [
-        {
-          "description": "CycloneDX Software Bill of Materials (SBOM) generator for Python projects and environments",
-          "externalReferences": [
-            {
-              "type": "build-system",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/actions"
-            },
-            {
-              "type": "distribution",
-              "url": "https://pypi.org/project/cyclonedx-bom/"
-            },
-            {
-              "type": "documentation",
-              "url": "https://cyclonedx-bom-tool.readthedocs.io/"
-            },
-            {
-              "type": "issue-tracker",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/issues"
-            },
-            {
-              "type": "license",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/blob/main/LICENSE"
-            },
-            {
-              "type": "release-notes",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/blob/main/CHANGELOG.md"
-            },
-            {
-              "type": "vcs",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/"
-            },
-            {
-              "type": "website",
-              "url": "https://github.com/CycloneDX/cyclonedx-python/#readme"
-            }
-          ],
-          "group": "CycloneDX",
-          "licenses": [
-            {
-              "license": {
-                "acknowledgement": "declared",
-                "id": "Apache-2.0"
-              }
-            }
-          ],
-          "name": "cyclonedx-py",
-          "type": "application",
-          "version": "7.4.0"
-        },
-        {
-          "description": "Python library for CycloneDX",
-          "externalReferences": [
-            {
-              "type": "build-system",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib/actions"
-            },
-            {
-              "type": "distribution",
-              "url": "https://pypi.org/project/cyclonedx-python-lib/"
-            },
-            {
-              "type": "documentation",
-              "url": "https://cyclonedx-python-library.readthedocs.io/"
-            },
-            {
-              "type": "issue-tracker",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib/issues"
-            },
-            {
-              "type": "license",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib/blob/main/LICENSE"
-            },
-            {
-              "type": "release-notes",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib/blob/main/CHANGELOG.md"
-            },
-            {
-              "type": "vcs",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib"
-            },
-            {
-              "type": "website",
-              "url": "https://github.com/CycloneDX/cyclonedx-python-lib/#readme"
-            }
-          ],
-          "group": "CycloneDX",
-          "licenses": [
-            {
-              "license": {
-                "acknowledgement": "declared",
-                "id": "Apache-2.0"
-              }
-            }
-          ],
-          "name": "cyclonedx-python-lib",
-          "type": "library",
-          "version": "11.12.0"
-        }
-      ]
+    "timestamp": "2026-12-20T07:58:38Z",
+    "component": {
+      "type": "application",
+      "bom-ref": "infrasight",
+      "name": "InfraSight"
     }
   },
-  "serialNumber": "urn:uuid:f2fae2b4-40e2-40f5-a289-370ee285f4cd",
-  "version": 1,
-  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
-  "bomFormat": "CycloneDX",
-  "specVersion": "1.6"
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/apscheduler@3.11.3",
+      "name": "APScheduler",
+      "version": "3.11.3",
+      "purl": "pkg:pypi/apscheduler@3.11.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/bcrypt@5.0.0",
+      "name": "bcrypt",
+      "version": "5.0.0",
+      "purl": "pkg:pypi/bcrypt@5.0.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/blinker@1.9.0",
+      "name": "blinker",
+      "version": "1.9.0",
+      "purl": "pkg:pypi/blinker@1.9.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/cffi@2.1.1",
+      "name": "cffi",
+      "version": "2.1.1",
+      "purl": "pkg:pypi/cffi@2.1.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/charset-normalizer@3.5.2",
+      "name": "charset-normalizer",
+      "version": "3.5.2",
+      "purl": "pkg:pypi/charset-normalizer@3.5.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/click@8.5.0",
+      "name": "click",
+      "version": "8.5.0",
+      "purl": "pkg:pypi/click@8.5.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/colorama@0.4.6",
+      "name": "colorama",
+      "version": "0.4.6",
+      "purl": "pkg:pypi/colorama@0.4.6"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/cryptography@50.0.1",
+      "name": "cryptography",
+      "version": "50.0.1",
+      "purl": "pkg:pypi/cryptography@50.0.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/et-xmlfile@2.0.0",
+      "name": "et_xmlfile",
+      "version": "2.0.0",
+      "purl": "pkg:pypi/et-xmlfile@2.0.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/flask@3.1.3",
+      "name": "Flask",
+      "version": "3.1.3",
+      "purl": "pkg:pypi/flask@3.1.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/invoke@3.0.3",
+      "name": "invoke",
+      "version": "3.0.3",
+      "purl": "pkg:pypi/invoke@3.0.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/itsdangerous@2.2.0",
+      "name": "itsdangerous",
+      "version": "2.2.0",
+      "purl": "pkg:pypi/itsdangerous@2.2.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/jinja2@3.1.6",
+      "name": "Jinja2",
+      "version": "3.1.6",
+      "purl": "pkg:pypi/jinja2@3.1.6"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/markdown-it-py@4.2.0",
+      "name": "markdown-it-py",
+      "version": "4.2.0",
+      "purl": "pkg:pypi/markdown-it-py@4.2.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/markupsafe@3.0.4",
+      "name": "MarkupSafe",
+      "version": "3.0.4",
+      "purl": "pkg:pypi/markupsafe@3.0.4"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/mdurl@0.1.2",
+      "name": "mdurl",
+      "version": "0.1.2",
+      "purl": "pkg:pypi/mdurl@0.1.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/netmiko@4.8.0",
+      "name": "netmiko",
+      "version": "4.8.0",
+      "purl": "pkg:pypi/netmiko@4.8.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/ntc-templates@9.3.0",
+      "name": "ntc_templates",
+      "version": "9.3.0",
+      "purl": "pkg:pypi/ntc-templates@9.3.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/openpyxl@3.1.5",
+      "name": "openpyxl",
+      "version": "3.1.5",
+      "purl": "pkg:pypi/openpyxl@3.1.5"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/paramiko@5.1.0",
+      "name": "paramiko",
+      "version": "5.1.0",
+      "purl": "pkg:pypi/paramiko@5.1.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pillow@12.3.0",
+      "name": "pillow",
+      "version": "12.3.0",
+      "purl": "pkg:pypi/pillow@12.3.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/psutil@7.2.2",
+      "name": "psutil",
+      "version": "7.2.2",
+      "purl": "pkg:pypi/psutil@7.2.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pyasn1@0.6.4",
+      "name": "pyasn1",
+      "version": "0.6.4",
+      "purl": "pkg:pypi/pyasn1@0.6.4"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pycparser@3.0",
+      "name": "pycparser",
+      "version": "3.0",
+      "purl": "pkg:pypi/pycparser@3.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pycryptodomex@3.23.0",
+      "name": "pycryptodomex",
+      "version": "3.23.0",
+      "purl": "pkg:pypi/pycryptodomex@3.23.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pygments@2.21.0",
+      "name": "Pygments",
+      "version": "2.21.0",
+      "purl": "pkg:pypi/pygments@2.21.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pynacl@1.6.2",
+      "name": "PyNaCl",
+      "version": "1.6.2",
+      "purl": "pkg:pypi/pynacl@1.6.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pyserial@3.5",
+      "name": "pyserial",
+      "version": "3.5",
+      "purl": "pkg:pypi/pyserial@3.5"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pysnmp@7.1.29",
+      "name": "pysnmp",
+      "version": "7.1.29",
+      "purl": "pkg:pypi/pysnmp@7.1.29"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pywin32@311",
+      "name": "pywin32",
+      "version": "311",
+      "purl": "pkg:pypi/pywin32@311"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pyyaml@6.0.3",
+      "name": "PyYAML",
+      "version": "6.0.3",
+      "purl": "pkg:pypi/pyyaml@6.0.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/qrcode@8.0",
+      "name": "qrcode",
+      "version": "8.0",
+      "purl": "pkg:pypi/qrcode@8.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/reportlab@5.0.1",
+      "name": "reportlab",
+      "version": "5.0.1",
+      "purl": "pkg:pypi/reportlab@5.0.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/rich@15.0.0",
+      "name": "rich",
+      "version": "15.0.0",
+      "purl": "pkg:pypi/rich@15.0.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/scp@0.16.2",
+      "name": "scp",
+      "version": "0.16.2",
+      "purl": "pkg:pypi/scp@0.16.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/textfsm@2.1.0",
+      "name": "textfsm",
+      "version": "2.1.0",
+      "purl": "pkg:pypi/textfsm@2.1.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/tzdata@2026.4",
+      "name": "tzdata",
+      "version": "2026.4",
+      "purl": "pkg:pypi/tzdata@2026.4"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/tzlocal@5.4.4",
+      "name": "tzlocal",
+      "version": "5.4.4",
+      "purl": "pkg:pypi/tzlocal@5.4.4"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/waitress@3.0.2",
+      "name": "waitress",
+      "version": "3.0.2",
+      "purl": "pkg:pypi/waitress@3.0.2"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/werkzeug@3.1.9",
+      "name": "Werkzeug",
+      "version": "3.1.9",
+      "purl": "pkg:pypi/werkzeug@3.1.9"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:golang/github.com/caddyserver/caddy/v2@v2.11.6",
+      "name": "github.com/caddyserver/caddy/v2",
+      "version": "2.11.6",
+      "purl": "pkg:golang/github.com/caddyserver/caddy/v2@v2.11.6"
+    },
+    {
+      "type": "platform",
+      "bom-ref": "python",
+      "name": "Python",
+      "version": "3.12.10"
+    }
+  ]
 }

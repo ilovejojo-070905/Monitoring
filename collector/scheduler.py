@@ -245,6 +245,35 @@ def _run_quarantine_proposals_tick():
         health.record_tick_error('scheduler', f"quarantine_proposals: {e}")
 
 
+def _run_access_tick(review=False):
+    """임시 권한 만료 기록(1분) / 계정 점검 알림과 안 쓰는 계정 중지(1시간)."""
+    from collector import access
+    try:
+        (access.review_tick if review else access.tick)()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"access: {e}")
+
+
+def _run_siem_tick():
+    """보안 로그 외부 전송 -- 전송 실패는 siem이 기록하고 알린다(스케줄러 오류가 아님)."""
+    from collector import siem
+    try:
+        siem.tick()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"siem: {e}")
+
+
+def _run_vuln_tick():
+    from collector import vuln_check
+    try:
+        vuln_check.tick()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"vuln_check: {e}")
+
+
 def _run_backup_vault_tick():
     """암호화 백업 -- 실패 기록과 알림은 backup_vault가 한다."""
     import backup_vault
@@ -350,6 +379,11 @@ def start():
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_run_quarantine_proposals_tick, 'interval', minutes=5, id='quarantine_proposals', replace_existing=True,
                        max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_access_tick, 'interval', seconds=60, id='access_tick', replace_existing=True, max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_access_tick, 'interval', minutes=60, args=[True], id='account_review', replace_existing=True,
+                       max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_siem_tick, 'interval', seconds=10, id='siem', replace_existing=True, max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_vuln_tick, 'interval', minutes=60, id='vuln_check', replace_existing=True, max_instances=1, coalesce=True)
     _scheduler.add_job(_run_backup_vault_tick, 'interval', minutes=30, id='backup_vault', replace_existing=True,
                        max_instances=1, coalesce=True)
     _scheduler.add_job(flow_listener.flush, 'interval', seconds=60, id='flow_flush', replace_existing=True)

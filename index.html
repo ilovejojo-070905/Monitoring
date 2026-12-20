@@ -165,7 +165,7 @@
   .page-title h1{font-size:16.5px;font-weight:600;color:var(--chrome-text)}
   .page-title span{font-size:11.5px;color:var(--chrome-text-faint)}
   .status-pills{display:flex;gap:8px}
-  .status-pill{display:flex;align-items:center;gap:6px;font-size:12px;font-family:var(--font-mono);padding:5px 10px;border-radius:20px;background:var(--surface);border:1px solid var(--border)}
+  .status-pill{white-space:nowrap;display:flex;align-items:center;gap:6px;font-size:12px;font-family:var(--font-mono);padding:5px 10px;border-radius:20px;background:var(--surface);border:1px solid var(--border)}
   .status-pill .dot{width:7px;height:7px;border-radius:50%}
   .clock{display:flex;flex-direction:column;align-items:flex-end;padding-left:14px;border-left:1px solid var(--border)}
   .clock .time{font-family:var(--font-mono);font-size:14px;font-weight:600;letter-spacing:.02em;color:var(--chrome-text)}
@@ -671,6 +671,10 @@
 
     <button class="nav-group-label" data-group="navgrp-security">보안<svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
     <div class="nav-group-wrap" id="navgrp-security"><div class="nav-group-inner">
+    <button class="nav-item" data-view="zerotrust" id="nav-zerotrust" style="display:none">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="m8 8 1.2 1.2L11.5 7M8 14l1.2 1.2 2.3-2.2M14 8.5h3M14 14.5h3"/></svg>
+      제로 트러스트 현황
+    </button>
     <button class="nav-item" data-view="pcsecurity">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
       PC 보안 현황 <span class="count" id="nav-count-pcsec">-</span>
@@ -681,7 +685,7 @@
     </button>
     <button class="nav-item" data-view="security">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-      보안 (2FA / API 토큰) <span class="count" id="nav-count-logins" title="승인을 기다리는 로그인" style="display:none"></span>
+      보안 (2FA / API 토큰) <span class="count" id="nav-count-logins" title="승인을 기다리는 로그인과 임시 권한 요청" style="display:none"></span>
     </button>
     </div></div>
 
@@ -742,6 +746,8 @@
       <span id="pageSub">서버 · DB · 네트워크 · 설비 통합 모니터링 개요</span>
     </div>
     <div class="status-pills" id="topStatusPills"></div>
+    <div id="elevBadge" class="pill warn" style="display:none" title="관리자가 승인한 시간 동안만 권한이 올라가 있습니다"><span id="elevBadgeText"></span>
+      <button type="button" class="btn" id="elevBadgeEnd" style="padding:1px 8px;font-size:11px">끝내기</button></div>
     <button class="bell-btn" id="bellBtn" title="최근 이벤트">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
       <span class="bell-badge" id="bellBadge">0</span>
@@ -774,6 +780,7 @@
     <section class="view" data-view="pcfinder" id="view-pcfinder"></section>
     <section class="view" data-view="pcsecurity" id="view-pcsecurity"></section>
     <section class="view" data-view="netsec" id="view-netsec"></section>
+    <section class="view" data-view="zerotrust" id="view-zerotrust"></section>
 
     <!-- ============ FLOW ANALYSIS (NetFlow/sFlow, 4-3) ============ -->
     <section class="view" data-view="flowanalysis" id="view-flowanalysis"></section>
@@ -829,6 +836,7 @@
     </select>
   </div>
   <div class="field" style="margin-bottom:8px"><label>새 비밀번호 (선택, 8자 이상)</label><input type="password" id="ue-password" placeholder="변경하려면 입력"></div>
+  <div id="ue-scope" style="margin-bottom:8px"></div>
   <div id="userEditError" style="color:var(--crit);font-size:12px;min-height:16px;margin-bottom:8px"></div>
   <div class="confirm-actions">
     <button type="button" class="btn" id="userEditCancelBtn">취소</button>
@@ -1258,6 +1266,8 @@ async function apiFetch(url, opts){
   if(r.status === 403){
     try{
       const peek = await r.clone().json();
+      // 담당 장비가 아니라서 막힘: 결과를 확인하지 않는 버튼(장애 확인 등)도 있어 여기서 알린다
+      if(peek && peek.scopeRefused) showToast({severity:'warn', category:'권한', source:'담당 장비', message:peek.error});
       // 이미 보안 화면에 있으면(그 화면의 관리자 전용 카드들이 같은 이유로
       // 막힌 경우) 경고창을 또 띄우지 않는다 -- 카드 안에 사유를 보여준다.
       if(peek && peek.error === 'totp_enrollment_required' && currentView !== 'security'){
@@ -1291,6 +1301,8 @@ function applyRoleUI(){
   if(registerNav) registerNav.style.display = isOperatorPlus ? '' : 'none';
   const channelsNav = $('#nav-channels');
   if(channelsNav) channelsNav.style.display = isOperatorPlus ? '' : 'none';
+  const ztNav = $('#nav-zerotrust');
+  if(ztNav) ztNav.style.display = isAdmin ? '' : 'none';
   const backupNav = $('#nav-backup');
   if(backupNav) backupNav.style.display = isAdmin ? '' : 'none';
   const publicStatusNav = $('#nav-publicstatus');
@@ -1575,6 +1587,8 @@ async function syncState(){
     }));
     if(j.serverInfo) SERVER_INFO = j.serverInfo;
     PENDING_LOGINS = j.pendingLogins || 0;
+    PENDING_ELEVATIONS = j.pendingElevations || 0;
+    onMyRole(j.me);
     QUARANTINE_PROPOSALS = j.quarantineProposals || 0;
     DEVICE_LLDP_LINKS = j.deviceLinks || [];
     rebuildTopology();
@@ -5567,6 +5581,12 @@ function renderSecuritySkeleton(){
       <div id="logins-msg" style="font-size:12px"></div>
       <div id="logins-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
+    <div class="card" id="elev-card">
+      <div class="card-head"><div><h3>임시 권한</h3><span class="sub">평소에는 낮은 권한으로 쓰고, 필요할 때만 이유를 적어 잠깐 높은 권한을 받습니다. 시간이 지나면 저절로 돌아갑니다. 임시 관리자는 계정·보안 정책·백업 설정을 바꿀 수 없습니다.</span></div></div>
+      <div id="elev-form"></div>
+      <div id="elev-msg" style="font-size:12px;margin-bottom:6px"></div>
+      <div id="elev-body"><div class="empty-note">불러오는 중…</div></div>
+    </div>
     <div class="card" id="agenttls-card" style="display:none">
       <div class="card-head"><div><h3>에이전트 통신 암호화</h3><span class="sub">서버·PC 에이전트(1.9.0 이상)가 HTTPS로 보고합니다. 연결이 안 되면 자동으로 예전 방식으로 보고를 이어갑니다.</span></div></div>
       <div id="agenttls-body"><div class="empty-note">불러오는 중…</div></div>
@@ -5815,6 +5835,7 @@ function renderSecurity(){
   // Settings page, same "load once" rule as renderChannels() -- a periodic
   // re-render would wipe an in-progress QR/code-confirm or token-create form.
   if(CURRENT_ROLE==='ADMIN') renderLogins();      // 입력 칸이 없는 목록이라 계속 새로 읽는다
+  renderElevations();
   if(securityLoaded) return;
   securityLoaded = true;
   renderTotpBody();
@@ -7993,9 +8014,13 @@ function renderUsersSkeleton(){
     <div class="card">
       <div class="card-head"><div><h3>계정 목록</h3><span class="sub" id="user-count-sub"></span></div></div>
       <div class="table-wrap"><table class="data reg-device-table">
-        <thead><tr><th>아이디</th><th>역할</th><th>생성일</th><th>마지막 로그인</th><th>상태</th><th>2FA</th><th></th></tr></thead>
+        <thead><tr><th>아이디</th><th>역할</th><th>생성일</th><th>마지막 로그인</th><th>상태</th><th>2FA</th><th>담당 장비</th><th></th></tr></thead>
         <tbody id="user-tbody"></tbody>
       </table></div>
+    </div>
+    <div class="card" id="review-card" style="display:none">
+      <div class="card-head"><div><h3>계정 정기 점검</h3><span class="sub">계속 쓸 계정인지 주기적으로 확인합니다. 안 쓰는 계정은 공격에 쓰이기 쉬우니 중지하세요.</span></div></div>
+      <div id="review-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
   `;
   $('#userAddForm').addEventListener('submit', async (e)=>{
@@ -8019,7 +8044,8 @@ async function renderUsers(){
   const r = await apiFetch('/api/users');
   if(!r.ok) return;
   const j = await r.json();
-  const users = j.users||[];
+  const users = USERS_LIST = j.users||[];
+  renderAccountReview();
   $('#user-count-sub').textContent = `총 ${users.length}개 계정`;
   const now = Date.now();
   $('#user-tbody').innerHTML = users.map(u=>{
@@ -8045,15 +8071,16 @@ async function renderUsers(){
       <td class="mono">${u.last_login_at ? new Date(u.last_login_at).toLocaleString('ko-KR') : '-'}</td>
       <td>${statusHtml}</td>
       <td>${u.totp_enabled ? '<span class="pill good">사용 중</span>' : (u.role==='ADMIN' ? '<span class="pill crit">미설정</span>' : '<span class="pill neutral">사용 안 함</span>')}</td>
-      <td style="display:flex;gap:6px;flex-wrap:wrap">
+      <td style="font-size:12px">${scopeText(u)}</td>
+      <td style="white-space:nowrap"><div style="display:flex;gap:6px">
         ${canManage ? `<button type="button" class="btn" style="color:var(--chip-active)" data-edituser="${u.id}" data-role="${u.role}" data-username="${escapeHtml(u.username)}">수정</button>` : ''}
         ${canManage && locked ? `<button type="button" class="btn" data-unlock="${u.id}">잠금 해제</button>` : ''}
         ${canManage && u.totp_enabled ? `<button type="button" class="btn" data-totpreset="${u.id}">2FA 초기화</button>` : ''}
         ${canManage && u.username!==CURRENT_USER ? `<button type="button" class="btn" style="color:${inactive?'var(--good)':'var(--warn)'}" data-toggleactive="${u.id}" data-active="${u.is_active?1:0}">${inactive?'활성화':'비활성화'}</button>` : ''}
         ${canManage && u.username!==CURRENT_USER ? `<button type="button" class="btn" style="color:var(--crit)" data-deluser="${u.id}">삭제</button>` : ''}
-      </td>
+      </div></td>
     </tr>`;
-  }).join('') || `<tr><td colspan="7"><div class="empty-note">계정이 없습니다</div></td></tr>`;
+  }).join('') || `<tr><td colspan="8"><div class="empty-note">계정이 없습니다</div></td></tr>`;
   $$('#user-tbody [data-deluser]').forEach(b=> b.addEventListener('click', async ()=>{
     if(!(await showConfirm('이 계정을 삭제할까요?', {title:'계정 삭제', okText:'삭제'}))) return;
     const r = await apiFetch('/api/users/'+b.dataset.deluser, {method:'DELETE'});
@@ -8097,6 +8124,11 @@ function openUserEditModal(userId, username, role){
   $('#ue-role').value = role;
   $('#ue-password').value = '';
   $('#userEditError').textContent = '';
+  // 담당 장비는 관리자만, 관리자가 아닌 계정에 정한다
+  const scope = (USERS_LIST.find(u=>String(u.id)===String(userId))||{}).device_scope || null;
+  $('#ue-scope').innerHTML = '';
+  const showScope = ()=>{ $('#ue-scope').style.display = $('#ue-role').value==='ADMIN' ? 'none' : ''; };
+  if(CURRENT_ROLE==='ADMIN'){ drawScopePicker(scope); showScope(); $('#ue-role').onchange = showScope; }
   $('#userEditOverlay').classList.add('show');
   $('#userEditModal').classList.add('show');
   function close(){
@@ -8116,6 +8148,9 @@ function openUserEditModal(userId, username, role){
     const body = {};
     if(newRole !== role) body.role = newRole;
     if(newPassword) body.password = newPassword;
+    const picked = newRole==='ADMIN' ? undefined : readScopePicker();
+    const same = (a, b)=> JSON.stringify(a && [[...a.groups].sort(), [...a.devices].sort()]) === JSON.stringify(b && [[...b.groups].sort(), [...b.devices].sort()]);
+    if(picked !== undefined && !same(picked, scope)) body.deviceScope = picked;
     if(!Object.keys(body).length){ close(); return; }
     const r = await apiFetch('/api/users/'+userId, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
     const j = await r.json();
@@ -9528,6 +9563,298 @@ function drawAgentPending(e, catLabel){
   }
 }
 
+/* ================= 임시 권한 (제로 트러스트 3단계, collector/access.py, 2026-12-20) =================
+   로그인 승인 카드처럼 5초에 한 번만 읽고, 내용이 같으면 다시 그리지 않는다. 요청 입력 칸은 한 번만 그린다. */
+let ELEVATION = null, PENDING_ELEVATIONS = 0, elevSeenAt = 0, elevSeenKey = '', elevShown = '';
+function onMyRole(me){
+  if(!me) return;
+  ELEVATION = me.elevation;
+  // 임시 권한이 시작되거나 끝나면 화면 전체(메뉴, 관리자 전용 카드)를 그 권한에 맞게 다시 연다
+  if(CURRENT_ROLE && me.role && me.role !== CURRENT_ROLE) location.reload();
+}
+function refreshElevationBadge(){
+  const el = $('#elevBadge'); if(!el) return;
+  el.style.display = ELEVATION ? '' : 'none';
+  if(!ELEVATION) return;
+  el.dataset.id = ELEVATION.id;
+  $('#elevBadgeText').textContent = `임시 ${ROLE_LABEL[CURRENT_ROLE]||CURRENT_ROLE} · ${Math.max(1, Math.ceil((ELEVATION.expiresAt - Date.now())/60000))}분 남음`;
+}
+async function elevAct(id, act){
+  const r = await apiFetch(`/api/access/elevations/${id}/${act}`, {method:'POST'});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || '처리 실패');
+}
+async function renderElevations(force){
+  const body = $('#elev-body'); if(!body) return;
+  const key = PENDING_ELEVATIONS + '/' + (ELEVATION ? ELEVATION.id : 0);
+  if(!force && Date.now() - elevSeenAt < 5000 && elevSeenKey === key) return;
+  elevSeenAt = Date.now(); elevSeenKey = key;
+  let d;
+  try{
+    const r = await apiFetch('/api/access/elevations');
+    if(!r.ok){ body.innerHTML = '<div class="empty-note">불러오기 실패</div>'; elevShown = ''; return; }
+    d = await r.json();
+  }catch(e){ return; }
+  const say = (ok, t)=>{ const m = $('#elev-msg'); m.style.color = ok ? 'var(--good)' : 'var(--crit)'; m.textContent = t; };
+  const live = d.items.find(x=>x.status==='pending' || x.status==='active');
+  const form = $('#elev-form');
+  if(!form.dataset.ready && !d.admin){
+    form.dataset.ready = '1';
+    const roles = ['OPERATOR','ADMIN'].filter(r=> ROLE_RANK_CLIENT[r] > ROLE_RANK_CLIENT[d.baseRole]);
+    form.innerHTML = `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px">
+      <div class="field" style="width:130px"><label>필요한 권한</label><select id="elev-role">${roles.map(r=>`<option value="${r}">${ROLE_LABEL[r]||r}</option>`).join('')}</select></div>
+      <div class="field" style="width:110px"><label>사용 시간</label><select id="elev-min">${d.minutes.map(m=>`<option value="${m}">${m < 60 ? m+'분' : (m/60)+'시간'}</option>`).join('')}</select></div>
+      <div class="field" style="flex:1;min-width:180px"><label>필요한 이유</label><input type="text" id="elev-reason" maxlength="200" placeholder="예: 3층 스위치 포트 설정 변경"></div>
+      <button type="button" class="btn primary" id="elev-ask">요청</button></div>`;
+    $('#elev-ask').addEventListener('click', async ()=>{
+      const b = $('#elev-ask'); b.disabled = true;
+      try{
+        const r = await apiFetch('/api/access/elevations', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({role: $('#elev-role').value, minutes: parseInt($('#elev-min').value), reason: $('#elev-reason').value})});
+        const j = await r.json();
+        if(!r.ok) throw new Error(j.error || '요청 실패');
+        $('#elev-reason').value = '';
+        say(true, '요청했습니다. 관리자가 승인하면 이 화면이 자동으로 바뀝니다.');
+      }catch(e){ say(false, e.message); }
+      b.disabled = false; renderElevations(true);
+    });
+  }
+  form.style.display = d.admin || live ? 'none' : '';
+  const st = {pending:'<span class="pill warn">승인 대기</span>', active:'<span class="pill info">사용 중</span>', denied:'<span class="pill neutral">거절</span>', ended:'<span class="pill neutral">끝냄</span>', expired:'<span class="pill neutral">시간 종료</span>'};
+  const span = m => m < 60 ? m + '분' : (m/60) + '시간';
+  const waiting = d.admin ? d.items.filter(x=>x.status==='pending') : [], rest = d.items.filter(x=>!waiting.includes(x));
+  const html = waiting.map(x=>`<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px 14px;margin-bottom:10px;border:1px solid var(--warn);border-radius:8px;background:var(--warn-soft)">
+      <div style="flex:1;min-width:200px;font-size:12.5px;line-height:1.6"><b>${escapeHtml(x.username)}</b> 계정이 <b>${ROLE_LABEL[x.toRole]||x.toRole}</b> 권한을 <b>${span(x.minutes)}</b> 동안 요청했습니다 (지금은 ${ROLE_LABEL[x.fromRole]||x.fromRole})<br>
+        이유: ${escapeHtml(x.reason)}<br><span class="mono">${escapeHtml(x.ip||'-')}</span> · ${fmtWhen(x.createdAt)}</div>
+      <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-elev-act="approve" data-id="${x.id}">승인</button>
+        <button type="button" class="btn" data-elev-act="deny" data-id="${x.id}">거절</button></div></div>`).join('') + (rest.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>계정</th><th>권한</th><th>이유</th><th>요청</th><th>처리</th><th></th></tr></thead><tbody>${rest.map(x=>`
+    <tr><td>${st[x.status]||''}</td><td><b>${escapeHtml(x.username)}</b> <span class="mono" style="font-size:11px;color:var(--text-dim)">${escapeHtml(x.ip||'')}</span></td>
+      <td style="white-space:nowrap">${ROLE_LABEL[x.fromRole]||x.fromRole} → <b>${ROLE_LABEL[x.toRole]||x.toRole}</b> · ${span(x.minutes)}</td><td style="font-size:12px;white-space:normal;min-width:140px">${escapeHtml(x.reason)}</td>
+      <td style="font-size:11px">${fmtWhen(x.createdAt)}</td>
+      <td style="font-size:11px">${x.decidedBy ? escapeHtml(x.decidedBy) + ' · ' : ''}${x.status==='active' ? fmtWhen(x.expiresAt) + '까지' : x.endedAt ? fmtWhen(x.endedAt) + ' 종료' : fmtWhen(x.decidedAt)}</td>
+      <td style="white-space:nowrap">${x.status==='active' || x.status==='pending' ? `<button type="button" class="btn" style="padding:3px 10px;font-size:11.5px" data-elev-act="end" data-id="${x.id}">${x.status==='pending' ? '요청 취소' : '끝내기'}</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+    : waiting.length ? '' : `<div class="empty-note">${d.admin ? '임시 권한을 요청한 계정이 없습니다.' : '요청한 적이 없습니다.'}</div>`);
+  if(html === elevShown || uiPointerActive) return;
+  elevShown = html;
+  body.innerHTML = html;
+  $$('#elev-body [data-elev-act]').forEach(b=> b.addEventListener('click', async ()=>{
+    const act = b.dataset.elevAct;
+    b.disabled = true;
+    try{ await elevAct(b.dataset.id, act); say(true, {approve:'승인했습니다. 시간이 지나면 저절로 원래 권한으로 돌아갑니다.', deny:'거절했습니다.', end:'끝냈습니다.'}[act]); }
+    catch(e){ say(false, e.message); }
+    b.disabled = false; renderElevations(true);
+  }));
+}
+
+/* ================= 담당 장비 선택 (계정 수정 창) ================= */
+let USERS_LIST = [], reviewEntered = false;
+function scopeText(u){
+  if(u.role === 'ADMIN') return '<span style="color:var(--text-dim)">모든 장비</span>';
+  const s = u.device_scope;
+  if(!s) return u.role === 'OPERATOR' ? '모든 장비' : '<span style="color:var(--text-dim)">-</span>';
+  const names = [...s.groups.map(g=>'그룹 ' + g), ...s.devices.map(id=>{ const e = findEntity(id); return e ? e.name : id; })];
+  return `<span title="${escapeHtml(names.join(', '))}">${escapeHtml(names.slice(0, 2).join(', '))}${names.length > 2 ? ` 외 ${names.length-2}` : ''}</span>` || '없음';
+}
+async function drawScopePicker(scope){
+  const box = $('#ue-scope'); if(!box) return;
+  const all = [...SERVERS,...DBS,...NETS,...FACS];
+  let groups = [...new Set(all.map(e=>e.group).filter(Boolean))];
+  try{ const j = await (await apiFetch('/api/groups')).json(); groups = [...new Set([...groups, ...(j.groups||[]).map(g=>g.name)])]; }catch(e){}
+  groups.sort();
+  const on = scope || {groups:[], devices:[]};
+  const row = (kind, v, label, sub) => `<label data-scope-row="${escapeHtml((label+' '+sub).toLowerCase())}" style="display:flex;gap:7px;align-items:center;padding:3px 0;font-size:12.5px;cursor:pointer"><input type="checkbox" data-scope-${kind}="${escapeHtml(v)}" ${on[kind==='group'?'groups':'devices'].includes(v)?'checked':''}> ${escapeHtml(label)} <span style="color:var(--text-dim);font-size:11px">${escapeHtml(sub)}</span></label>`;
+  box.innerHTML = `
+    <label style="display:block;font-size:12px;margin-bottom:4px">담당 장비 <span style="color:var(--text-dim)">(바꿀 수 있는 장비. 조회는 모두 됩니다)</span></label>
+    <div style="display:flex;gap:14px;font-size:12.5px;margin-bottom:6px">
+      <label style="display:flex;gap:5px;align-items:center"><input type="radio" name="ue-scope-mode" value="all" ${scope?'':'checked'}> 모든 장비</label>
+      <label style="display:flex;gap:5px;align-items:center"><input type="radio" name="ue-scope-mode" value="some" ${scope?'checked':''}> 고른 그룹·장비만</label></div>
+    <div id="ue-scope-list" style="${scope?'':'display:none'}">
+      <div class="field" style="margin-bottom:6px"><input type="text" id="ue-scope-find" placeholder="이름·IP로 찾기"></div>
+      <div style="max-height:210px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px 10px">
+        ${groups.length ? `<div style="font-size:11px;color:var(--text-dim)">그룹 (나중에 추가되는 장비도 포함)</div>${groups.map(g=>row('group', g, g, all.filter(e=>e.group===g).length + '대')).join('')}` : ''}
+        <div style="font-size:11px;color:var(--text-dim);margin-top:6px">장비</div>
+        ${all.map(e=>row('device', e.id, e.name, e.ip||'')).join('') || '<div class="empty-note">등록된 장비가 없습니다</div>'}</div>
+      <div style="font-size:11px;color:var(--text-dim);margin-top:4px">이렇게 제한한 계정은 알림 채널·사용자·전체 임계치처럼 전체에 영향을 주는 설정도 바꿀 수 없습니다.</div></div>`;
+  $$('[name="ue-scope-mode"]', box).forEach(r=> r.addEventListener('change', ()=>{ $('#ue-scope-list').style.display = r.value==='some' && r.checked ? '' : 'none'; }));
+  $('#ue-scope-find').addEventListener('input', e=>{ const q = e.target.value.trim().toLowerCase(); $$('[data-scope-row]', box).forEach(l=> l.style.display = l.dataset.scopeRow.includes(q) ? 'flex' : 'none'); });
+}
+function readScopePicker(){
+  const some = $('#ue-scope [name="ue-scope-mode"][value="some"]');
+  if(!some) return undefined;
+  if(!some.checked) return null;
+  return {groups: $$('#ue-scope [data-scope-group]').filter(x=>x.checked).map(x=>x.dataset.scopeGroup), devices: $$('#ue-scope [data-scope-device]').filter(x=>x.checked).map(x=>x.dataset.scopeDevice)};
+}
+
+/* ================= 계정 정기 점검 ================= */
+async function renderAccountReview(force){
+  const card = $('#review-card'); if(!card || CURRENT_ROLE !== 'ADMIN') return;
+  if(reviewEntered && !force) return;            // 고르는 중에 다시 그려 지우지 않게 화면에 들어올 때 한 번만
+  reviewEntered = true;
+  card.style.display = '';
+  const body = $('#review-body');
+  let d;
+  try{
+    const r = await apiFetch('/api/access/review');
+    if(!r.ok){ body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; return; }
+    d = await r.json();
+  }catch(e){ reviewEntered = false; return; }
+  const s = d.settings, opt = (list, v) => list.map(([k,t])=>`<option value="${k}" ${k===v?'selected':''}>${t}</option>`).join('');
+  body.innerHTML = `
+    <div style="font-size:12.5px;margin-bottom:10px">${d.last ? `마지막 점검 <b>${fmtWhen(d.last.at)}</b> (${escapeHtml(d.last.by)}) · ${d.last.total}개 중 ${d.last.disabled.length}개 중지` : '아직 점검한 적이 없습니다.'}
+      ${d.dueAt ? ` · 다음 점검 <b style="color:${d.overdue?'var(--crit)':'inherit'}">${new Date(d.dueAt).toLocaleDateString('ko-KR')}${d.overdue?' (지남)':''}</b>` : ''}</div>
+    <div class="table-wrap"><table class="data"><thead><tr><th>계정</th><th>역할</th><th>마지막 사용</th><th>확인할 점</th><th>결정</th></tr></thead><tbody>${d.accounts.map(a=>`
+      <tr><td><b>${escapeHtml(a.username)}</b></td><td>${ROLE_LABEL[a.role]||a.role}</td><td style="font-size:11px">${a.lastUsedAt ? fmtWhen(a.lastUsedAt) : '-'}</td>
+        <td style="font-size:12px;white-space:normal">${a.notes.map(n=>`<span class="pill ${a.idle && n===a.notes[0] ? 'crit' : 'warn'}" style="margin:1px 4px 1px 0">${escapeHtml(n)}</span>`).join('') || '<span class="pill good">이상 없음</span>'}</td>
+        <td><select data-review="${a.id}" ${a.username===CURRENT_USER?'disabled':''}><option value="keep">계속 사용</option><option value="disable">중지</option></select></td></tr>`).join('')}</tbody></table></div>
+    <div style="display:flex;gap:10px;align-items:center;margin:10px 0 0;flex-wrap:wrap"><button type="button" class="btn primary" id="review-done">점검 완료</button>
+      <span style="font-size:11.5px;color:var(--text-dim)">중지한 계정은 로그인할 수 없고, 위 계정 목록에서 다시 활성화할 수 있습니다.</span><span id="review-msg" style="font-size:12px"></span></div>
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+      <label>점검 주기 <select id="review-interval">${opt([[0,'알리지 않음'],[30,'1개월'],[90,'3개월'],[180,'6개월'],[365,'1년']], s.intervalDays)}</select></label>
+      <label>안 쓰는 계정 기준 <select id="review-idle">${opt([[30,'30일'],[60,'60일'],[90,'90일'],[180,'180일']], s.idleDays)}</select></label>
+      <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="review-auto" ${s.autoDisable?'checked':''}> 안 쓰는 계정 자동 중지 (관리자 계정은 제외)</label>
+      <button type="button" class="btn" id="review-save">설정 저장</button><span id="review-save-msg" style="font-size:11.5px"></span></div>`;
+  const call = async (path, method, data)=>{ const r = await apiFetch(path, {method, headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)}); const j = await r.json(); if(!r.ok) throw new Error(j.error || '처리 실패'); return j; };
+  $('#review-done').addEventListener('click', async ()=>{
+    const dec = {}; $$('#review-body [data-review]').forEach(x=>{ dec[x.dataset.review] = x.value; });
+    const off = d.accounts.filter(a=>dec[a.id]==='disable').map(a=>a.username), m = $('#review-msg');
+    if(!await showConfirm(off.length ? `다음 계정을 중지할까요?\n\n${off.join(', ')}\n\n지금 로그인해 있어도 바로 쓸 수 없게 됩니다.` : `${d.accounts.length}개 계정을 모두 계속 사용합니다.`, {title:'계정 점검 완료', okText:'완료'})) return;
+    try{ await call('/api/access/review', 'POST', {decisions: dec}); await renderAccountReview(true); renderUsers(); const k = $('#review-msg'); k.style.color = 'var(--good)'; k.textContent = '점검을 마쳤습니다.'; }
+    catch(e){ m.style.color = 'var(--crit)'; m.textContent = e.message; }
+  });
+  $('#review-save').addEventListener('click', async ()=>{
+    try{
+      await call('/api/access/review/settings', 'PUT', {intervalDays: parseInt($('#review-interval').value), idleDays: parseInt($('#review-idle').value), autoDisable: $('#review-auto').checked});
+      await renderAccountReview(true); const k = $('#review-save-msg'); k.style.color = 'var(--good)'; k.textContent = '저장했습니다';
+    }catch(e){ const k = $('#review-save-msg'); k.style.color = 'var(--crit)'; k.textContent = e.message; }
+  });
+}
+
+/* ================= 제로 트러스트 현황 (collector/zt_status.py, vuln_check.py, siem.py) ================= */
+let ztEntered = false;
+const ZT_LABEL = {good:['good','적용됨'], warn:['warn','주의'], crit:['crit','위험'], unknown:['neutral','확인 안 됨']};
+function renderZtSkeleton(){
+  $('#view-zerotrust').innerHTML = `
+    <div class="card"><div class="card-head"><div><h3>적용 현황</h3><span class="sub">기능이 있는지가 아니라, 지금 켜져 있고 제대로 되고 있는지를 봅니다.</span></div>
+      <button type="button" class="btn" id="zt-reload" style="margin-left:auto">다시 확인</button></div><div id="zt-body"><div class="empty-note">불러오는 중…</div></div></div>
+    <div class="card" id="zt-vuln"><div class="card-head"><div><h3>소프트웨어 취약점 점검</h3><span class="sub">InfraSight 서버가 쓰는 소프트웨어의 버전을 공개 취약점 DB(osv.dev)와 비교합니다. 밖으로 보내는 것은 소프트웨어 이름과 버전뿐입니다.</span></div></div><div id="vuln-body"></div></div>
+    <div class="card" id="zt-siem"><div class="card-head"><div><h3>보안 로그 외부 전송 (SIEM)</h3><span class="sub">감사 로그와 보안 이벤트를 다른 로그 서버로 바로 보냅니다. 이 서버가 침해돼 로그가 지워져도 사본이 남습니다.</span></div></div><div id="siem-body"></div></div>`;
+  $('#zt-reload').addEventListener('click', ()=> renderZtOverview());
+}
+function renderZt(){
+  if(ztEntered || CURRENT_ROLE !== 'ADMIN') return;
+  ztEntered = true;
+  renderZtOverview(); renderVulns(); renderSiem();
+}
+async function ztGet(path, box){
+  try{
+    const r = await apiFetch(path);
+    if(r.ok) return await r.json();
+    box.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`;
+  }catch(e){ box.innerHTML = '<div class="empty-note">불러오기 실패</div>'; }
+  return null;
+}
+async function ztSend(path, method, data){
+  const r = await apiFetch(path, {method, headers:{'Content-Type':'application/json'}, body: JSON.stringify(data||{})});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || '처리 실패');
+  return j;
+}
+async function renderZtOverview(){
+  const body = $('#zt-body'), d = await ztGet('/api/security/zero-trust', body);
+  if(!d) return;
+  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln'};
+  body.innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px"><b>${d.total}개 항목 중 ${c.good}개 적용됨</b>
+      ${c.crit?`<span class="pill crit">위험 ${c.crit}</span>`:''}${c.warn?`<span class="pill warn">주의 ${c.warn}</span>`:''}${c.unknown?`<span class="pill neutral">확인 안 됨 ${c.unknown}</span>`:''}
+      <span style="font-size:11px;color:var(--text-dim)">${fmtWhen(d.at)} 기준</span></div>
+    ${d.pillars.map(p=>`<div style="margin-bottom:12px"><div style="font-size:12px;font-weight:700;color:var(--text-dim);margin-bottom:4px">${escapeHtml(p)}</div>
+      ${d.items.filter(i=>i.pillar===p).map(i=>`<div style="display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--border);font-size:12.5px">
+        <span class="pill ${ZT_LABEL[i.status][0]}" style="min-width:62px;justify-content:center">${ZT_LABEL[i.status][1]}</span><b style="min-width:170px">${escapeHtml(i.title)}</b>
+        <span style="flex:1;min-width:200px;color:var(--text-dim)">${escapeHtml(i.text)}</span>
+        ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:11.5px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
+  $$('#zt-body [data-zt-go]').forEach(b=> b.addEventListener('click', ()=>{
+    if(b.dataset.ztCard) $('#'+b.dataset.ztCard).scrollIntoView({behavior:'smooth'}); else switchView(b.dataset.ztGo);
+  }));
+}
+function verCmp(a, b){
+  const x = (a.match(/\d+/g)||[]).map(Number), y = (b.match(/\d+/g)||[]).map(Number);
+  for(let i=0; i<Math.max(x.length, y.length); i++){ const d = (x[i]||0) - (y[i]||0); if(d) return d; }
+  return 0;
+}
+async function renderVulns(given){
+  const body = $('#vuln-body'), d = given || await ztGet('/api/security/vulnerabilities', body);
+  if(!d) return;
+  const lv = {CRITICAL:['crit','매우 높음'], HIGH:['crit','높음'], MODERATE:['warn','보통'], LOW:['neutral','낮음'], UNKNOWN:['neutral','등급 없음']}, order = Object.keys(lv);
+  const packs = {};
+  d.vulns.forEach(v=> (packs[v.package] = packs[v.package] || []).push(v));
+  const pill = l => `<span class="pill ${lv[l][0]}">${lv[l][1]}</span>`;
+  body.innerHTML = `
+    <div style="display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12.5px">
+      <button type="button" class="btn primary" id="vuln-run" ${d.running?'disabled':''}>${d.running?'점검하는 중…':'지금 점검'}</button>
+      <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="vuln-auto" ${d.auto?'checked':''}> 1주일마다 자동 점검</label>
+      <a href="/api/security/sbom" download style="color:var(--info);font-size:12px">구성 목록(SBOM) 받기</a>
+      <span style="color:var(--text-dim)">${d.checkedAt ? `${fmtWhen(d.checkedAt)} · 소프트웨어 ${d.packages}개 확인` : '아직 점검한 적이 없습니다'}</span></div>
+    ${d.error ? `<div style="font-size:12px;color:var(--crit);margin-bottom:8px">${escapeHtml(d.error)} (${fmtWhen(d.errorAt)})</div>` : ''}
+    ${Object.entries(packs).map(([name, vs])=>{
+      const open = vs.filter(v=>!v.ignored), shown = open.length ? open : vs, worst = order.find(l=>shown.some(v=>v.level===l));
+      const fixes = shown.map(v=>v.fixed.filter(f=>verCmp(f, v.version) > 0)[0]), fix = fixes.every(Boolean) ? fixes.sort(verCmp).pop() : null;
+      return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;font-size:12.5px">
+        <div style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap">${open.length ? pill(worst) : '<span class="pill neutral">해당 없음</span>'}<b>${escapeHtml(name)} ${escapeHtml(vs[0].version)}</b>
+          <span style="flex:1;min-width:160px;color:var(--text-dim)">취약점 ${vs.length}건${fix ? ` · <b>${escapeHtml(fix)}</b> 이상에서 해결` : ' · 해결되지 않은 것이 있음'}</span>
+          <button type="button" class="btn" style="padding:3px 10px;font-size:11.5px" data-vuln-ign="${escapeHtml(name)}" data-undo="${open.length?'':'1'}">${open.length ? '해당 없음으로 표시' : '되돌리기'}</button></div>
+        ${open.length ? '' : `<div style="color:var(--text-dim);margin-top:4px">이유: ${escapeHtml(vs[0].ignored.reason)} (${escapeHtml(vs[0].ignored.by)}, ${fmtWhen(vs[0].ignored.at)})</div>`}
+        <div data-vuln-form="${escapeHtml(name)}" style="display:none;gap:6px;margin-top:8px"><input type="text" maxlength="200" placeholder="이유 (예: 이 기능을 쓰지 않음)" style="flex:1;min-width:0"><button type="button" class="btn primary">저장</button></div>
+        <details style="margin-top:6px"><summary style="cursor:pointer;color:var(--text-dim);font-size:12px">자세히</summary>${vs.map(v=>`<div style="padding:6px 0;border-top:1px solid var(--border);margin-top:4px">${pill(v.level)} <a href="${escapeHtml(v.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--info)">${escapeHtml(v.id)}</a> <span style="color:var(--text-dim)">${escapeHtml(v.summary)}</span></div>`).join('')}</details></div>`;
+    }).join('') || (d.checkedAt ? '<div class="empty-note">알려진 취약점이 없습니다.</div>' : '')}
+    <div id="vuln-msg" style="font-size:12px;color:var(--crit)"></div>
+    <div style="font-size:11.5px;color:var(--text-dim);margin-top:6px">알려주기만 하고 스스로 업데이트하지 않습니다(해결은 InfraSight 패치로 합니다). Windows와 Python(${escapeHtml(d.python)}) 자체, PC에 설치된 에이전트는 이 점검에 포함되지 않습니다.</div>`;
+  const run = async fn => { try{ renderVulns(await fn()); }catch(e){ $('#vuln-msg').textContent = e.message; } };
+  $('#vuln-run').addEventListener('click', ()=> run(()=> ztSend('/api/security/vulnerabilities/check', 'POST')));
+  $('#vuln-auto').addEventListener('change', e=> run(()=> ztSend('/api/security/vulnerabilities/auto', 'PUT', {auto: e.target.checked})));
+  const ign = (name, reason)=> run(()=> ztSend('/api/security/vulnerabilities/ignore', 'POST', {package: name, reason}));
+  $$('#vuln-body [data-vuln-ign]').forEach(b=> b.addEventListener('click', ()=>{
+    if(b.dataset.undo){ ign(b.dataset.vulnIgn, null); return; }
+    const f = $$('#vuln-body [data-vuln-form]').find(x=>x.dataset.vulnForm===b.dataset.vulnIgn);
+    f.style.display = 'flex'; f.querySelector('input').focus();
+    f.querySelector('button').onclick = ()=>{ const v = f.querySelector('input').value.trim(); if(v) ign(b.dataset.vulnIgn, v); else f.querySelector('input').focus(); };
+  }));
+  if(d.running) setTimeout(async ()=>{
+    if(currentView !== 'zerotrust') { ztEntered = false; return; }
+    const n = await ztGet('/api/security/vulnerabilities', body);
+    if(n){ renderVulns(n); if(!n.running) renderZtOverview(); }
+  }, 1500);
+}
+async function renderSiem(given){
+  const body = $('#siem-body'), d = given || await ztGet('/api/security/siem', body);
+  if(!d) return;
+  const s = d.settings, sel = (id, list, v)=> `<select id="${id}">${list.map(([k,t])=>`<option value="${k}" ${k===v?'selected':''}>${t}</option>`).join('')}</select>`;
+  body.innerHTML = `
+    <div style="font-size:12.5px;margin-bottom:10px">${!s.enabled ? '<span class="pill neutral">꺼짐</span>' : d.error ? `<span class="pill crit">전송 실패</span> ${escapeHtml(d.error)} · 기다리는 로그 ${d.waiting}건` : `<span class="pill good">전송 중</span> ${d.lastOkAt ? '마지막 전송 ' + fmtWhen(d.lastOkAt) : '아직 보낸 로그가 없습니다'}${d.waiting ? ` · 기다리는 로그 ${d.waiting}건` : ''}`}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+      <div class="field" style="flex:1;min-width:180px"><label>로그 서버 주소</label><input type="text" id="siem-host" value="${escapeHtml(s.host)}" placeholder="예: 192.168.30.50" autocomplete="off"></div>
+      <div class="field" style="width:150px"><label>전송 방식</label>${sel('siem-proto', [['tls','TLS (암호화)'],['tcp','TCP'],['udp','UDP']], s.protocol)}</div>
+      <div class="field" style="width:90px"><label>포트</label><input type="number" id="siem-port" min="1" max="65535" value="${s.port}"></div>
+      <div class="field" style="width:130px"><label>형식</label>${sel('siem-format', [['cef','CEF'],['json','JSON']], s.format)}</div></div>
+    <div id="siem-proto-note" style="font-size:11.5px;color:var(--text-dim);margin-top:6px"></div>
+    <details id="siem-ca-box" style="margin-top:6px;font-size:12px" ${s.caPem?'open':''}><summary style="cursor:pointer;color:var(--text-dim)">로그 서버의 CA 인증서 (사설 인증서를 쓸 때만)</summary>
+      <textarea id="siem-ca" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----" style="width:100%;box-sizing:border-box;margin-top:6px;font-size:11px" class="mono">${escapeHtml(s.caPem)}</textarea></details>
+    <div style="display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12.5px">
+      <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="siem-on" ${s.enabled?'checked':''}> <b>전송 사용</b></label>
+      <button type="button" class="btn" id="siem-test">시험 전송</button><button type="button" class="btn primary" id="siem-save">저장</button><span id="siem-msg"></span></div>
+    <div style="font-size:11.5px;color:var(--text-dim);margin-top:8px">켠 시점부터의 로그를 10초 안에 보냅니다. 계정 이름과 IP가 들어 있으니 회사 안의 믿을 수 있는 로그 서버를 지정하세요.</div>`;
+  const note = ()=>{
+    const p = $('#siem-proto').value;
+    $('#siem-proto-note').textContent = {tls:'암호화해서 보내고, 받는 쪽이 꺼져 있으면 쌓아 두었다가 이어서 보냅니다.', tcp:'암호화하지 않습니다. 받는 쪽이 꺼져 있으면 쌓아 두었다가 이어서 보냅니다.', udp:'암호화하지 않고, 받는 쪽이 꺼져 있어도 알 수 없어 그 사이의 로그는 사라집니다.'}[p];
+    $('#siem-ca-box').style.display = p === 'tls' ? '' : 'none';
+  };
+  note();
+  $('#siem-proto').addEventListener('change', ()=>{ const p = $('#siem-port'); if(['514','6514'].includes(p.value)) p.value = $('#siem-proto').value === 'tls' ? 6514 : 514; note(); });
+  const read = ()=> ({enabled: $('#siem-on').checked, host: $('#siem-host').value, port: $('#siem-port').value, protocol: $('#siem-proto').value, format: $('#siem-format').value, caPem: $('#siem-ca').value});
+  const say = (ok, t)=>{ const m = $('#siem-msg'); m.style.color = ok ? 'var(--good)' : 'var(--crit)'; m.textContent = t; };
+  $('#siem-test').addEventListener('click', async e=>{ e.target.disabled = true; say(true, '보내는 중…'); try{ const j = await ztSend('/api/security/siem/test', 'POST', read()); say(true, j.note || '로그 서버로 보냈습니다.'); }catch(err){ say(false, err.message); } e.target.disabled = false; });
+  $('#siem-save').addEventListener('click', async e=>{ e.target.disabled = true; try{ await renderSiem(await ztSend('/api/security/siem', 'PUT', read())); $('#siem-msg').style.color = 'var(--good)'; $('#siem-msg').textContent = '저장했습니다'; renderZtOverview(); }catch(err){ say(false, err.message); e.target.disabled = false; } });
+}
+
 /* ================= topbar pills / badges ================= */
 function refreshBadges(){
   const all = [...SERVERS,...DBS,...NETS,...FACS];
@@ -9544,8 +9871,9 @@ function refreshBadges(){
   $('#nav-count-fac').textContent = FACS.length;
   $('#nav-count-inc').textContent = INCIDENTS.filter(i=>i.status==='open').length;
   refreshNetSecNav();
-  $('#nav-count-logins').textContent = PENDING_LOGINS;
-  $('#nav-count-logins').style.display = PENDING_LOGINS ? '' : 'none';
+  $('#nav-count-logins').textContent = PENDING_LOGINS + PENDING_ELEVATIONS;
+  $('#nav-count-logins').style.display = PENDING_LOGINS + PENDING_ELEVATIONS ? '' : 'none';
+  refreshElevationBadge();
   $('#foot-total').textContent = all.length + '대';
   $('#foot-addr').textContent = `${SERVER_INFO.lanIp}:${SERVER_INFO.port}`;
 }
@@ -9569,6 +9897,7 @@ const VIEWS = {
   channels: {skeleton:renderChannelsSkeleton, render:renderChannels, title:'알림 채널', sub:'이메일·Slack·카카오톡·SMS 알림 채널 설정'},
   publicstatus: {skeleton:renderPublicStatusSkeleton, render:renderPublicStatus, title:'공개 상태 페이지', sub:'외부에 공개할 서비스와 장애/복구 공지 관리'},
   backup: {skeleton:renderBackupSkeleton, render:renderBackup, title:'백업 / 복원', sub:'DB와 암호 키를 암호화해 다른 디스크에 보관하고 복원 (ADMIN)'},
+  zerotrust: {skeleton:renderZtSkeleton, render:renderZt, title:'제로 트러스트 현황', sub:'보호 상태 · 취약점 점검 · 로그 외부 전송 (ADMIN)'},
   users: {skeleton:renderUsersSkeleton, render:renderUsers, title:'사용자 관리', sub:'로그인 계정 및 권한 관리 (ADMIN)'},
 };
 let currentView = 'overview';
@@ -9586,6 +9915,7 @@ function switchView(name){
     if(typeof window.exitRegisterEditMode==='function') window.exitRegisterEditMode();
     if(typeof clearScanResults==='function') clearScanResults();
   }
+  if(name!==currentView) ztEntered = reviewEntered = false;      // 들어올 때마다 새로 읽는다
   if(name!==currentView) bkEntered = false;     // 백업 화면은 들어올 때마다 새로 그린다(복구 코드도 지움)
   if(name==='register' && currentView!=='register'){
     if(typeof resetNetBulkUi==='function') resetNetBulkUi();
@@ -9620,6 +9950,7 @@ function switchView(name){
   $('#sidebarScrim').classList.remove('show');
 }
 $$('.nav-item').forEach(btn=> btn.addEventListener('click', ()=> switchView(btn.dataset.view)));
+$('#elevBadgeEnd').addEventListener('click', async ()=>{ try{ await elevAct($('#elevBadge').dataset.id, 'end'); location.reload(); }catch(e){ alert(e.message); } });
 
 /* ================= collapsible nav groups ================= */
 function setNavGroupCollapsed(label, collapsed){

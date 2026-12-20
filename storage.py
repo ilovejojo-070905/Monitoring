@@ -123,6 +123,8 @@ _NEW_INCIDENT_COLUMNS = [
 # this counter does, since every request compares the cookie's embedded
 # value against the current one in the DB).
 _NEW_USER_COLUMNS = [
+    # 담당 장비(제로 트러스트 3단계, collector/access.py) -- NULL이면 모든 장비
+    ('device_scope', 'TEXT DEFAULT NULL'),
     ('failed_attempts', 'INTEGER DEFAULT 0'),
     ('locked_until', 'INTEGER DEFAULT NULL'),
     ('session_version', 'INTEGER DEFAULT 0'),
@@ -760,6 +762,25 @@ def init_db():
         released_by TEXT,
         released_at INTEGER
     )''')
+    # 임시 권한 (collector/access.py, 2026-12-20) -- 요청한 로그인(sid)에만 적용된다
+    conn.execute('''CREATE TABLE IF NOT EXISTS elevations(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        sid TEXT NOT NULL,
+        from_role TEXT NOT NULL,
+        to_role TEXT NOT NULL,
+        minutes INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        ip TEXT,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        decided_by TEXT,
+        decided_at INTEGER,
+        expires_at INTEGER,
+        ended_by TEXT,
+        ended_at INTEGER
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_elevations_sid ON elevations(sid, status)')
     # 위험 PC 격리 제안 (collector/quarantine_proposals.py, 2026-12-20)
     conn.execute('''CREATE TABLE IF NOT EXISTS quarantine_proposals(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2266,10 +2287,17 @@ def create_user(username, password, role):
 def list_users():
     conn = get_db()
     rows = conn.execute(
-        'SELECT id,username,role,created_at,last_login_at,locked_until,is_active,totp_enabled FROM users ORDER BY id'
+        'SELECT id,username,role,created_at,last_login_at,locked_until,is_active,totp_enabled,device_scope FROM users ORDER BY id'
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def set_device_scope(user_id, scope_json):
+    conn = get_db()
+    conn.execute('UPDATE users SET device_scope=? WHERE id=?', (scope_json, user_id))
+    conn.commit()
+    conn.close()
 
 
 def count_active_admins():
