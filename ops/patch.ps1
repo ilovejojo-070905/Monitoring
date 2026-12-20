@@ -370,6 +370,14 @@ $headNow = (& $gitExe rev-parse --short HEAD).Trim()
 Pop-Location
 Write-Ok "최신 커밋으로 갱신됨: $headNow"
 
+# 서버(예약 작업)는 로컬 인증 기관 파일이 있는 %LOCALAPPDATA%\mkcert를 못 볼 수 있다(앱 안에서 설치한
+# 경우 그 앱에서만 보임). 공개 인증서(rootCA.pem)만 certs에 둔다 -- 에이전트 통신 암호화에 쓴다.
+$caPem = Join-Path $(if ($env:CAROOT) { $env:CAROOT } else { Join-Path $env:LOCALAPPDATA 'mkcert' }) 'rootCA.pem'
+$caDst = Join-Path $InstallDir 'certs\rootCA.pem'
+if ((Test-Path (Split-Path $caDst)) -and -not (Test-Path $caDst) -and (Test-Path $caPem)) {
+    try { Copy-Item $caPem $caDst -ErrorAction Stop } catch { Write-Host "    로컬 인증 기관 파일 복사 실패: $_" }
+}
+
 Write-Step '[3/5] 파이썬 패키지 확인 (requirements.txt)'
 Invoke-Native { & $pythonExe -m pip install --quiet --disable-pip-version-check -r (Join-Path $InstallDir 'requirements.txt') }
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir 'backups') | Out-Null

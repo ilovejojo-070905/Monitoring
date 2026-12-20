@@ -500,6 +500,10 @@ Invoke-Native { & $mkcertExe -cert-file 'certs\infrasight.crt' -key-file 'certs\
 # 없는데도 "발급 완료"가 그대로 찍혔음 -- 실제 증상은 몇 단계 뒤
 # Caddy가 못 뜨는 걸로만 보여서 원인 추적이 어려웠음.
 if ($LASTEXITCODE -ne 0) { throw "인증서 발급 실패 (종료 코드 $LASTEXITCODE)" }
+# 서버(예약 작업)는 로컬 인증 기관 파일이 있는 %LOCALAPPDATA%\mkcert를 못 볼 수 있다(앱 안에서 설치한
+# 경우 그 앱에서만 보임). 공개 인증서(rootCA.pem)만 certs에 둔다 -- 에이전트 통신 암호화에 쓴다.
+$caPem = Join-Path ([string](& $mkcertExe -CAROOT)).Trim() 'rootCA.pem'
+if (Test-Path $caPem) { Copy-Item $caPem (Join-Path $InstallDir 'certs\rootCA.pem') -Force }
 Write-Ok "인증서 발급 완료 (LAN IP: $lanIp)"
 Pop-Location
 
