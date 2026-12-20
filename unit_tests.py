@@ -5693,6 +5693,18 @@ def test_zero_trust_status():
         it = {i['key']: i for i in zt_status.overview()['items']}
         check('ZS3 의무화해도 등록하지 않은 관리자가 있으면 주의', it['admin2fa']['status'] == 'warn' and 'zs_admin' in it['admin2fa']['text'] and it['adminip']['status'] == 'good', it['admin2fa'])
         storage.set_security_policy(False, [])
+        # 실제 자료가 있을 때: 기기/장비/PC가 하나도 없는 DB에서는 드러나지 않는 오류가 있었다(2026-12-20)
+        now = int(time.time() * 1000)
+        conn = storage.get_db()
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES ('sw1','net','SW-1','snmp','10.3.0.9',NULL,'{}',0)")
+        conn.commit()
+        conn.close()
+        storage.nac_observe([{'mac': 'aa:bb:cc:00:00:01', 'status': 'new', 'new': True, 'device_id': 'sw1', 'if_name': 'Gi1/0/1'}], now)
+        storage.enroll_pc_agent('zs-mid', 'ZS-PC', 'aa:bb:cc:00:00:02', 'Windows 11', 'zs-token')
+        d = zt_status.overview()
+        it = {i['key']: i for i in d['items']}
+        check('ZS3a 기기·장비·PC가 있어도 모든 분야가 나온다', not [k for k in it if k.startswith('error-')] and '1대' in it['nac']['text'] and it['nac']['status'] == 'warn'
+              and it['snmp']['status'] != 'good' and '전체 1대' in it['posture']['text'], {k: v['text'] for k, v in it.items()})
         check('ZS4 관리자만 볼 수 있다', op.get('/api/security/zero-trust').status_code == 403)
 
         def boom(now):

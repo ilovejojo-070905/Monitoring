@@ -87,7 +87,7 @@ def _network(now_ms):
     t = agent_tls.summary()
     yield _item('agenttls', '네트워크', '에이전트 통신 암호화', 'good' if t['require'] else 'warn',
                 f"암호화 {len(t['secure'])} / {t['total']}대 · 암호화되지 않은 통신 " + ('거부함' if t['require'] else '허용 중'), 'security')
-    new = sum(d['status'] == 'new' for d in storage.nac_load_all())
+    new = sum(d['status'] == 'new' for d in storage.nac_load_all().values())
     on = netsec.get_settings()['enabled']
     yield _item('nac', '네트워크', '미등록 기기 탐지', 'crit' if not on else 'warn' if new else 'good',
                 '꺼짐' if not on else f'확인하지 않은 기기 {new}대' if new else '새 기기가 보이면 알림', 'netsec')
