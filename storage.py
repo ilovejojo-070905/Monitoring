@@ -18,6 +18,7 @@ import time
 
 from werkzeug.security import generate_password_hash, check_password_hash
 
+import audit_chain
 import secrets_crypto
 
 # One-click installer pass: see applog.py's identical comment -- a frozen
@@ -946,6 +947,16 @@ def migrate_db():
     existing_pc_groups = {r['name'] for r in conn.execute('PRAGMA table_info(pc_groups)').fetchall()}
     if existing_pc_groups and 'tray' not in existing_pc_groups:
         conn.execute('ALTER TABLE pc_groups ADD COLUMN tray INTEGER DEFAULT NULL')
+    # 감사 로그 위·변조 감지(2026-12-20): 행마다 이어지는 검증값 -- audit_chain.py 설명 참고
+    audit_chain.init(conn)
+    # 에이전트별 마지막 통신 방식(암호화 여부) -- collector/agent_tls.py
+    conn.execute('''CREATE TABLE IF NOT EXISTS agent_transport(
+        key TEXT PRIMARY KEY,
+        secure INTEGER NOT NULL,
+        version TEXT,
+        error TEXT,
+        ts INTEGER NOT NULL
+    )''')
     conn.commit()
     conn.close()
 
@@ -1139,7 +1150,7 @@ def update_agent_info(device_id, version, os_info, started_at, reported_ip, last
 # can flag a device whose agentVersion (reported live, see above) doesn't
 # match -- the version-comparison groundwork an eventual auto-update feature
 # would need, without this pass implementing any actual update mechanism.
-AGENT_VERSION = '1.8.1'
+AGENT_VERSION = '1.9.0'
 
 
 # Mirrors agent_collector.ONLINE_WINDOW_SEC / WARN_WINDOW_SEC. Duplicated
@@ -2326,7 +2337,7 @@ def load_audit_log(limit=200, before_id=None, action=None, username=None, offset
     params += [limit, max(0, offset)]
     rows = conn.execute(q, params).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [{k: r[k] for k in r.keys() if k != 'chain'} for r in rows]
 
 
 def count_audit_log(action=None, username=None):
@@ -2512,11 +2523,11 @@ def auth_failures_since(ip, since_ms):
 
 def write_audit(username, action, target=None, details=None, source_ip=None):
     conn = get_db()
-    conn.execute(
-        'INSERT INTO audit_log(username,action,target,ts,source_ip,details) VALUES (?,?,?,?,?,?)',
-        (username, action, target, int(time.time() * 1000), source_ip, details))
-    conn.commit()
-    conn.close()
+    try:
+        audit_chain.append(conn, username, action, target, int(time.time() * 1000), source_ip, details)
+        conn.commit()
+    finally:
+        conn.close()
     # Security hardening Phase F: a redundant file trail alongside the DB
     # row, so the security history survives even if infrasight.db itself is
     # ever unavailable/corrupted, and is greppable without a DB client. Local
@@ -2527,6 +2538,38 @@ def write_audit(username, action, target=None, details=None, source_ip=None):
         'user=%s action=%s target=%s ip=%s details=%s',
         safe_log_value(username), safe_log_value(action), safe_log_value(target),
         safe_log_value(source_ip), safe_log_value(details))
+
+
+def verify_audit_chain():
+    conn = get_db()
+    try:
+        return audit_chain.verify(conn)
+    finally:
+        conn.close()
+
+
+def rebaseline_audit_chain():
+    conn = get_db()
+    try:
+        audit_chain.rebaseline(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def check_audit_chain():
+    """1시간마다(scheduler) -- 감사 로그가 바뀌거나 지워졌으면 이벤트/장애에 위험으로 알린다. 같은 이상은 한 번만."""
+    res = verify_audit_chain()
+    if res['ok']:
+        return res
+    sig = json.dumps([res['status'], res['problemCount'], [(p['kind'], p['id']) for p in res['problems']]])
+    if get_setting(audit_chain.ALERTED_KEY) != sig:
+        set_setting(audit_chain.ALERTED_KEY, sig)
+        from applog import security_logger
+        security_logger.error('audit chain check failed: %s', sig)
+        add_incident('crit', 'InfraSight 보안', 'SECURITY',
+                     audit_chain.describe(res) + " -- 보안 화면의 감사 로그에서 확인해주세요")
+    return res
 
 
 def get_credential(device_id, cred_type):
@@ -3027,7 +3070,7 @@ def run_incident_retention():
     conn = get_db()
     try:
         conn.execute("DELETE FROM incidents WHERE status!='open' AND ts<?", (incident_cutoff,))
-        conn.execute('DELETE FROM audit_log WHERE ts<?', (audit_cutoff,))
+        audit_chain.prune(conn, audit_cutoff)
         conn.execute('DELETE FROM device_access_log WHERE ts<?', (access_log_cutoff,))
         conn.commit()
     finally:
@@ -3555,6 +3598,10 @@ def restore_database(backup_dir, filename):
     warning = None
     conn = get_db()
     try:
+        # 예전 백업에는 감사 로그 검증값(chain 열)이 없을 수 있다 -- 바로 이어서 쓰는 기록부터 붙게 한다
+        audit_chain.reset_memory()
+        audit_chain.init(conn)
+        conn.commit()
         row = conn.execute("SELECT secret FROM credentials WHERE secret IS NOT NULL AND secret!='' LIMIT 1").fetchone()
         if row and not secrets_crypto.is_encrypted(row['secret']):
             warning = ('이 백업의 자격증명이 지금 이 PC의 암호화 키(.infrasight_credentials_key)와 '
@@ -4225,22 +4272,42 @@ def set_setting(key, value):
 # 보안 화면의 "보안 정책" 카드에서 ADMIN이 켠다.
 SECURITY_REQUIRE_ADMIN_TOTP_KEY = 'security_require_admin_totp'
 SECURITY_ADMIN_NETWORKS_KEY = 'security_admin_allowed_networks'
+# 2026-12-20 추가: 운영자(OPERATOR)까지 2FA 의무화, 관리자 접속 허용 시간. 역시 기본은 꺼짐.
+SECURITY_REQUIRE_OPERATOR_TOTP_KEY = 'security_require_operator_totp'
+SECURITY_ADMIN_HOURS_KEY = 'security_admin_hours'
+ADMIN_HOURS_DEFAULT = {'enabled': False, 'start': 8, 'end': 20, 'weekend': False}
 
 
 def get_security_policy():
     conn = get_db()
-    rows = conn.execute('SELECT key, value FROM settings WHERE key IN (?,?)',
-                        (SECURITY_REQUIRE_ADMIN_TOTP_KEY, SECURITY_ADMIN_NETWORKS_KEY)).fetchall()
+    rows = conn.execute('SELECT key, value FROM settings WHERE key IN (?,?,?,?)',
+                        (SECURITY_REQUIRE_ADMIN_TOTP_KEY, SECURITY_ADMIN_NETWORKS_KEY,
+                         SECURITY_REQUIRE_OPERATOR_TOTP_KEY, SECURITY_ADMIN_HOURS_KEY)).fetchall()
     conn.close()
     d = {r['key']: r['value'] for r in rows}
     nets = [n.strip() for n in (d.get(SECURITY_ADMIN_NETWORKS_KEY) or '').split('\n') if n.strip()]
-    return {'requireAdminTotp': d.get(SECURITY_REQUIRE_ADMIN_TOTP_KEY) == '1', 'adminAllowedNetworks': nets}
+    hours = dict(ADMIN_HOURS_DEFAULT)
+    try:
+        saved = json.loads(d.get(SECURITY_ADMIN_HOURS_KEY) or '{}')
+        if isinstance(saved, dict):
+            hours.update({k: v for k, v in saved.items() if k in hours})
+    except ValueError:
+        pass
+    return {'requireAdminTotp': d.get(SECURITY_REQUIRE_ADMIN_TOTP_KEY) == '1',
+            'requireOperatorTotp': d.get(SECURITY_REQUIRE_OPERATOR_TOTP_KEY) == '1',
+            'adminAllowedNetworks': nets, 'adminHours': hours}
 
 
-def set_security_policy(require_admin_totp, networks):
+def set_security_policy(require_admin_totp, networks, require_operator_totp=None, admin_hours=None):
+    """require_operator_totp / admin_hours가 None이면 지금 값을 그대로 둔다."""
+    items = [(SECURITY_REQUIRE_ADMIN_TOTP_KEY, '1' if require_admin_totp else '0'),
+             (SECURITY_ADMIN_NETWORKS_KEY, '\n'.join(networks or []))]
+    if require_operator_totp is not None:
+        items.append((SECURITY_REQUIRE_OPERATOR_TOTP_KEY, '1' if require_operator_totp else '0'))
+    if admin_hours is not None:
+        items.append((SECURITY_ADMIN_HOURS_KEY, json.dumps(admin_hours)))
     conn = get_db()
-    for key, value in ((SECURITY_REQUIRE_ADMIN_TOTP_KEY, '1' if require_admin_totp else '0'),
-                       (SECURITY_ADMIN_NETWORKS_KEY, '\n'.join(networks or []))):
+    for key, value in items:
         conn.execute(
             'INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
             (key, value))
@@ -4248,10 +4315,10 @@ def set_security_policy(require_admin_totp, networks):
     conn.close()
 
 
-def list_admins_without_totp():
+def list_admins_without_totp(role='ADMIN'):
     conn = get_db()
-    rows = conn.execute("SELECT username FROM users WHERE role='ADMIN' AND is_active=1 AND "
-                        "(totp_enabled IS NULL OR totp_enabled=0) ORDER BY username").fetchall()
+    rows = conn.execute("SELECT username FROM users WHERE role=? AND is_active=1 AND "
+                        "(totp_enabled IS NULL OR totp_enabled=0) ORDER BY username", (role,)).fetchall()
     conn.close()
     return [r['username'] for r in rows]
 

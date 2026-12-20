@@ -3920,6 +3920,542 @@ def test_overview_pc_card():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+# ======================================================================
+# GT. 제로 트러스트 가이드라인 1단계 (2026-12-20): 감사 로그 위·변조 감지 / 에이전트 통신 암호화 /
+#     업데이트 서명 / 운영자 2FA·관리자 접속 허용 시간
+# ======================================================================
+def test_audit_chain_detects_tampering():
+    import audit_chain as ac_mod
+    test_dir = tempfile.mkdtemp(prefix='infrasight_chain_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'c.db')
+
+    def sql(q, *a):
+        conn = storage.get_db()
+        conn.execute(q, a)
+        conn.commit()
+        conn.close()
+
+    def kinds():
+        return [p['kind'] for p in storage.verify_audit_chain()['problems']]
+    try:
+        ac_mod.reset_memory()
+        storage.init_db()
+        for i in range(12):
+            storage.write_audit('u', f'ACT{i}', target=i, details='한글 상세', source_ip='10.0.0.1')
+        r = storage.verify_audit_chain()
+        check('GT1 정상 기록은 모두 통과 (숫자 target 포함)', r['ok'] and r['total'] == 12, r)
+        check('GT2 화면용 조회에는 검증값이 실리지 않는다', 'chain' not in storage.load_audit_log(limit=1)[0])
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            list(ex.map(lambda i: storage.write_audit('t', f'P{i}'), range(60)))
+        r = storage.verify_audit_chain()
+        check('GT3 여러 요청이 동시에 기록해도 순서가 꼬이지 않는다', r['ok'] and r['total'] == 72, r)
+        sql("UPDATE audit_log SET details='x' WHERE id=5")
+        check('GT4 내용을 고치면 감지', kinds() == ['changed'], kinds())
+        sql("UPDATE audit_log SET details='한글 상세' WHERE id=5")
+        check('GT4b 원래대로면 다시 정상', storage.verify_audit_chain()['ok'])
+        conn = storage.get_db()
+        saved = [tuple(x) for x in conn.execute('SELECT id,username,action,target,ts,source_ip,details,chain '
+                                                'FROM audit_log WHERE id IN (7,8,71,72)')]
+        head = conn.execute("SELECT value FROM settings WHERE key='audit_chain_head'").fetchone()[0]
+        conn.close()
+        sql('DELETE FROM audit_log WHERE id IN (7,8)')
+        r = storage.verify_audit_chain()
+        check('GT5 중간을 지우면 어느 번호가 빠졌는지까지 감지',
+              [(p['kind'], p.get('fromId'), p.get('toId')) for p in r['problems']] == [('gap', 7, 8)], r['problems'])
+        ins = 'INSERT INTO audit_log(id,username,action,target,ts,source_ip,details,chain) VALUES (?,?,?,?,?,?,?,?)'
+        for x in saved[:2]:
+            sql(ins, *x)
+        sql('DELETE FROM audit_log WHERE id IN (71,72)')
+        check('GT6 마지막 기록을 지우면 감지', kinds() == ['tail'], kinds())
+        for x in saved[2:]:
+            sql(ins, *x)
+        sql("INSERT INTO audit_log(username,action,ts) VALUES ('evil','FAKE',1)")
+        check('GT7 직접 끼워 넣은 기록(검증값 없음) 감지', kinds() == ['unchained'], kinds())
+        sql("DELETE FROM audit_log WHERE action='FAKE'")
+        storage.write_audit('u', 'AFTER')
+        sql('DELETE FROM audit_log WHERE action=?', 'AFTER')
+        sql("UPDATE settings SET value=? WHERE key='audit_chain_head'", head)
+        check('GT8 기준 정보를 옛 값으로 되돌려도(실행 중) 감지', kinds() == ['tail'], kinds())
+        sql("DELETE FROM settings WHERE key='audit_chain_head'")
+        ac_mod.reset_memory()
+        storage.init_db()
+        check('GT9 기준 정보를 지우고 재시작해도 조용히 새로 시작하지 않는다', 'marker' in kinds(), kinds())
+
+        storage.check_audit_chain()
+        storage.check_audit_chain()
+        conn = storage.get_db()
+        n = conn.execute("SELECT COUNT(*) FROM incidents WHERE category='SECURITY' AND severity='crit'").fetchone()[0]
+        conn.close()
+        check('GT10 이상은 이벤트(위험)로 한 번만 알린다', n == 1, n)
+        storage.rebaseline_audit_chain()
+        check('GT11 기준을 다시 잡으면 정상', storage.verify_audit_chain()['ok'])
+
+        old = int((time.time() - 400 * 86400) * 1000)
+        sql('UPDATE audit_log SET ts=? WHERE id<=20', old)
+        storage.rebaseline_audit_chain()
+        storage.run_incident_retention()
+        storage.write_audit('u', 'AFTER_PRUNE')
+        r = storage.verify_audit_chain()
+        check('GT12 보존 기간이 지나 지운 것은 이상으로 보지 않는다', r['ok'] and r['total'] == 53, (r['total'], r['problems']))
+
+        real_mac = ac_mod._row_mac
+        ac_mod._row_mac = lambda *a: 1 / 0
+        try:
+            storage.write_audit('u', 'CHAIN_BROKEN')
+        finally:
+            ac_mod._row_mac = real_mac
+        conn = storage.get_db()
+        row = conn.execute("SELECT chain FROM audit_log WHERE action='CHAIN_BROKEN'").fetchone()
+        conn.close()
+        check('GT13 검증값 계산이 실패해도 감사 기록은 남는다', row is not None and row[0] is None)
+
+        # 예전 버전 DB(열 없음, 기록 있음) 업그레이드
+        storage.DB_PATH = os.path.join(test_dir, 'old.db')
+        ac_mod.reset_memory()
+        storage.init_db()
+        sql('ALTER TABLE audit_log DROP COLUMN chain')
+        sql("DELETE FROM settings WHERE key LIKE 'audit_chain%'")
+        sql("INSERT INTO audit_log(username,action,ts) VALUES ('a','OLD1',1)")
+        sql("INSERT INTO audit_log(username,action,ts) VALUES ('a','OLD2',2)")
+        storage.init_db()
+        storage.write_audit('a', 'NEW')
+        r = storage.verify_audit_chain()
+        check('GT14 예전 DB는 업그레이드 시점부터 보호', r['ok'] and r['total'] == 3 and r['baselineTs'], r)
+    finally:
+        ac_mod.reset_memory()
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def _test_ca(name):
+    """(CA 인증서 PEM, CA 키, CA 인증서) -- 테스트용 인증 기관."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime_mod.datetime.now(datetime_mod.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subj).issuer_name(subj).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime_mod.timedelta(days=1))
+            .not_valid_after(now + datetime_mod.timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).sign(key, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.PEM).decode(), key, cert
+
+
+def _test_leaf(ca_key, ca_cert, ip):
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime_mod.datetime.now(datetime_mod.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'leaf')]))
+            .issuer_name(ca_cert.subject).public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime_mod.timedelta(days=1)).not_valid_after(now + datetime_mod.timedelta(days=30))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip))]), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM),
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+
+
+def _test_http_server(reply, certfile=None):
+    """받은 요청을 기록하고 reply를 돌려주는 작은 서버 -> (서버, 받은 요청 목록)."""
+    import http.server
+    import ssl
+    import threading
+    got = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            got.append((self.path, json.loads(body or b'{}')))
+            code, obj = reply()
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    class S(http.server.ThreadingHTTPServer):
+        def handle_error(self, *a):
+            pass
+    srv = S(('127.0.0.1', 0), H)
+    if certfile:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+    return srv, got
+
+
+def test_agent_tls_transport():
+    import urllib.error
+    d = tempfile.mkdtemp(prefix='infrasight_tls_')
+    orig_dir, orig_tls = agent._agent_install_dir, dict(agent._TLS)
+    agent._agent_install_dir = lambda: os.path.join(d, 'agent')
+    fresh = lambda: agent._TLS.update(loaded=False, cfg=None, ctx=None, retryAt=0.0, err=None, secure=None)
+    servers = []
+    try:
+        ca_pem, ca_key, ca_cert = _test_ca('good')
+        bad_pem, bad_key, bad_cert = _test_ca('bad')
+        paths = {}
+        for nm, k, c, ip in (('good', ca_key, ca_cert, '127.0.0.1'), ('bad', bad_key, bad_cert, '127.0.0.1'),
+                             ('other', ca_key, ca_cert, '10.1.2.3')):
+            crt, key = _test_leaf(k, c, ip)
+            paths[nm] = os.path.join(d, nm + '.pem')
+            with open(paths[nm], 'wb') as f:
+                f.write(crt + key)
+        reply_s, reply_h = {'v': (200, {'ok': True, 'via': 'https'})}, {'v': (200, {'ok': True, 'via': 'http'})}
+        https, got_s = _test_http_server(lambda: reply_s['v'], paths['good'])
+        http_, got_h = _test_http_server(lambda: reply_h['v'])
+        fake, got_f = _test_http_server(lambda: (200, {'ok': True, 'via': 'fake'}), paths['bad'])
+        other, got_o = _test_http_server(lambda: (200, {'ok': True, 'via': 'other'}), paths['other'])
+        servers += [https, http_, fake, other]
+        base = f'http://127.0.0.1:{http_.server_port}'
+        good = f'https://127.0.0.1:{https.server_port}'
+        post = lambda: agent._http_post_json(base, '/r', {'token': 't', 'tls': agent.tls_report()}, timeout=5)
+        fresh()
+        reply_h['v'] = (200, {'ok': True, 'via': 'http', 'tls': {'url': good, 'ca': ca_pem, 'only': True}})
+        check('GT20 처음에는 예전처럼 http로 보고', post()['via'] == 'http')
+        c = agent._tls_cfg()
+        check('GT21 응답으로 받은 정보를 저장하되 http로 온 "거부" 지시는 믿지 않는다',
+              c and c['url'] == good and c['only'] is False and os.path.exists(agent._tls_path()), c)
+        r = post()
+        check('GT22 다음 보고부터 https', r['via'] == 'https' and agent._TLS['secure'] is True and agent._tls_cfg()['ok'], r)
+        check('GT22b 보고에 실리는 지문이 서버 계산과 같다',
+              got_s and agent.tls_report()['fp'] == server.agent_tls.fingerprint(good, ca_pem), got_s[:1])
+        fresh()
+        check('GT23 다시 시작해도 저장된 설정으로 https', post()['via'] == 'https')
+        agent.tls_offer({'url': f'https://127.0.0.1:{fake.server_port}', 'ca': bad_pem, 'only': False}, False)
+        check('GT24 한 번 성공한 뒤에는 http로 온 다른 인증 기관으로 바꾸지 않는다', agent._tls_cfg()['url'] == good)
+
+        agent._tls_store({'url': f'https://127.0.0.1:{fake.server_port}', 'ca': ca_pem, 'only': False, 'ok': True})
+        check('GT25 다른 기관이 만든 가짜 인증서에는 아무것도 보내지 않고 http로 이어간다',
+              post()['via'] == 'http' and not got_f and 'https' in (agent._TLS['err'] or ''), agent._TLS['err'])
+        n = len(got_h)
+        check('GT26 실패 뒤 10분은 http만 쓴다(매번 기다리지 않게)', post()['via'] == 'http' and len(got_h) == n + 1
+              and agent._TLS['retryAt'] > time.time() + 500)
+        agent._tls_store({'url': f'https://127.0.0.1:{other.server_port}', 'ca': ca_pem, 'only': False, 'ok': True})
+        check('GT27 주소가 다른 인증서도 거부', post()['via'] == 'http' and not got_o, agent._TLS['err'])
+        agent._tls_store({'url': f'https://127.0.0.1:{fake.server_port}', 'ca': ca_pem, 'only': True, 'ok': True})
+        n, failed = len(got_h), False
+        try:
+            post()
+        except Exception:
+            failed = True
+        check('GT28 "거부"가 켜져 있으면 http로 돌아가지 않는다', failed and len(got_h) == n and not got_f)
+
+        agent._tls_store({'url': good, 'ca': ca_pem, 'only': False, 'ok': True})
+        reply_s['v'] = (200, {'ok': True, 'tls': {'url': good, 'ca': ca_pem, 'only': True}})
+        post()
+        check('GT29 https로 온 "거부" 지시는 따른다', agent._tls_cfg()['only'] is True and agent._tls_cfg()['ok'] is True)
+        reply_s['v'] = (200, {'ok': True, 'tls': {'url': good, 'ca': ca_pem, 'only': False}})
+        post()
+        check('GT29b 서버가 풀면 다시 풀린다', agent._tls_cfg()['only'] is False)
+        reply_s['v'] = (404, {'error': 'unknown token'})
+        n, code = len(got_h), None
+        try:
+            post()
+        except urllib.error.HTTPError as e:
+            code = e.code
+        check('GT30 서버가 거절(404 등)한 것은 http로 다시 보내지 않는다', code == 404 and len(got_h) == n)
+
+        os.remove(agent._tls_path())
+        fresh()
+        reply_s['v'] = (200, {'ok': True, 'via': 'https'})
+        reply_h['v'] = (403, {'error': 'tls_required', 'tls': {'url': good, 'ca': ca_pem, 'only': True}})
+        try:
+            post()
+        except urllib.error.HTTPError:
+            pass
+        check('GT31 서버가 http를 거부하면 함께 온 정보로 다음 보고부터 https', post().get('via') == 'https')
+
+        agent._TLS['retryAt'] = time.time() + 600
+        try:
+            post()
+        except urllib.error.HTTPError:
+            pass
+        check('GT31b 10분 대기 중에 서버가 거부를 켜면 기다리지 않고 https로 돌아온다', post().get('via') == 'https')
+
+        agent.tls_from_installer({'tls': {'url': 'https://1.2.3.4:8443', 'ca': ca_pem, 'only': False}})
+        check('GT32 새 설치 파일을 실행하면 설치 파일의 값으로 바뀐다',
+              agent._tls_cfg()['url'] == 'https://1.2.3.4:8443' and agent._tls_cfg()['ok'] is False)
+        agent.tls_from_installer({'server': 'x', 'token': 'y'})
+        agent.tls_offer({'url': 'http://evil', 'ca': ca_pem}, True)
+        agent.tls_offer({'url': good, 'ca': '-----BEGIN CERTIFICATE-----\nxx\n-----END CERTIFICATE-----'}, True)
+        check('GT33 잘못된 정보는 무시', agent._tls_cfg()['url'] == 'https://1.2.3.4:8443')
+    finally:
+        for s in servers:
+            s.shutdown()
+            s.server_close()
+        agent._agent_install_dir = orig_dir
+        agent._TLS.clear()
+        agent._TLS.update(orig_tls)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_agent_tls_server_side():
+    at = server.agent_tls
+    d = tempfile.mkdtemp(prefix='infrasight_tlss_')
+    orig_path, orig_cert, orig_ip, orig_cand = storage.DB_PATH, at.CERT_DIR, storage.get_lan_ip, at._ca_candidates
+    storage.DB_PATH = os.path.join(d, 's.db')
+    try:
+        storage.init_db()
+        storage.get_lan_ip = lambda: '192.168.30.36'
+        at.CERT_DIR = os.path.join(d, 'certs')
+        at._ca_candidates = lambda: [os.path.join(d, 'wrong.pem'), os.path.join(d, 'rootCA.pem')]
+        os.makedirs(at.CERT_DIR)
+        at.reset_cache()
+        check('GT40 인증서가 없으면 암호화 통신을 안내하지 않는다 (예전처럼 동작)', at.info()[0] is None and at.embed() is None)
+        ca_pem, ca_key, ca_cert = _test_ca('good')
+        wrong_pem = _test_ca('good')[0]
+        crt, _ = _test_leaf(ca_key, ca_cert, '192.168.30.36')
+        for p, b in (('rootCA.pem', ca_pem.encode()), ('wrong.pem', wrong_pem.encode()), ('certs/infrasight.crt', crt)):
+            with open(os.path.join(d, p), 'wb') as f:
+                f.write(b)
+        at.reset_cache()
+        i, why = at.info()
+        check('GT41 실제로 이 인증서를 발급한 기관을 골라 알려준다', i and i['ca'].strip() == ca_pem.strip()
+              and i['url'] == 'https://192.168.30.36:8443', why)
+        storage.get_lan_ip = lambda: '192.168.30.99'
+        at.reset_cache()
+        check('GT42 인증서에 지금 서버 주소가 없으면 안내하지 않는다', at.info()[0] is None, at.info())
+        storage.get_lan_ip = lambda: '192.168.30.36'
+        at.reset_cache()
+
+        storage.enroll_pc_agent('m1', 'GT-PC', None, 'Windows', 'tok-gt-1')
+        c = server.app.test_client()
+
+        def report(ver, tls=None, secure=False, ip='192.168.30.15'):
+            body = {'token': 'tok-gt-1', 'ts': int(time.time() * 1000), 'hostname': 'GT-PC', 'agentVersion': ver}
+            if tls is not None:
+                body['tls'] = tls
+            time.sleep(0.002)
+            return c.post('/api/pc-agent/report', json=body, base_url='https://x' if secure else 'http://x',
+                          environ_base={'REMOTE_ADDR': ip})
+        r = report('1.8.0')
+        check('GT43 예전 에이전트에게는 아무것도 더 보내지 않는다', r.status_code == 200 and 'tls' not in r.get_json(), r.get_json())
+        r = report('1.9.0', {'fp': None, 'only': False, 'err': None}).get_json()
+        check('GT44 1.9.0에는 주소와 인증 기관을 알려준다', r['tls']['ca'].strip() == ca_pem.strip() and r['tls']['only'] is False, r)
+        r = report('1.9.0', {'fp': i['fp'], 'only': False, 'err': None}, secure=True).get_json()
+        s = at.summary()
+        check('GT45 이미 알고 있으면 다시 보내지 않고, 화면에 암호화로 표시',
+              'tls' not in r and len(s['secure']) == 1 and not s['plain'], s)
+        report('1.9.0', {'fp': i['fp'], 'only': False, 'err': 'https 연결 실패: x'})
+        s = at.summary()
+        check('GT46 http로 되돌아간 에이전트는 이유와 함께 표시',
+              len(s['plain']) == 1 and 'https 연결 실패' in s['plain'][0]['reason'], s)
+
+        storage.create_user('unittest_gt_admin', 'Unittest-Pass-123!', 'ADMIN')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        a = _zt_client('unittest_gt_admin', 'ADMIN', '127.0.0.1')
+        r = a.put('/api/security/agent-tls', json={'require': True}, headers=hdr)
+        check('GT47 아직 http인 에이전트가 있으면 바로 켜지 않고 목록을 보여준다',
+              r.status_code == 409 and r.get_json()['needForce'] and not at.require_tls(), r.get_json())
+        r = a.put('/api/security/agent-tls', json={'require': True, 'force': True}, headers=hdr)
+        check('GT48 확인하면 켜진다', r.status_code == 200 and at.require_tls(), r.get_json())
+        r = report('1.9.0', {'fp': None, 'only': False, 'err': None})
+        check('GT49 켠 뒤 http 보고는 거부하고 전환 정보를 함께 준다',
+              r.status_code == 403 and r.get_json()['tls']['only'] is True, r.get_json())
+        r = report('1.9.0', {'fp': i['fp'], 'only': False, 'err': None}, secure=True)
+        check('GT50 https 보고는 받고 http로 돌아가지 말라고 알린다', r.status_code == 200 and r.get_json()['tls']['only'] is True)
+        ext = {'REMOTE_ADDR': '192.168.30.15'}
+        codes = {p: c.get(p, environ_base=ext, base_url='http://x').status_code
+                 for p in ('/', '/install', '/api/install/pending', '/api/agent/info', '/download/agent-source',
+                           '/api/pc-agents/versions')}
+        check('GT51 설치 파일 주소는 계속 열려 있고, 화면은 https로 보내고, 나머지는 막힌다',
+              codes['/'] == 302 and codes['/api/pc-agents/versions'] == 403
+              and all(codes[p] == 200 for p in ('/install', '/api/install/pending', '/api/agent/info', '/download/agent-source')), codes)
+        loc = c.get('/api/auth/me', environ_base={'REMOTE_ADDR': '127.0.0.1'}, base_url='http://x').status_code
+        check('GT52 서버 PC 자신의 http 접속(상태 확인)은 막지 않는다', loc == 401, loc)
+        src = c.get('/download/installer/nope', environ_base=ext, base_url='http://x').status_code
+        check('GT53 등록 장비 설치 파일 주소도 열려 있다(없는 토큰이면 404)', src == 404, src)
+        cfg = json.loads(server._agent_payload(token='T'))
+        check('GT54 새 설치 파일에 암호화 정보가 들어간다', cfg['token'] == 'T' and cfg['server'].startswith('http://')
+              and agent._tls_valid(cfg['tls']) and cfg['tls']['only'] is True, cfg)
+        acts = [e['action'] for e in storage.load_audit_log(limit=20)]
+        check('GT55 설정 변경이 감사 로그에 남는다', 'AGENT_TLS_REQUIRE_CHANGED' in acts, acts)
+        a.put('/api/security/agent-tls', json={'require': False}, headers=hdr)
+        check('GT56 끄면 http 보고를 다시 받는다', report('1.8.0').status_code == 200)
+    finally:
+        storage.DB_PATH, at.CERT_DIR, storage.get_lan_ip, at._ca_candidates = orig_path, orig_cert, orig_ip, orig_cand
+        at.reset_cache()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_agent_update_signature():
+    import hashlib
+    import agent_signing
+    from collector import pc_agents
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    check('GT60 에이전트와 서버의 공개 키가 같다', agent.UPDATE_PUBLIC_N == agent_signing.PUBLIC_N
+          and agent.UPDATE_PUBLIC_E == agent_signing.PUBLIC_E and agent_signing.PUBLIC_N.bit_length() == 3072)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    n = key.public_key().public_numbers().n
+    sha = 'ab' * 32
+    sig = agent_signing.sign(key, '9.9.9', sha, 1234)
+    ok = lambda *a: agent.update_signature_ok(*a, n=n)
+    check('GT61 올바른 서명은 통과 (대문자 sha 포함)', ok('9.9.9', sha, 1234, sig) and ok('9.9.9', sha.upper(), '1234', sig))
+    check('GT62 버전·내용·크기 중 하나라도 다르면 거부',
+          not ok('9.9.8', sha, 1234, sig) and not ok('9.9.9', 'ac' * 32, 1234, sig) and not ok('9.9.9', sha, 1235, sig))
+    check('GT63 서명이 없거나 망가졌거나 다른 키로 만든 것은 거부',
+          not any(ok('9.9.9', sha, 1234, s) for s in (None, '', 'AAAA', 'not base64!', 'AAAA' + sig[4:]))
+          and not agent.update_signature_ok('9.9.9', sha, 1234, sig))
+    d = tempfile.mkdtemp(prefix='infrasight_sign_')
+    orig_n, orig_path = agent_signing.PUBLIC_N, storage.DB_PATH
+    storage.DB_PATH = os.path.join(d, 's.db')
+    try:
+        storage.init_db()
+        agent_signing.PUBLIC_N = n
+        exe = os.path.join(d, 'InfraSightAgent.exe')
+        data = b'MZ' + 'FileVersion'.encode('utf-16-le') + b'\0\0\0\0' + '2.0.0'.encode('utf-16-le') + b'\0\0\0\0'
+        with open(exe, 'wb') as f:
+            f.write(data)
+        pc_agents._BUILD_CACHE.clear()
+        pc_agents.reset_update_offers()
+        check('GT64 서명 없는 빌드: 1.8.0에는 안내, 1.9.0에는 안내하지 않음',
+              pc_agents.update_offer('a', '1.8.0', exe) and pc_agents.update_offer('b', '1.9.0', exe) is None
+              and pc_agents.version_summary(exe)['signed'] is False)
+        h = hashlib.sha256(data).hexdigest()
+        with open(exe + '.sig', 'w') as f:
+            json.dump({'sig': agent_signing.sign(key, '2.0.0', h, len(data))}, f)
+        pc_agents.reset_update_offers()
+        o = pc_agents.update_offer('b', '1.9.0', exe)
+        check('GT65 서명 파일을 놓으면 바로 인식해 서명과 함께 안내', o and ok(o['version'], o['sha256'], o['size'], o['sig']), o)
+        with open(exe, 'ab') as f:
+            f.write(b'tampered')
+        pc_agents.reset_update_offers()
+        check('GT66 서버의 exe가 바뀌면 서명이 맞지 않아 안내하지 않는다', pc_agents.update_offer('b', '1.9.0', exe) is None)
+
+        # 에이전트 쪽: 서명이 틀리면 내려받지도 않는다
+        calls = []
+        saved = (agent.IS_WINDOWS, agent.installed_exe_path, agent._download_update)
+        sys.frozen = True
+        agent.IS_WINDOWS, agent.installed_exe_path = True, lambda: os.path.join(d, 'InfraSightAgent.exe')
+        real_exe, sys.executable = sys.executable, os.path.join(d, 'InfraSightAgent.exe')
+        agent._download_update = lambda *a: calls.append(a) or (0, '')
+        try:
+            res = agent.try_self_update('http://x', 't', {'version': '99.0.0', 'sha256': sha, 'size': 10, 'sig': sig})
+            res2 = agent.try_self_update('http://x', 't', {'version': '99.0.0', 'sha256': sha, 'size': 10})
+        finally:
+            agent.IS_WINDOWS, agent.installed_exe_path, agent._download_update = saved
+            sys.executable = real_exe
+            del sys.frozen
+        check('GT67 에이전트는 서명이 틀리거나 없는 업데이트를 받지 않는다',
+              res is False and res2 is False and not calls and '서명' in (agent._LAST_ERROR or ''), agent._LAST_ERROR)
+        agent._LAST_ERROR = None
+    finally:
+        agent_signing.PUBLIC_N = orig_n
+        storage.DB_PATH = orig_path
+        pc_agents._BUILD_CACHE.clear()
+        pc_agents.reset_update_offers()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_security_policy_operator_totp_and_hours():
+    import contextlib
+    import io
+    from datetime import datetime as dt
+    f = validation.admin_time_allowed
+    day = {'enabled': True, 'start': 8, 'end': 20, 'weekend': False}
+    night = {'enabled': True, 'start': 22, 'end': 6, 'weekend': True}
+    wed, sat = (lambda h: dt(2026, 12, 16, h, 30)), (lambda h: dt(2026, 12, 19, h, 30))
+    check('GT70 낮 시간: 8~20시만, 주말 제외', [f(day, wed(h), '10.0.0.1') for h in (7, 8, 19, 20)] == [False, True, True, False]
+          and not f(day, sat(10), '10.0.0.1') and f(dict(day, weekend=True), sat(10), '10.0.0.1'))
+    check('GT71 자정을 넘는 시간', [f(night, wed(h), '10.0.0.1') for h in (21, 22, 3, 6)] == [False, True, True, False])
+    check('GT72 꺼져 있거나 서버 PC 자신이면 항상 허용', f(dict(day, enabled=False), sat(3), '10.0.0.1')
+          and f(day, sat(3), '127.0.0.1') and f(day, sat(3), '::1'))
+    rejected = 0
+    bads = ({'start': 8, 'end': 8}, {'start': 25, 'end': 3}, {'start': 'x', 'end': 3}, [], {'start': 0, 'end': 0})
+    for bad in bads:
+        try:
+            validation.parse_admin_hours(bad)
+        except ValueError:
+            rejected += 1
+    check('GT73 잘못된 시간은 거부', rejected == len(bads), rejected)
+    d = tempfile.mkdtemp(prefix='infrasight_pol_')
+    orig_path, orig_dt = storage.DB_PATH, server.datetime
+    storage.DB_PATH = os.path.join(d, 'p.db')
+
+    class FakeDT(dt):
+        at = wed(10)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at if tz is None else dt.now(tz)
+    try:
+        storage.init_db()
+        server.datetime = FakeDT
+        for n, role in (('unittest_gp_admin', 'ADMIN'), ('unittest_gp_op', 'OPERATOR'), ('unittest_gp_view', 'VIEWER')):
+            storage.create_user(n, 'Unittest-Pass-123!', role)
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        conn = storage.get_db()
+        conn.execute("UPDATE users SET totp_enabled=1, must_change_password=0 WHERE username='unittest_gp_admin'")
+        conn.commit()
+        conn.close()
+        a = _zt_client('unittest_gp_admin', 'ADMIN', '192.168.30.36')
+        op = _zt_client('unittest_gp_op', 'OPERATOR', '192.168.30.36')
+        put = lambda **k: a.put('/api/security/policy', json=dict({'requireAdminTotp': True, 'adminAllowedNetworks': ''}, **k), headers=hdr)
+        p = storage.get_security_policy()
+        check('GT74 새 정책의 기본값은 모두 꺼짐', p['requireOperatorTotp'] is False and p['adminHours']['enabled'] is False, p)
+        r = put(requireAdminTotp=False, requireOperatorTotp=True)
+        check('GT75 운영자만 의무화할 수는 없다', r.status_code == 400, r.get_json())
+        before = op.post('/api/incidents/999999/ack', json={}, headers=hdr).status_code
+        r = put(requireOperatorTotp=True)
+        after = op.post('/api/incidents/999999/ack', json={}, headers=hdr)
+        check('GT76 켜면 2FA 미등록 운영자의 변경 작업이 막히고 조회는 된다', r.status_code == 200 and before == 200
+              and after.status_code == 403 and after.get_json()['error'] == 'totp_enrollment_required'
+              and op.get('/api/auth/me').status_code == 200, (before, after.status_code))
+        r = a.get('/api/security/policy').get_json()
+        check('GT77 2FA 미등록 운영자를 화면에 알려준다', r['operatorsWithoutTotp'] == ['unittest_gp_op'], r)
+        put()
+        check('GT78 예전 화면(새 항목을 안 보냄)에서 저장해도 새 설정이 꺼지지 않는다',
+              storage.get_security_policy()['requireOperatorTotp'] is True)
+
+        r = put(adminHours=dict(day, start=12, end=20))
+        check('GT79 지금이 허용 시간이 아니면 저장 거부(스스로 잠기지 않게)', r.status_code == 400
+              and not storage.get_security_policy()['adminHours']['enabled'], r.get_json())
+        r = put(adminHours=day)
+        check('GT80 허용 시간 저장', r.status_code == 200 and storage.get_security_policy()['adminHours'] == day, r.get_json())
+        c = server.app.test_client()
+        conn = storage.get_db()
+        conn.execute('UPDATE users SET totp_enabled=0')
+        conn.commit()
+        conn.close()
+        login = lambda u, ip: c.post('/api/auth/login', json={'username': u, 'password': 'Unittest-Pass-123!'},
+                                     environ_base={'REMOTE_ADDR': ip})
+        ok_day = login('unittest_gp_admin', '192.168.30.36').status_code
+        FakeDT.at = wed(21)
+        r = a.get('/api/auth/me')
+        check('GT81 허용 시간이 끝나면 열려 있던 관리자 세션도 끊긴다',
+              r.status_code == 401 and r.get_json()['error'] == 'admin_time_not_allowed', r.get_json())
+        codes = (ok_day, login('unittest_gp_admin', '192.168.30.36').status_code, login('unittest_gp_admin', '127.0.0.1').status_code,
+                 login('unittest_gp_op', '192.168.30.36').status_code)
+        check('GT82 밤에는 관리자 로그인만 막고, 서버 PC와 운영자는 된다', codes == (200, 403, 200, 200), codes)
+        acts = [e['action'] for e in storage.load_audit_log(limit=50)]
+        check('GT83 막힌 시도가 감사 로그에 남는다', acts.count('ADMIN_TIME_BLOCKED') == 2, acts)
+        FakeDT.at = wed(10)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ops'))
+        import reset_security_policy
+        with contextlib.redirect_stdout(io.StringIO()):
+            reset_security_policy.main()
+        p = storage.get_security_policy()
+        check('GT84 비상 해제 도구가 새 정책도 모두 끈다',
+              not (p['requireAdminTotp'] or p['requireOperatorTotp'] or p['adminHours']['enabled']), p)
+        r = _zt_client('unittest_gp_admin', 'ADMIN', '192.168.30.36').get('/api/audit-log/integrity').get_json()
+        check('GT85 감사 로그 확인 API', r['ok'] and '정상' in r['message'], r)
+    finally:
+        server.datetime = orig_dt
+        storage.DB_PATH = orig_path
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -3989,6 +4525,11 @@ def main():
         test_agent_uninstaller_matches_agent,
         test_audit_log_pages,
         test_overview_pc_card,
+        test_audit_chain_detects_tampering,
+        test_agent_tls_transport,
+        test_agent_tls_server_side,
+        test_agent_update_signature,
+        test_security_policy_operator_totp_and_hours,
     ):
         try:
             fn()

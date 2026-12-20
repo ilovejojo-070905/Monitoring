@@ -30,6 +30,7 @@ from itsdangerous import BadSignature, SignatureExpired
 from waitress import serve
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import audit_chain
 import storage
 import validation
 import totp
@@ -43,6 +44,7 @@ from collector import snmp_collector
 from collector import snmp_profiles
 from collector import pc_locator
 from collector import pc_agents
+from collector import agent_tls
 from collector import pc_security
 from collector import login_watch
 from collector import netsec
@@ -504,14 +506,21 @@ def require_role(min_role='VIEWER'):
                     audit('ADMIN_IP_BLOCKED', target=request.path, details=f'ip={request.remote_addr}')
                     session.clear()
                     return jsonify({'error': 'admin_ip_not_allowed'}), 401
+                # 보안 정책 3(2026-12-20) -- 관리자 접속 허용 시간: 허용 시간이 끝나면 열려 있던 세션도 끊는다.
+                if not validation.admin_time_allowed(policy['adminHours'], datetime.now(), request.remote_addr):
+                    audit('ADMIN_TIME_BLOCKED', target=request.path)
+                    session.clear()
+                    return jsonify({'error': 'admin_time_not_allowed'}), 401
                 # 보안 정책 2 -- 관리자 2FA 의무화 (2026-12-18 재도입, 이제
                 # 보안 화면에서 켜고 끄는 설정): 켜져 있으면 2FA를 등록하지
                 # 않은 ADMIN 세션은 조회(VIEWER급) 외 모든 요청이 막힌다.
                 # 2FA 등록 API는 VIEWER급이라 막히지 않으므로 스스로 풀 수 있다.
-                if policy['requireAdminTotp'] and min_role != 'VIEWER':
-                    user_row = storage.get_user_by_username(username)
-                    if user_row and not user_row['totp_enabled']:
-                        return jsonify({'error': 'totp_enrollment_required'}), 403
+                if policy['requireAdminTotp'] and min_role != 'VIEWER' and _totp_missing(username):
+                    return jsonify({'error': 'totp_enrollment_required'}), 403
+            # 보안 정책 4(2026-12-20): 운영자까지 2FA 의무화 -- 관리자와 같은 방식(조회는 허용)
+            elif (session.get('role') == 'OPERATOR' and min_role != 'VIEWER'
+                  and storage.get_security_policy()['requireOperatorTotp'] and _totp_missing(username)):
+                return jsonify({'error': 'totp_enrollment_required'}), 403
             # (2026-10-05에 주석 처리했던 2FA 강제 게이트는 2026-12-18부터 위의
             # "보안 정책 2"로 대체 -- 코드 고정이 아니라 보안 화면의 설정이고
             # 기본은 꺼짐.)
@@ -583,13 +592,27 @@ def require_step_up(fn):
     return wrapper
 
 
+def _totp_missing(username):
+    user_row = storage.get_user_by_username(username)
+    return bool(user_row) and not user_row['totp_enabled']
+
+
+def _hours_text(h):
+    return f"{'매일' if h['weekend'] else '평일'} {h['start']}시~{h['end']}시"
+
+
 def _admin_login_ip_blocked(username, ip):
-    """보안 정책 1(관리자 접속 허용 IP)의 로그인 단계 검사. 막혀야 하면 응답을,
+    """보안 정책 1(관리자 접속 허용 IP)과 3(접속 허용 시간)의 로그인 단계 검사. 막혀야 하면 응답을,
     아니면 None. 비밀번호가 맞은 뒤에만 부르므로 이 메시지로 계정 존재 여부가
     새지는 않는다."""
-    nets = storage.get_security_policy()['adminAllowedNetworks']
-    if validation.ip_allowed(ip, nets):
-        return None
+    policy = storage.get_security_policy()
+    if validation.ip_allowed(ip, policy['adminAllowedNetworks']):
+        hours = policy['adminHours']
+        if validation.admin_time_allowed(hours, datetime.now(), ip):
+            return None
+        storage.write_audit(username, 'ADMIN_TIME_BLOCKED', target='/api/auth/login', source_ip=ip)
+        return jsonify({'error': f'관리자 계정은 정해진 시간({_hours_text(hours)})에만 로그인할 수 있습니다. '
+                                 '급한 경우 서버 PC에서 직접 접속해주세요'}), 403
     storage.write_audit(username, 'ADMIN_IP_BLOCKED', target='/api/auth/login', details=f'ip={ip}', source_ip=ip)
     login_watch.on_auth_failure(username, ip, 'ADMIN_IP_BLOCKED')
     return jsonify({'error': f'이 위치({ip})에서는 관리자 계정으로 로그인할 수 없습니다. '
@@ -971,6 +994,8 @@ def api_get_security_policy():
     return jsonify({**policy, 'clientIp': request.remote_addr,
                     'myTotpEnabled': bool(me and me['totp_enabled']),
                     'adminsWithoutTotp': storage.list_admins_without_totp(),
+                    'operatorsWithoutTotp': storage.list_admins_without_totp('OPERATOR'),
+                    'serverTime': datetime.now().strftime('%H:%M'),
                     'loginAlerts': login_watch.get_settings(), 'stepUpGraceSec': STEP_UP_GRACE_SEC})
 
 
@@ -981,14 +1006,23 @@ def api_set_security_policy():
     """보안 정책 저장. 스스로 잠기는 설정은 저장 단계에서 거부한다:
     - 2FA 의무화: 저장하는 관리자 본인이 2FA를 등록한 뒤에만 켤 수 있다.
     - 허용 IP: 지금 접속 중인 IP가 목록에 없으면 저장 즉시 끊기므로 거부
-      (서버 PC 자신=루프백은 항상 허용이라 예외)."""
+      (서버 PC 자신=루프백은 항상 허용이라 예외).
+    - 접속 허용 시간: 지금이 허용 시간이 아니면 같은 이유로 거부.
+    보내지 않은 항목(예전 화면)은 지금 값을 그대로 둔다."""
     body = request.get_json(force=True) or {}
     require_totp = bool(body.get('requireAdminTotp'))
     try:
         nets = validation.parse_allowed_networks(body.get('adminAllowedNetworks'))
         login_alerts = login_watch.normalize_settings(body.get('loginAlerts'))
+        hours = validation.parse_admin_hours(body['adminHours']) if body.get('adminHours') is not None else None
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    before = storage.get_security_policy()
+    require_op = bool(body['requireOperatorTotp']) if 'requireOperatorTotp' in body else before['requireOperatorTotp']
+    if require_op and not require_totp:
+        if 'requireOperatorTotp' in body:
+            return jsonify({'error': '운영자 2FA 의무화는 관리자 2FA 의무화와 함께 켜야 합니다'}), 400
+        require_op = False
     me = storage.get_user_by_username(_current_username())
     if require_totp and not (me and me['totp_enabled']):
         return jsonify({'error': '먼저 지금 계정의 2단계 인증(2FA)을 설정한 뒤에 의무화를 켤 수 있습니다'}), 400
@@ -996,17 +1030,18 @@ def api_set_security_policy():
     if nets and not validation.ip_allowed(ip, nets):
         return jsonify({'error': f'지금 접속 중인 IP({ip})가 목록에 없어 저장하면 바로 차단됩니다. '
                                  '이 IP 또는 대역을 함께 넣어주세요'}), 400
-    before = storage.get_security_policy()
+    if hours and not validation.admin_time_allowed(hours, datetime.now(), ip):
+        return jsonify({'error': f"지금({datetime.now().strftime('%H:%M')})이 허용 시간({_hours_text(hours)})이 아니라 "
+                                 '저장하면 바로 접속이 끊깁니다. 지금 시각이 들어가게 정해주세요'}), 400
     alerts_before = login_watch.get_settings()
-    storage.set_security_policy(require_totp, nets)
+    storage.set_security_policy(require_totp, nets, require_op, hours)
     login_watch.set_settings(login_alerts)
     if alerts_before != login_alerts:
         audit('LOGIN_ALERT_SETTINGS_CHANGED', details=_diff_str(alerts_before, login_alerts, tuple(login_alerts)))
-    after = {'requireAdminTotp': require_totp, 'adminAllowedNetworks': nets}
-    audit('SECURITY_POLICY_CHANGED',
-          details=_diff_str({k: (', '.join(v) if isinstance(v, list) else v) for k, v in before.items()},
-                            {k: (', '.join(v) if isinstance(v, list) else v) for k, v in after.items()},
-                            ('requireAdminTotp', 'adminAllowedNetworks')) or '변경 없음')
+    after = storage.get_security_policy()
+    flat = lambda p: {k: (', '.join(v) if isinstance(v, list) else
+                          ((_hours_text(v) if v['enabled'] else '꺼짐') if isinstance(v, dict) else v)) for k, v in p.items()}
+    audit('SECURITY_POLICY_CHANGED', details=_diff_str(flat(before), flat(after), tuple(after)) or '변경 없음')
     return jsonify({'ok': True, **after, 'loginAlerts': login_alerts})
 
 
@@ -1956,17 +1991,13 @@ def api_bulk_delete_devices():
             conn.execute('DELETE FROM credentials WHERE device_id=?', (device_id,))
             conn.execute('DELETE FROM device_links WHERE from_device_id=? OR to_device_id=?', (device_id, device_id))
             conn.execute('DELETE FROM device_config_backups WHERE device_id=?', (device_id,))
-            conn.execute(
-                'INSERT INTO audit_log(username,action,target,ts,source_ip,details) VALUES (?,?,?,?,?,?)',
-                (username, 'DELETE_DEVICE', device_id, int(time.time() * 1000), source_ip, None))
+            audit_chain.append(conn, username, 'DELETE_DEVICE', device_id, int(time.time() * 1000), source_ip, None)
             with state.LOCK:
                 state.LIVE.pop(device_id, None)
                 state.LAST_REPORT.pop(device_id, None)
             deleted.append(device_id)
         summary = f"{len(deleted)}건 삭제, {len(skipped)}건 건너뜀"
-        conn.execute(
-            'INSERT INTO audit_log(username,action,target,ts,source_ip,details) VALUES (?,?,?,?,?,?)',
-            (username, 'BULK_DELETE_DEVICES', None, int(time.time() * 1000), source_ip, summary))
+        audit_chain.append(conn, username, 'BULK_DELETE_DEVICES', None, int(time.time() * 1000), source_ip, summary)
         conn.commit()
     finally:
         conn.close()
@@ -2749,6 +2780,37 @@ def install_page():
 AGENT_REPORT_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000  # 5분
 
 
+def _with_tls(resp, key, version, agent_state):
+    """보고 응답에 암호화 통신 정보를 붙인다(1.9.0 이상, 바뀐 것이 있을 때만). 실패해도 보고는 정상 처리."""
+    try:
+        t = agent_tls.on_report(key, request.is_secure, version, agent_state)
+        if t:
+            resp['tls'] = t
+    except Exception as e:
+        app_logger.warning('에이전트 통신 방식 기록 실패 (%s): %s', key, e)
+    return resp
+
+
+# 암호화되지 않은 통신을 거부할 때도 열어 두는 주소: 새 PC가 설치 파일을 처음 받는 곳(그 PC는 아직
+# 이 서버의 인증서를 모른다)과 로그인 없이 보는 상태 페이지.
+_PLAIN_HTTP_OPEN = ('/download/', '/install', '/api/install/pending', '/api/agent/info', '/status', '/api/public/', '/assets/',
+                    '/api/system/health-public')
+
+
+@app.before_request
+def _refuse_plain_http():
+    """보안 화면에서 "암호화되지 않은 통신 거부"를 켰을 때: 다른 PC에서 http(5057)로 직접 온 요청을 막는다.
+    서버 PC 자신(상태 확인, 트레이, 패치 헬스체크)은 예외."""
+    if request.is_secure or validation.is_loopback(request.remote_addr) or not agent_tls.require_tls():
+        return None
+    if request.path.startswith(_PLAIN_HTTP_OPEN):
+        return None
+    if request.path == '/':
+        return redirect(f'https://{storage.get_lan_ip()}:{agent_tls.HTTPS_PORT}/')
+    i, _ = agent_tls.info()
+    return jsonify({'error': 'tls_required', 'tls': {'url': i['url'], 'ca': i['ca'], 'only': True} if i else None}), 403
+
+
 @app.post('/api/agent/report')
 def api_agent_report():
     body = request.get_json(force=True)
@@ -2787,7 +2849,7 @@ def api_agent_report():
     # through Caddy too via _TrustedProxyFix above.
     agent_collector.record_report(entity, device_row, body, request.remote_addr)
     metrics.record_entity_metrics(device_row['id'], entity)
-    return jsonify({'ok': True})
+    return jsonify(_with_tls({'ok': True}, 'dev:' + device_row['id'], body.get('version'), body.get('tls')))
 
 
 @app.post('/api/incidents/<int:incident_id>/ack')
@@ -3306,7 +3368,7 @@ def download_pc_agent(key):
     exe_path = _agent_exe_path()
     if not os.path.exists(exe_path):
         return jsonify({'error': '에이전트 실행 파일이 서버에 없습니다. 패치(Patch.exe)를 적용해주세요.'}), 500
-    payload = json.dumps({'server': f"http://{storage.get_lan_ip()}:{PORT}", 'enroll': key, 'mode': 'pc'}).encode('utf-8')
+    payload = _agent_payload(enroll=key, mode='pc')
     with open(exe_path, 'rb') as f:
         exe_bytes = f.read()
     resp = Response(exe_bytes + _AGENT_CONFIG_MARKER + payload, mimetype='application/octet-stream')
@@ -3346,6 +3408,7 @@ def api_pc_agent_report():
     if not ok:
         return jsonify({'error': 'stale_report', 'serverTime': int(time.time() * 1000)}), 400
     body.pop('token', None)
+    tls_state = body.pop('tls', None)
     body['_clockSkewMs'] = skew
     resp = pc_agents.ingest_report(pc_row, body, request.remote_addr)
     # 상태 아이콘 (1.8.0~): 이 PC에 아이콘을 띄울지(그룹별 설정) + 보안 점검 요약. 실패해도 보고 자체는 정상 처리
@@ -3355,6 +3418,7 @@ def api_pc_agent_report():
         resp['security'] = pc_security.tray_summary(pc_row['id'])
     except Exception as e:
         app_logger.warning('PC 상태 아이콘 정보 실패 (%s): %s', pc_row.get('id'), e)
+    _with_tls(resp, 'pc:' + pc_row['id'], body.get('agentVersion'), tls_state)
     offer = pc_agents.update_offer(pc_row['id'], body.get('agentVersion'), _agent_exe_path())
     if offer:
         resp['update'] = offer
@@ -4223,6 +4287,54 @@ def api_list_backups():
     return jsonify({'backups': storage.list_backups(backup_dir)})
 
 
+@app.get('/api/security/agent-tls')
+@require_role('ADMIN')
+def api_get_agent_tls():
+    return jsonify(agent_tls.summary())
+
+
+@app.put('/api/security/agent-tls')
+@require_role('ADMIN')
+@require_step_up
+def api_set_agent_tls():
+    """암호화되지 않은 에이전트 통신 거부 켜기/끄기. 아직 http로 보고하는 에이전트가 있으면 연결이 끊기므로
+    목록을 돌려주고, 관리자가 확인(force)한 뒤에만 켠다."""
+    body = request.get_json(silent=True) or {}
+    enable = bool(body.get('require'))
+    if enable:
+        s = agent_tls.summary()
+        if not s['available']:
+            return jsonify({'error': f"켤 수 없습니다: {s['unavailableReason']}"}), 400
+        if not request.is_secure and not validation.is_loopback(request.remote_addr):
+            return jsonify({'error': '지금 http로 접속 중이라 켜면 이 화면도 끊깁니다. https 주소로 접속해서 켜주세요'}), 400
+        if s['plain'] and not body.get('force'):
+            return jsonify({'error': f"아직 암호화 통신을 쓰지 않는 에이전트가 {len(s['plain'])}대 있습니다. 켜면 연결이 끊깁니다",
+                            'needForce': True, 'plain': s['plain']}), 409
+    before = agent_tls.require_tls()
+    agent_tls.set_require_tls(enable)
+    if before != enable:
+        audit('AGENT_TLS_REQUIRE_CHANGED', details=f'{before}->{enable}')
+    return jsonify(agent_tls.summary())
+
+
+@app.get('/api/audit-log/integrity')
+@require_role('ADMIN')
+def api_audit_integrity():
+    res = storage.verify_audit_chain()
+    return jsonify(dict(res, message=audit_chain.describe(res)))
+
+
+@app.post('/api/audit-log/rebaseline')
+@require_role('ADMIN')
+@require_step_up
+def api_audit_rebaseline():
+    """이상을 확인한 뒤 지금 상태를 새 기준으로 다시 시작한다. 무엇이 이상했는지는 새 기록과 security.log에 남긴다."""
+    res = storage.verify_audit_chain()
+    storage.rebaseline_audit_chain()
+    audit('AUDIT_CHAIN_REBASELINED', details=audit_chain.describe(res)[:500])
+    return jsonify({'ok': True})
+
+
 @app.get('/api/audit-log')
 @require_role('ADMIN')
 def api_audit_log():
@@ -4374,6 +4486,15 @@ _AGENT_CONFIG_MARKER = b'\n===INFRASIGHT_CONFIG===\n'
 _AGENT_SCRIPT_CONFIG_MARKER = '# ===INFRASIGHT_CONFIG==='
 
 
+def _agent_payload(**cfg):
+    """설치 파일에 내장하는 설정. tls(암호화 통신 주소와 이 서버의 인증 기관)도 함께 넣어 처음부터 https로 보고한다."""
+    out = dict({'server': f"http://{storage.get_lan_ip()}:{PORT}"}, **cfg)
+    tls = agent_tls.embed()
+    if tls:
+        out['tls'] = tls
+    return json.dumps(out).encode('utf-8')
+
+
 @app.get('/download/installer/<token>')
 def download_installer(token):
     """장비별 원클릭 설치 파일 -- Windows는 InfraSightAgent.exe(트레일링
@@ -4384,8 +4505,7 @@ def download_installer(token):
     device_row = storage.find_device_by_token(token)
     if not device_row:
         return jsonify({'error': 'invalid or expired token'}), 404
-    server_url = f"http://{storage.get_lan_ip()}:{PORT}"
-    payload = json.dumps({'server': server_url, 'token': token}).encode('utf-8')
+    payload = _agent_payload(token=token)
     os_field = (device_row['fields'].get('os') or '').strip().lower()
     if os_field == 'linux':
         agent_py_path = os.path.join(BASE_DIR, 'agent.py')
@@ -4426,8 +4546,7 @@ def download_agent_config(token):
     device_row = storage.find_device_by_token(token)
     if not device_row:
         return jsonify({'error': 'invalid or expired token'}), 404
-    server_url = f"http://{storage.get_lan_ip()}:{PORT}"
-    payload = json.dumps({'server': server_url, 'token': token})
+    payload = _agent_payload(token=token)
     resp = Response(payload, mimetype='application/json')
     resp.headers['Content-Disposition'] = 'attachment; filename="InfraSightAgent.cfg"'
     return resp

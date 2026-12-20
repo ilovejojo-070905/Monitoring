@@ -43,6 +43,7 @@ param(
 # 설치 과정 자체에 끼워 넣어 해결한다. 패치적용.ps1의 $EMBEDDED_PATCH_B64와
 # 완전히 같은 패턴(치환 전이면 플레이스홀더 그대로 남아있어 건너뜀).
 $EMBEDDED_AGENT_EXE_B64 = '__EMBEDDED_AGENT_EXE_B64__'
+$EMBEDDED_AGENT_SIG_B64 = '__EMBEDDED_AGENT_SIG_B64__'   # 자동 업데이트 서명 (InfraSightAgent.exe.sig)
 
 $ErrorActionPreference = 'Stop'
 
@@ -74,7 +75,9 @@ function Protect-SensitiveFiles {
         # 장비 설정 .cfg 사본(비밀번호 해시/SNMP 커뮤니티 등 포함) -- DB 백업과 같은 수준으로 보호.
         (Join-Path $InstallDir 'config-backups'),
         (Join-Path $InstallDir 'infrasight.db'),
-        (Join-Path $InstallDir '.infrasight_credentials_key')
+        (Join-Path $InstallDir '.infrasight_credentials_key'),
+        (Join-Path $InstallDir '.infrasight_secret_key'),
+        (Join-Path $InstallDir 'certs')
     )
     foreach ($target in $targets) {
         if (-not (Test-Path $target)) { continue }
@@ -611,6 +614,11 @@ try {
         $distDir = Join-Path $InstallDir 'dist'
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
         [System.IO.File]::WriteAllBytes((Join-Path $distDir 'InfraSightAgent.exe'), [Convert]::FromBase64String($EMBEDDED_AGENT_EXE_B64))
+        $sigPath = Join-Path $distDir 'InfraSightAgent.exe.sig'
+        Remove-Item $sigPath -Force -ErrorAction SilentlyContinue
+        if ($EMBEDDED_AGENT_SIG_B64 -and $EMBEDDED_AGENT_SIG_B64 -notlike '__*') {
+            [System.IO.File]::WriteAllBytes($sigPath, [Convert]::FromBase64String($EMBEDDED_AGENT_SIG_B64))
+        }
         Write-Ok '에이전트 설치 파일을 배치했습니다 (장비 등록 시 다운로드 가능).'
     } else {
         Write-Warn2 '에이전트 실행 파일이 이 설치 프로그램에 포함되어 있지 않습니다 (개발/테스트용 직접 실행 -- 건너뜁니다).'

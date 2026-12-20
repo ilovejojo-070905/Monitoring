@@ -97,6 +97,15 @@ try {
     } else {
         Write-Warning 'PyInstaller를 찾을 수 없어 에이전트를 새로 빌드하지 못합니다 (pip install pyinstaller) -- 기존 dist\InfraSightAgent.exe가 있으면 그걸 그대로 씁니다.'
     }
+    # 업데이트 서명(1.9.0): 에이전트는 서명이 맞는 파일만 자동 설치한다. 개인 키가 없는 PC에서 빌드하면
+    # 서명 없이 만들어지고, 그 서버는 1.9.0 이상 PC에 자동 업데이트를 안내하지 않는다(설치 자체는 가능).
+    $agentSigPath = "$agentExePath.sig"
+    if (Test-Path $agentExePath) {
+        Remove-Item $agentSigPath -Force -ErrorAction SilentlyContinue
+        & python (Join-Path $repoRoot 'agent_signing.py') sign $agentExePath
+        if ($LASTEXITCODE -ne 0) { Write-Warning '에이전트에 서명하지 못했습니다 -- 1.9.0 이상 PC는 이 빌드로 자동 업데이트되지 않습니다.' }
+    }
+    $agentSigB64 = if (Test-Path $agentSigPath) { [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($agentSigPath)) } else { '' }
     $agentExeB64 = $null
     if (Test-Path $agentExePath) {
         $agentExeB64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($agentExePath))
@@ -115,12 +124,12 @@ try {
 
     $patchSrc = Get-Content (Join-Path $repoRoot '패치적용.ps1') -Raw -Encoding UTF8
     $patchSrc = $patchSrc.Replace('__EMBEDDED_PATCH_B64__', $diffB64)
-    if ($agentExeB64) { $patchSrc = $patchSrc.Replace('__EMBEDDED_AGENT_EXE_B64__', $agentExeB64) }
+    if ($agentExeB64) { $patchSrc = $patchSrc.Replace('__EMBEDDED_AGENT_EXE_B64__', $agentExeB64).Replace('__EMBEDDED_AGENT_SIG_B64__', $agentSigB64) }
     $patchSrc = $patchSrc.Replace('__EMBEDDED_DIAG_B64__', $diagB64)
     $tempPatchPs1 = Join-Path $env:TEMP "infrasight-patch-embedded-$([guid]::NewGuid().ToString('N')).ps1"
 
     $installSrc = Get-Content (Join-Path $repoRoot 'install.ps1') -Raw -Encoding UTF8
-    if ($agentExeB64) { $installSrc = $installSrc.Replace('__EMBEDDED_AGENT_EXE_B64__', $agentExeB64) }
+    if ($agentExeB64) { $installSrc = $installSrc.Replace('__EMBEDDED_AGENT_EXE_B64__', $agentExeB64).Replace('__EMBEDDED_AGENT_SIG_B64__', $agentSigB64) }
     $installSrc = $installSrc.Replace('__EMBEDDED_DIAG_B64__', $diagB64)
     $tempInstallPs1 = Join-Path $env:TEMP "infrasight-install-embedded-$([guid]::NewGuid().ToString('N')).ps1"
 

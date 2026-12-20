@@ -227,6 +227,14 @@ def _run_cert_check_job():
         health.record_tick_error('scheduler', f"cert_check: {e}")
 
 
+def _run_audit_chain_job():
+    try:
+        storage.check_audit_chain()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"audit_chain: {e}")
+
+
 def _run_weekly_report_job():
     try:
         report_delivery.run_due_schedules('weekly')
@@ -318,6 +326,8 @@ def start():
     # 4-3: flush flow_listener's in-memory NetFlow/sFlow aggregates to
     # storage once a minute -- this scheduler's thread pool, not a new one,
     # same reasoning as every other periodic job here.
+    _scheduler.add_job(_run_audit_chain_job, 'interval', minutes=60, id='audit_chain', replace_existing=True,
+                       max_instances=1, coalesce=True)
     _scheduler.add_job(flow_listener.flush, 'interval', seconds=60, id='flow_flush', replace_existing=True)
     # 사용자 요청("PuTTY로 직접 접속했는데 접속이력이 보이질 않아")으로
     # 추가된 collector/syslog_listener.py도 flow_listener와 같은 이유로

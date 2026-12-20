@@ -40,6 +40,11 @@ def _get_fernet():
     return _fernet
 
 
+def key_bytes():
+    """다른 용도의 키(감사 로그 검증값)를 만들 때 쓰는 원본 키 -- 그대로 쓰지 말고 HMAC 등으로 파생해서 쓴다."""
+    return _load_or_create_key()
+
+
 def encrypt(plaintext):
     if plaintext is None:
         return None

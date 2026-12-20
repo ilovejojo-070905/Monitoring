@@ -39,6 +39,9 @@ UPDATE_REOFFER_SEC = 600
 # 이 버전부터 에이전트가 자동 업데이트를 실제로 해낸다. 1.5.0/1.5.1은 교체 도우미가 예약 작업
 # 종료와 함께 죽어 새 파일만 받고 끝나므로(30.15 실측) 안내하지 않는다 -- 10분마다 8MB만 헛받음.
 AUTO_UPDATE_MIN_AGENT = (1, 5, 2)
+# 이 버전부터 에이전트가 업데이트 서명을 확인한다(agent_signing.py). 서버의 exe에 올바른 서명이
+# 없으면 안내해도 거부하므로 안내하지 않고, 화면에 "서명 없음"으로 보여준다.
+SIGNED_UPDATE_MIN_AGENT = (1, 9, 0)
 _BUILD_CACHE = {}
 _OFFERED = {}         # pc_id -> 안내한 시각(초)
 _OFFER_TIMES = []     # 최근 1분 안내 시각들
@@ -80,7 +83,11 @@ def latest_build(exe_path):
         st = os.stat(exe_path)
     except OSError:
         return None
-    sig = (exe_path, st.st_mtime_ns, st.st_size)
+    try:
+        sig_mtime = os.stat(exe_path + '.sig').st_mtime_ns
+    except OSError:
+        sig_mtime = None
+    sig = (exe_path, st.st_mtime_ns, st.st_size, sig_mtime)
     cached = _BUILD_CACHE.get('v')
     if cached and cached[0] == sig:
         return cached[1]
@@ -88,6 +95,11 @@ def latest_build(exe_path):
         data = f.read()
     ver = exe_file_version(data)
     info = {'version': ver, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)} if parse_version(ver) else None
+    if info:
+        import agent_signing
+        signed = agent_signing.read_sig_file(exe_path, ver, info['sha256'], info['size'])
+        if signed:
+            info['sig'] = signed
     _BUILD_CACHE['v'] = (sig, info)
     return info
 
@@ -109,6 +121,8 @@ def update_offer(pc_id, agent_version, exe_path, now=None):
         return None
     build = latest_build(exe_path)
     if not build or parse_version(build['version']) <= mine:
+        return None
+    if mine >= SIGNED_UPDATE_MIN_AGENT and not build.get('sig'):
         return None
     now = now or time.time()
     with _LOCK:
@@ -144,6 +158,7 @@ def version_summary(exe_path):
             if pv < AUTO_UPDATE_MIN_AGENT:
                 manual += 1
     return {'latestVersion': build['version'] if build else None, 'autoUpdate': auto_update_enabled(),
+            'signed': bool(build and build.get('sig')),
             'versions': dict(sorted(counts.items(), key=lambda kv: parse_version(kv[0]) or (0,), reverse=True)),
             'outdated': outdated, 'needsManual': manual,
             'minAutoVersion': '.'.join(map(str, AUTO_UPDATE_MIN_AGENT))}

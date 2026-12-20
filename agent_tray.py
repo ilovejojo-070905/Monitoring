@@ -121,6 +121,8 @@ def menu_lines(st, now=None):
         lines.append(f"마지막 보고 성공: {_ago(st['lastOkAt'], now)} ({datetime.fromtimestamp(st['lastOkAt']):%H:%M:%S})")
     else:
         lines.append('아직 보고에 성공하지 못했습니다')
+    if st.get('secure') is not None:
+        lines.append('통신 암호화: ' + ('사용 중 (HTTPS)' if st['secure'] else '아직 사용 안 함 (HTTP)'))
     if st.get('lastError') and (st.get('lastErrorAt') or 0) >= (st.get('lastOkAt') or 0):
         lines.append(f"오류: {str(st['lastError'])[:80]}")
     if state == 'down':

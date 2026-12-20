@@ -70,8 +70,23 @@ function Protect-SensitiveFiles {
         # 장비 설정 .cfg 사본(비밀번호 해시/SNMP 커뮤니티 등 포함) -- DB 백업과 같은 수준으로 보호.
         (Join-Path $InstallDir 'config-backups'),
         (Join-Path $InstallDir 'infrasight.db'),
-        (Join-Path $InstallDir '.infrasight_credentials_key')
+        (Join-Path $InstallDir '.infrasight_credentials_key'),
+        (Join-Path $InstallDir '.infrasight_secret_key'),
+        (Join-Path $InstallDir 'certs')
     )
+    # 파일 소유자가 관리자 그룹이면 이 스크립트(일반 권한)로는 바꿀 수 없다 -- 매 패치마다 icacls의
+    # "액세스가 거부되었습니다"만 찍고 끝나던 것을, 한 번 실행할 명령을 안내하는 것으로 바꿨다(2026-12-20).
+    $protect = Join-Path $InstallDir 'ops\protect-secrets.ps1'
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin -and (Test-Path $protect)) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $protect -InstallDir $InstallDir -CheckOnly | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn2 '암호 키 등 중요 파일을 이 PC의 다른 계정도 읽을 수 있습니다. 아래 명령을 한 번 실행하면 막을 수 있습니다(관리자 확인 창이 뜸):'
+            Write-Warn2 "  powershell -ExecutionPolicy Bypass -File $protect"
+        }
+        $global:LASTEXITCODE = 0
+        return
+    }
     foreach ($target in $targets) {
         if (-not (Test-Path $target)) { continue }
         # 버그 수정(2026-10-17, 운영 서버에 실제 패치 적용 중 실측 발견):

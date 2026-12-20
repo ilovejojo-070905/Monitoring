@@ -1211,7 +1211,7 @@ async function apiFetch(url, opts){
       // 이미 보안 화면에 있으면(그 화면의 관리자 전용 카드들이 같은 이유로
       // 막힌 경우) 경고창을 또 띄우지 않는다 -- 카드 안에 사유를 보여준다.
       if(peek && peek.error === 'totp_enrollment_required' && currentView !== 'security'){
-        alert('관리자 계정은 2단계 인증(2FA) 설정이 필요합니다. 보안 화면에서 먼저 설정해주세요.');
+        alert('이 계정은 2단계 인증(2FA) 설정이 필요합니다. 보안 화면에서 먼저 설정해주세요.');
         const nav = document.querySelector('[data-view="security"]');
         if(nav) nav.click();
       }
@@ -3544,7 +3544,7 @@ async function loadPcfVersions(){
     const vers = Object.entries(v.versions||{}).map(([k,n])=>`<span class="pill ${k===v.latestVersion?'good':'neutral'}" style="font-size:11px">${escapeHtml(k)} · ${n}대</span>`).join(' ');
     box.innerHTML = `<b>에이전트 자동 업데이트</b>
       <label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="pcf-autoupd" ${v.autoUpdate?'checked':''}> 서버에 새 에이전트가 올라오면 PC들이 스스로 업데이트 (1분에 20대씩, 관리자 권한 불필요)</label>
-      <div>서버의 최신 에이전트: <b class="mono">${escapeHtml(v.latestVersion||'알 수 없음')}</b> &nbsp; PC 버전: ${vers||'-'}</div>
+      <div>서버의 최신 에이전트: <b class="mono">${escapeHtml(v.latestVersion||'알 수 없음')}</b>${v.latestVersion ? (v.signed ? ' <span class="pill good" style="font-size:11px">서명됨</span>' : ' <span class="pill warn" style="font-size:11px" title="1.9.0 이상 PC는 서명 없는 파일로 업데이트하지 않습니다">서명 없음</span>') : ''} &nbsp; PC 버전: ${vers||'-'}</div>
       ${v.outdated ? `<div style="margin-top:4px;color:var(--warn)">업데이트 대상 ${v.outdated}대${v.needsManual?` (그중 ${v.needsManual}대는 ${escapeHtml(v.minAutoVersion)} 미만이라 자동 업데이트를 못 받습니다 -- 위 설치 파일로 한 번만 다시 설치하면 그 뒤로는 자동)`:''}</div>` : '<div style="margin-top:4px;color:var(--text-dim)">모든 PC가 최신입니다.</div>'}`;
     $('#pcf-autoupd').addEventListener('change', async e=>{
       const rr = await apiFetch('/api/pc-agents/auto-update', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: e.target.checked})});
@@ -5501,12 +5501,16 @@ function renderSecuritySkeleton(){
   const el = $('#view-security');
   el.innerHTML = `
     <div class="card" id="totp-card">
-      <div class="card-head"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 아래 보안 정책에서 의무화를 켜면 관리자(ADMIN) 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div></div>
+      <div class="card-head"><div><h3>2단계 인증 (2FA)</h3><span class="sub">인증 앱(Google Authenticator, Authy 등)의 TOTP 코드로 로그인을 한 번 더 확인합니다. 아래 보안 정책에서 의무화를 켜면 해당 계정은 설정 전까지 조회 외의 작업이 제한됩니다.</span></div></div>
       <div id="totp-body"></div>
     </div>
     <div class="card" id="policy-card" style="display:none">
-      <div class="card-head"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에만 적용됩니다. 둘 다 기본은 꺼져 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div></div>
+      <div class="card-head"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에 적용되고, 2FA 의무화는 운영자까지 넓힐 수 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div></div>
       <div id="policy-body"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card" id="agenttls-card" style="display:none">
+      <div class="card-head"><div><h3>에이전트 통신 암호화</h3><span class="sub">서버·PC 에이전트(1.9.0 이상)가 HTTPS로 보고합니다. 연결이 안 되면 자동으로 예전 방식으로 보고를 이어갑니다.</span></div></div>
+      <div id="agenttls-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
     <div class="card" id="token-card">
       <div class="card-head"><div><h3>API 토큰</h3><span class="sub">발급 시 토큰 원문이 한 번만 표시됩니다. 분실 시 재발급하세요. 요청 시 <span class="mono">Authorization: Bearer &lt;토큰&gt;</span> 헤더를 사용합니다.</span></div></div>
@@ -5529,6 +5533,7 @@ function renderSecuritySkeleton(){
     </div>
     <div class="card" id="audit-log-card" style="display:none">
       <div class="card-head"><div><h3>감사 로그</h3><span class="sub">모든 사용자의 로그인/장비/설정/백업·복원 등 작업 기록 (ADMIN 전용). 인증정보(비밀번호/토큰/SNMP community 등)는 어떤 항목에도 기록되지 않습니다.</span></div></div>
+      <div id="audit-integrity" style="font-size:12px;margin-bottom:10px"></div>
       <div id="audit-log-body"></div>
       <div id="audit-log-pagination" style="margin-top:12px"></div>
     </div>
@@ -5764,12 +5769,16 @@ function renderSecurity(){
     const policyCard = $('#policy-card');
     if(policyCard) policyCard.style.display = '';
     renderSecurityPolicy();
+    const tlsCard = $('#agenttls-card');
+    if(tlsCard) tlsCard.style.display = '';
+    renderAgentTls();
+    renderAuditIntegrity();
   }
 }
 async function totpBlockedNote(r){
   // 관리자 2FA 의무화로 막힌 응답이면 그 사유 문구를, 아니면 ''.
   if(r.status !== 403) return '';
-  try{ const j = await r.clone().json(); if(j && j.error === 'totp_enrollment_required') return '관리자 2FA 의무화가 켜져 있습니다. 위 "2단계 인증" 카드에서 2FA를 등록하면 이용할 수 있습니다.'; }catch(e){}
+  try{ const j = await r.clone().json(); if(j && j.error === 'totp_enrollment_required') return '2FA 의무화가 켜져 있습니다. 위 "2단계 인증" 카드에서 2FA를 등록하면 이용할 수 있습니다.'; }catch(e){}
   return '';
 }
 async function renderSecurityPolicy(){
@@ -5780,6 +5789,8 @@ async function renderSecurityPolicy(){
   const p = await r.json();
   const noTotp = (p.adminsWithoutTotp||[]);
   const la = p.loginAlerts || {};
+  const opNoTotp = (p.operatorsWithoutTotp||[]);
+  const ah = p.adminHours || {enabled:false, start:8, end:20, weekend:false};
   const hourOpts = (sel, lo, hi) => { let o=''; for(let h=lo; h<=hi; h++) o += `<option value="${h}" ${h===sel?'selected':''}>${h}시</option>`; return o; };
   body.innerHTML = `
     <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-bottom:6px">
@@ -5787,11 +5798,22 @@ async function renderSecurityPolicy(){
       <span><b>관리자 2단계 인증(2FA) 의무화</b><br>
       <span style="font-size:11.5px;color:var(--text-dim)">켜면 2FA를 등록하지 않은 관리자 계정은 조회만 할 수 있고, 장비·사용자·설정 변경은 2FA 등록 후에 가능합니다. 지금 계정에 2FA가 등록돼 있어야 켤 수 있습니다.${p.myTotpEnabled?'':' <b style="color:var(--warn)">(지금 계정은 아직 2FA 미등록 -- 위 카드에서 먼저 설정하세요)</b>'}</span></span>
     </label>
-    ${noTotp.length?`<div style="font-size:11.5px;color:var(--warn);margin:0 0 12px 24px">2FA 미등록 관리자 계정: ${noTotp.map(escapeHtml).join(', ')}</div>`:'<div style="margin-bottom:12px"></div>'}
+    ${noTotp.length?`<div style="font-size:11.5px;color:var(--warn);margin:0 0 8px 24px">2FA 미등록 관리자 계정: ${noTotp.map(escapeHtml).join(', ')}</div>`:''}
+    <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:0 0 12px 24px">
+      <input type="checkbox" id="pol-require-op-totp" ${p.requireOperatorTotp?'checked':''} style="margin-top:3px">
+      <span>운영자(OPERATOR) 계정도 의무화<br>
+      <span style="font-size:11.5px;color:var(--text-dim)">${opNoTotp.length?`<span style="color:var(--warn)">2FA 미등록 운영자 계정: ${opNoTotp.map(escapeHtml).join(', ')}</span>`:'2FA를 등록하지 않은 운영자는 조회만 할 수 있습니다.'}</span></span>
+    </label>
     <div class="field">
       <label>관리자 접속 허용 IP / 대역 (한 줄에 하나, 비워 두면 제한 없음)</label>
       <textarea id="pol-networks" rows="4" placeholder="예)&#10;192.168.30.0/24&#10;192.168.30.36" style="width:100%;box-sizing:border-box;font-family:var(--mono,monospace);font-size:12.5px">${escapeHtml((p.adminAllowedNetworks||[]).join('\n'))}</textarea>
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">목록 밖의 위치에서는 관리자 계정으로 로그인할 수 없고, 이미 로그인한 세션도 끊깁니다. 지금 접속 IP: <b class="mono">${escapeHtml(p.clientIp||'-')}</b> (목록에 없으면 저장되지 않습니다). 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다.</div>
+    </div>
+    <div style="margin-top:14px">
+      <label style="display:flex;gap:8px;align-items:center;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-ah-on" ${ah.enabled?'checked':''}> <b>관리자 접속 허용 시간</b>
+        <select id="pol-ah-start">${hourOpts(ah.start, 0, 23)}</select> ~ <select id="pol-ah-end">${hourOpts(ah.end, 1, 24)}</select>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-ah-weekend" ${ah.weekend?'checked':''}> 주말도 허용</label></label>
+      <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">허용 시간이 아니면 관리자 계정으로 로그인할 수 없고, 열려 있던 관리자 화면도 로그아웃됩니다. 밤이나 주말에 장애를 처리하거나 관리자 계정으로 화면을 계속 띄워 두면 켜지 마세요. 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다. 서버 시각: <b class="mono">${escapeHtml(p.serverTime||'-')}</b></div>
     </div>
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
       <b>이상 로그인 알림</b> <span style="font-size:11.5px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
@@ -5802,7 +5824,7 @@ async function renderSecurityPolicy(){
       <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''}> 같은 IP에서 10분 동안 로그인·인증 실패
         <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}" style="width:60px"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
     </div>
-    <div style="margin-top:12px;font-size:11.5px;color:var(--text-dim);line-height:1.5"><b style="color:var(--text)">중요 작업 재확인 (항상 적용):</b> 장비 삭제·포트 차단/해제·재부팅·장비 토큰 재발급, 사용자 추가/변경/삭제·2FA 초기화, API 토큰 발급, 보안 정책·PC 보안 기준 변경, PC 에이전트 삭제·등록 키 변경, DB 복원은 실행 직전에 인증 코드(2FA 미등록 계정은 비밀번호)를 한 번 더 확인합니다. 확인 후 5분 동안은 다시 묻지 않습니다.</div>
+    <div style="margin-top:12px;font-size:11.5px;color:var(--text-dim);line-height:1.5"><b style="color:var(--text)">중요 작업 재확인 (항상 적용):</b> 장비 삭제·포트 차단/해제·재부팅·장비 토큰 재발급, 사용자 추가/변경/삭제·2FA 초기화, API 토큰 발급, 보안 정책·PC 보안 기준 변경, PC 에이전트 삭제·등록 키 변경, 에이전트 통신 암호화 설정, 감사 로그 기준 다시 잡기, DB 복원은 실행 직전에 인증 코드(2FA 미등록 계정은 비밀번호)를 한 번 더 확인합니다. 확인 후 5분 동안은 다시 묻지 않습니다.</div>
     <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
       <button type="button" class="btn primary" id="pol-save-btn">저장</button>
       <span id="pol-msg" style="font-size:11.5px"></span>
@@ -5810,7 +5832,9 @@ async function renderSecurityPolicy(){
   $('#pol-save-btn').addEventListener('click', async ()=>{
     const msg = $('#pol-msg');
     msg.style.color = 'var(--text-dim)'; msg.textContent = '저장 중…';
-    const payload = {requireAdminTotp: $('#pol-require-totp').checked, adminAllowedNetworks: $('#pol-networks').value,
+    const payload = {requireAdminTotp: $('#pol-require-totp').checked, requireOperatorTotp: $('#pol-require-op-totp').checked,
+      adminAllowedNetworks: $('#pol-networks').value,
+      adminHours: {enabled: $('#pol-ah-on').checked, start: parseInt($('#pol-ah-start').value), end: parseInt($('#pol-ah-end').value), weekend: $('#pol-ah-weekend').checked},
       loginAlerts: {newIp: $('#pol-la-newip').checked, offHours: $('#pol-la-off').checked, workStart: parseInt($('#pol-la-start').value),
         workEnd: parseInt($('#pol-la-end').value), weekendOff: $('#pol-la-weekend').checked, bruteForce: $('#pol-la-brute').checked,
         failThreshold: parseInt($('#pol-la-thr').value)}};
@@ -5822,6 +5846,67 @@ async function renderSecurityPolicy(){
       const m2 = $('#pol-msg'); if(m2){ m2.style.color = 'var(--good, #3fb950)'; m2.textContent = '저장했습니다'; }
     }catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message || '저장 실패'; }
   });
+}
+/* 에이전트 통신 암호화 (제로 트러스트 가이드라인 3.3.1, 2026-12-20) */
+async function renderAgentTls(){
+  const body = $('#agenttls-body'); if(!body) return;
+  let s;
+  try{
+    const r = await apiFetch('/api/security/agent-tls');
+    if(!r.ok){ body.innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; return; }
+    s = await r.json();
+  }catch(e){ body.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  const plain = s.plain || [], secure = s.secure || [];
+  const shown = plain.slice(0, 20);
+  body.innerHTML = `
+    ${s.available ? '' : `<div style="font-size:12px;color:var(--warn);margin-bottom:8px">지금은 암호화 통신을 안내할 수 없습니다: ${escapeHtml(s.unavailableReason||'')}</div>`}
+    <div style="font-size:12.5px;margin-bottom:8px">전체 ${s.total||0}대 중 <b style="color:var(--good)">암호화 ${secure.length}대</b>${plain.length ? ` · <b style="color:var(--warn)">암호화 안 됨 ${plain.length}대</b>` : ''}</div>
+    ${shown.length ? `<div class="table-wrap" style="margin-bottom:10px"><table class="data"><thead><tr><th>이름</th><th>종류</th><th>마지막 보고</th><th>이유</th></tr></thead><tbody>${shown.map(x=>`
+      <tr><td>${escapeHtml(x.name||'-')}</td><td>${escapeHtml(x.kind)}</td><td style="font-size:11px">${x.lastAt?fmtWhen(x.lastAt):'-'}</td><td style="font-size:11.5px">${escapeHtml(x.reason||'-')}</td></tr>`).join('')}</tbody></table></div>${plain.length>shown.length?`<div style="font-size:11.5px;color:var(--text-dim);margin-bottom:10px">외 ${plain.length-shown.length}대</div>`:''}` : ''}
+    <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer">
+      <input type="checkbox" id="agenttls-require" ${s.require?'checked':''} style="margin-top:3px">
+      <span><b>암호화되지 않은 통신 거부</b><br><span style="font-size:11.5px;color:var(--text-dim)">모든 에이전트가 암호화로 바뀐 뒤에 켜세요. 켜면 HTTP(5057)로 오는 보고와 화면 접속을 받지 않습니다. 새 PC가 설치 파일을 받는 주소는 계속 열려 있습니다.</span></span>
+    </label>
+    <div id="agenttls-msg" style="font-size:11.5px;margin-top:6px"></div>`;
+  $('#agenttls-require').addEventListener('change', async e=>{
+    const want = e.target.checked, msg = $('#agenttls-msg');
+    const send = force => apiFetch('/api/security/agent-tls', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({require: want, force})});
+    try{
+      let r = await send(false), j = await r.json();
+      if(r.status === 409 && j.needForce){
+        const names = (j.plain||[]).slice(0, 10).map(x=>x.name).join(', ');
+        if(!confirm(`${j.error}.\n\n${names}${(j.plain||[]).length>10?' 등':''}\n\n이 에이전트들의 보고를 받지 않게 됩니다. 그래도 켤까요?`)){ e.target.checked = false; return; }
+        r = await send(true); j = await r.json();
+      }
+      if(!r.ok){ e.target.checked = !want; msg.style.color = 'var(--crit)'; msg.textContent = j.error || '변경 실패'; return; }
+      renderAgentTls();
+    }catch(err){ e.target.checked = !want; msg.style.color = 'var(--crit)'; msg.textContent = err.message || '변경 실패'; }
+  });
+}
+/* 감사 로그 위·변조 확인 (가이드라인 7.1, 2026-12-20) */
+async function renderAuditIntegrity(){
+  const box = $('#audit-integrity'); if(!box) return;
+  try{
+    const r = await apiFetch('/api/audit-log/integrity');
+    if(!r.ok){ box.textContent = ''; return; }
+    const j = await r.json();
+    const btn = (id, t) => `<button type="button" class="btn" id="${id}" style="margin-left:8px;padding:2px 10px;font-size:11.5px">${t}</button>`;
+    if(j.ok){
+      box.innerHTML = `<span class="pill good">위·변조 없음</span> <span style="color:var(--text-dim)">${escapeHtml(j.message)}${j.baselineTs?` · ${fmtWhen(j.baselineTs)}부터 보호`:''} · 1시간마다 자동 확인</span>${btn('audit-int-check','지금 확인')}`;
+    }else{
+      const what = {changed:'내용이 바뀜', gap:'앞의 기록이 지워짐', unchained:'검증값 없는 기록', tail:'마지막 기록이 지워짐', marker:'기준 정보가 바뀜'};
+      const rows = (j.problems||[]).slice(0, 8).map(p=>`<li>${p.id?`기록 번호 ${p.id}${p.ts?` (${fmtWhen(p.ts)})`:''}: `:''}${what[p.kind]||escapeHtml(p.kind)}${p.fromId?` -- 번호 ${p.fromId}~${p.toId}`:''}</li>`).join('');
+      box.innerHTML = `<div style="border:1px solid var(--crit);border-radius:8px;padding:10px 12px"><span class="pill crit">확인 필요</span> <b>${escapeHtml(j.message)}</b>${btn('audit-int-check','다시 확인')}${btn('audit-int-reset','확인했음, 기준 다시 잡기')}
+        ${rows?`<ul style="margin:8px 0 0;padding-left:18px">${rows}</ul>`:''}
+        <div style="color:var(--text-dim);margin-top:6px">logs\\security.log에 같은 기록의 사본이 있어 비교할 수 있습니다.</div></div>`;
+      $('#audit-int-reset').addEventListener('click', async ()=>{
+        if(!confirm('이상 내용을 확인하셨나요? 지금 남아 있는 기록을 새 기준으로 삼고, 이 사실을 감사 로그에 남깁니다.')) return;
+        try{ const r2 = await apiFetch('/api/audit-log/rebaseline', {method:'POST'}); if(!r2.ok) throw new Error((await r2.json()).error || '실패했습니다'); }catch(e){ alert(e.message); }
+        renderAuditIntegrity(); renderAuditLog();
+      });
+    }
+    $('#audit-int-check').addEventListener('click', renderAuditIntegrity);
+  }catch(e){ box.textContent = ''; }
 }
 // 감사 로그: 한 번에 200건씩 펼치면 카드가 끝없이 길어져(사용자 요청 2026-12-19)
 // 15건씩, 이벤트/장애 화면과 같은 번호(1/2/3/4) 페이지로 나눈다.

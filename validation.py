@@ -485,6 +485,39 @@ def parse_allowed_networks(value):
     return out
 
 
+def parse_admin_hours(value):
+    """관리자 접속 허용 시간 {enabled, start, end, weekend}. start < end는 낮 시간(8~20시),
+    start > end는 자정을 넘는 시간(22~6시). 잘못된 값이면 ValueError."""
+    if not isinstance(value, dict):
+        raise ValueError('접속 허용 시간 형식이 올바르지 않습니다')
+    try:
+        start, end = int(value.get('start')), int(value.get('end'))
+    except (TypeError, ValueError):
+        raise ValueError('접속 허용 시간은 0~24시 사이로 정해주세요')
+    if not (0 <= start <= 23 and 1 <= end <= 24) or start == end:
+        raise ValueError('접속 허용 시간은 0~24시 사이에서 시작과 끝을 다르게 정해주세요')
+    return {'enabled': bool(value.get('enabled')), 'start': start, 'end': end, 'weekend': bool(value.get('weekend'))}
+
+
+def is_loopback(ip):
+    try:
+        addr = ipaddress.ip_address((ip or '').split('%')[0])
+    except ValueError:
+        return False
+    return (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback
+
+
+def admin_time_allowed(hours, when, ip=None):
+    """when(datetime, 서버 시각)에 관리자 접속이 허용되는지. 서버 PC 자신(루프백)은 언제나 허용 --
+    허용 IP와 같은 복구 경로."""
+    if not hours or not hours.get('enabled') or is_loopback(ip):
+        return True
+    if when.weekday() >= 5 and not hours.get('weekend'):
+        return False
+    start, end, h = hours['start'], hours['end'], when.hour
+    return start <= h < end if start < end else (h >= start or h < end)
+
+
 def ip_allowed(ip, networks):
     """networks가 비어 있으면 제한 없음(True). 이 서버 PC 자신(루프백)은
     목록과 관계없이 항상 허용 -- 목록을 잘못 저장해도 서버 PC에서 직접

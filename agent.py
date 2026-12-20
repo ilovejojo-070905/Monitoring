@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.8.1'
+AGENT_VERSION = '1.9.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -1371,9 +1371,154 @@ def sample(last_net, last_net_t, last_nics, last_disk_io):
     return payload, net, now, current_nics, current_disk_io
 
 
+# ---------------------------------------------------------------- 통신 암호화 --
+# 1.9.0(2026-12-20): 서버와 https로 통신한다. 서버가 자기 인증 기관(CA) 인증서를 보고 응답이나 설치
+# 파일로 알려주면 tls.json에 저장하고, 그 기관이 발급한 인증서만 믿는다(PC에 인증서를 설치할 필요 없음).
+# https가 안 되면 http로 돌아가 보고를 이어가고 10분 뒤 다시 시도한다. 서버가 "암호화되지 않은 통신
+# 거부"를 켜면(only) http로 돌아가지 않는다. https로 한 번이라도 성공한 뒤에는, http 응답으로 온
+# tls 정보는 무시한다(중간에서 가짜 인증 기관으로 바꿔치기하는 것을 막음). 서버의 인증 기관이
+# 바뀌었으면 서버에서 새로 받은 설치 파일을 다시 실행하면 된다.
+TLS_RETRY_SEC = 600
+_TLS = {'loaded': False, 'cfg': None, 'ctx': None, 'retryAt': 0.0, 'err': None, 'secure': None}
+
+
+def _tls_path():
+    return os.path.join(_agent_install_dir(), 'tls.json')
+
+
+def _tls_fp(url, ca):
+    import hashlib
+    return hashlib.sha256((url + '\n' + ca).encode('utf-8')).hexdigest()[:16]
+
+
+def _tls_make_context(ca):
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)     # 인증서 + 주소 확인이 기본으로 켜져 있다
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_verify_locations(cadata=ca)
+    return ctx
+
+
+def _tls_valid(t):
+    return (isinstance(t, dict) and isinstance(t.get('url'), str) and t['url'].startswith('https://')
+            and isinstance(t.get('ca'), str) and 'BEGIN CERTIFICATE' in t['ca'] and len(t['ca']) < 20000)
+
+
+def _tls_cfg():
+    if not _TLS['loaded']:
+        _TLS['loaded'] = True
+        try:
+            with open(_tls_path(), 'r', encoding='utf-8') as f:
+                t = json.load(f)
+            if _tls_valid(t):
+                _TLS['cfg'] = t
+        except (OSError, ValueError):
+            pass
+    return _TLS['cfg']
+
+
+def _tls_store(cfg):
+    _TLS.update(loaded=True, cfg=cfg, ctx=None, retryAt=0.0, err=None)
+    try:
+        os.makedirs(_agent_install_dir(), exist_ok=True)
+        tmp = _tls_path() + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f)
+        os.replace(tmp, _tls_path())
+    except OSError as e:
+        print('[agent] 암호화 통신 설정 저장 실패:', e)
+
+
+def tls_offer(t, secure):
+    """서버가 알려준 tls={url, ca, only} 반영. secure는 그 응답이 https로 왔는지."""
+    cur = _tls_cfg()
+    if not _tls_valid(t) or (cur and cur.get('ok') and not secure):
+        return
+    try:
+        _tls_make_context(t['ca'])
+    except Exception as e:
+        _TLS['err'] = f'인증 기관 정보 오류: {e}'[:200]
+        return
+    same = bool(cur) and _tls_fp(cur['url'], cur['ca']) == _tls_fp(t['url'], t['ca'])
+    only = bool(t.get('only')) and secure      # http로 온 "거부" 지시는 믿지 않는다
+    if same and bool(cur.get('only')) == only:
+        return
+    _tls_store({'url': t['url'].rstrip('/'), 'ca': t['ca'], 'only': only, 'ok': bool(same and cur.get('ok'))})
+
+
+def tls_from_installer(cfg):
+    """설치 파일에 들어 있는 tls 정보. 이미 설치된 위치에서 다시 시작할 때는 그 뒤에 서버가 알려준 값을
+    유지하고, 새 설치 파일을 실행했을 때(다시 설치)만 설치 파일의 값으로 바꾼다."""
+    t = (cfg or {}).get('tls')
+    if not _tls_valid(t):
+        return
+    me = sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__)
+    installed = (os.path.normcase(os.path.dirname(os.path.realpath(me)))
+                 == os.path.normcase(os.path.realpath(_agent_install_dir())))
+    if installed and _tls_cfg():
+        return
+    _tls_store({'url': t['url'].rstrip('/'), 'ca': t['ca'], 'only': bool(t.get('only')), 'ok': False})
+
+
+def tls_report():
+    """보고에 싣는 현재 상태 -- 서버가 새로 알려줄 것이 있는지 판단하고 화면에 보여준다."""
+    c = _tls_cfg()
+    return {'fp': _tls_fp(c['url'], c['ca']) if c else None, 'only': bool(c and c.get('only')), 'err': _TLS['err']}
+
+
+def server_open(server, path, payload, timeout):
+    """서버에 JSON POST -> (응답, https 여부). https 먼저, 안 되면(only가 아니면) http."""
+    import urllib.error
+    data, headers = json.dumps(payload).encode('utf-8'), {'Content-Type': 'application/json'}
+    c = _tls_cfg()
+    if c and (c.get('only') or time.time() >= _TLS['retryAt']):
+        try:
+            if _TLS['ctx'] is None:
+                _TLS['ctx'] = _tls_make_context(c['ca'])
+            resp = urllib.request.urlopen(urllib.request.Request(c['url'] + path, data=data, headers=headers, method='POST'),
+                                          timeout=timeout, context=_TLS['ctx'])
+            if not c.get('ok'):
+                _tls_store(dict(c, ok=True))
+            _TLS.update(err=None, secure=True)
+            return resp, True
+        except urllib.error.HTTPError:
+            raise            # 서버까지는 암호화로 닿았다 -- 통신 방식 문제가 아님
+        except Exception as e:
+            _TLS['err'] = f'https 연결 실패: {e}'[:200]
+            _TLS['retryAt'] = time.time() + TLS_RETRY_SEC
+            if c.get('only'):
+                raise
+    _TLS['secure'] = False
+    try:
+        return urllib.request.urlopen(urllib.request.Request(server.rstrip('/') + path, data=data, headers=headers,
+                                                             method='POST'), timeout=timeout), False
+    except urllib.error.HTTPError as e:
+        if e.code == 403:    # 서버가 암호화되지 않은 통신을 거부함 -- 함께 온 정보로 다음 보고부터 https
+            try:
+                r = json.loads(e.read().decode('utf-8'))
+                tls_offer(r.get('tls'), False)
+                if r.get('error') == 'tls_required':
+                    _TLS['retryAt'] = 0.0      # 10분 대기 중이었어도 바로 https를 다시 시도
+            except (ValueError, AttributeError, OSError):
+                pass
+        raise
+
+
+def _http_post_json(server, path, payload, timeout=10):
+    resp, secure = server_open(server, path, payload, timeout)
+    with resp:
+        body = resp.read()
+    try:
+        out = json.loads(body.decode('utf-8') or '{}')
+    except Exception:
+        return {}
+    if isinstance(out, dict) and out.get('tls'):
+        tls_offer(out['tls'], secure)
+    return out
+
+
 def run(server, token, interval):
-    url = server.rstrip('/') + '/api/agent/report'
-    print(f"InfraSight agent reporting to {url} every {interval}s. 이 창을 닫으면 보고가 멈춥니다. (Ctrl+C 종료)")
+    print(f"InfraSight agent reporting to {server} every {interval}s. 이 창을 닫으면 보고가 멈춥니다. (Ctrl+C 종료)")
 
     psutil.cpu_percent(interval=None)
     for p in psutil.process_iter(['name']):
@@ -1401,11 +1546,10 @@ def run(server, token, interval):
         try:
             payload, last_net, last_net_t, last_nics, last_disk_io = sample(last_net, last_net_t, last_nics, last_disk_io)
             payload['token'] = token
-            req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'),
-                                          headers={'Content-Type': 'application/json'}, method='POST')
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
+            payload['tls'] = tls_report()
+            _http_post_json(server, '/api/agent/report', payload, timeout=5)
             status['lastOkAt'] = time.time()
+            status['secure'] = _TLS['secure']
         except Exception as e:
             print('[agent] report failed:', e)
             _LAST_ERROR = str(e)[:300]
@@ -1541,17 +1685,6 @@ def _run_text(args, timeout=10):
         return r.stdout or ''
     except Exception:
         return ''
-
-
-def _http_post_json(url, payload, timeout=10):
-    req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'),
-                                 headers={'Content-Type': 'application/json'}, method='POST')
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read()
-    try:
-        return json.loads(body.decode('utf-8') or '{}')
-    except Exception:
-        return {}
 
 
 def machine_id():
@@ -1827,8 +1960,8 @@ class PcMonitor:
         threading.Thread(target=work, daemon=True).start()
 
     def send(self, rep):
-        rep = dict(rep, token=self.token)
-        return _http_post_json(self.server + '/api/pc-agent/report', rep, timeout=15)
+        rep = dict(rep, token=self.token, tls=tls_report())
+        return _http_post_json(self.server, '/api/pc-agent/report', rep, timeout=15)
 
 
 def run_full_check(server):
@@ -1985,11 +2118,10 @@ def cleanup_update_leftovers():
 
 def _download_update(server, token, dest, expect_size):
     import hashlib
-    req = urllib.request.Request(server.rstrip('/') + '/api/pc-agent/update', data=json.dumps({'token': token}).encode('utf-8'),
-                                 headers={'Content-Type': 'application/json'}, method='POST')
     h = hashlib.sha256()
     total = 0
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, 'wb') as f:
+    resp, _ = server_open(server, '/api/pc-agent/update', {'token': token}, 60)
+    with resp, open(dest, 'wb') as f:
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -2020,6 +2152,38 @@ def swap_in_new_exe(exe, new):
     return old
 
 
+# 업데이트 서명 확인(1.9.0): 빌드할 때 개인 키로 만든 서명이 맞는 파일만 설치한다(서버의 agent_signing.py).
+# 별도 라이브러리 없이 확인하도록 RSA(PKCS#1 v1.5, SHA-256)를 직접 계산한다.
+UPDATE_PUBLIC_E = 65537
+UPDATE_PUBLIC_N = int(
+    'a2ed8d0faeebae073ff85bef5bed70147d75d456bfc851ade811c6b3ccc9f5e19c37582f3453aa280c7567cddafca15f'
+    '49c5a2dd824a366c8276f2d1d9d39ac3eb3489bccb4edc990c51150dc5b8cd3b27df881edc26818cfdf5b82e778b81c5'
+    '2595343ddf35d15daa435acd29e5222e93e3563cb65c7bd7074bd9906687cc4d57c1ab0b96451efdac3fd0df9be56749'
+    '6a88de972361de21c44778dd96d77dfb8aef45e9442c3b179e684e14278192a340b749083353f972151d6a6ddb12f221'
+    'c0421d312824ded4639185528443a0b9f853c66053d5a4b8cde9178fd2407d750af907699086a30152840b37f37d415b'
+    'e1729d18d5dbc7d70e23f8a7c81124ab18c4f4b32d99d0902b2d68a9053719097aca321c1335d1032369d0d0204659d8'
+    '344f26c5cb60ceb6c537564ad51cc0c8f3da82cf317e658b39d5cc721154f9a99cd6bd28812f3eabe4255552dd5fbb4c'
+    '92b811cafc43da3236ea46e79cee88cb0599ef11256578661ed01e794980af8de245c4e59e165609a7b13d5c13f13baf', 16)
+
+
+def update_signature_ok(version, sha256, size, sig_b64, n=UPDATE_PUBLIC_N, e=UPDATE_PUBLIC_E):
+    import base64
+    import hashlib
+    import hmac
+    try:
+        sig = base64.b64decode(str(sig_b64 or ''), validate=True)
+        msg = f'InfraSightAgent-update\n{version}\n{str(sha256).lower()}\n{int(size)}'.encode('utf-8')
+    except (ValueError, TypeError):
+        return False
+    k = (n.bit_length() + 7) // 8
+    s = int.from_bytes(sig, 'big')
+    if len(sig) != k or s >= n:
+        return False
+    digest_info = bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(msg).digest()
+    expected = b'\x00\x01' + b'\xff' * (k - 3 - len(digest_info)) + b'\x00' + digest_info
+    return hmac.compare_digest(pow(s, e, n).to_bytes(k, 'big'), expected)
+
+
 def try_self_update(server, token, info):
     """새 버전을 받아 exe를 바꿔 놓았으면 True(호출한 쪽은 바로 종료해야 함)."""
     if not (IS_WINDOWS and getattr(sys, 'frozen', False)) or not isinstance(info, dict):
@@ -2033,8 +2197,10 @@ def try_self_update(server, token, info):
         return False
     new = os.path.join(os.path.dirname(exe), UPDATE_NEW_NAME)
     try:
-        size, digest = _download_update(server, token, new, int(info.get('size') or 0))
-        if digest != sha or (info.get('size') and size != int(info['size'])):
+        if not update_signature_ok(info.get('version'), sha, info.get('size') or 0, info.get('sig')):
+            raise RuntimeError('업데이트 파일의 서명이 없거나 맞지 않아 설치하지 않았습니다')
+        size, digest = _download_update(server, token, new, int(info['size']))
+        if digest != sha or size != int(info['size']):
             raise RuntimeError('업데이트 파일 검증(sha256) 실패')
         swap_in_new_exe(exe, new)
     except Exception as e:
@@ -2122,6 +2288,7 @@ def run_pc(server, token):
                 try:
                     pc_status_from_report(status, rep)
                     status['lastOkAt'] = time.time()
+                    status['secure'] = _TLS['secure']
                     if 'tray' in resp:
                         status['tray'] = bool(resp['tray'])
                         status['security'] = resp.get('security')
@@ -2155,7 +2322,7 @@ def pc_enroll(server, key):
     """공용 등록 키로 이 PC를 등록하고 전용 토큰을 받는다."""
     gw, local_ip = default_route()
     nic = active_nic(local_ip)
-    r = _http_post_json(server.rstrip('/') + '/api/pc-agent/enroll',
+    r = _http_post_json(server, '/api/pc-agent/enroll',
                         {'key': key, 'machineId': machine_id(), 'hostname': platform.node(), 'mac': nic['mac'],
                          'os': f'{platform.system()} {platform.release()}'}, timeout=15)
     if not r.get('token'):
@@ -2248,6 +2415,7 @@ def main():
     # PC 모드(2단계): 설치 파일에 공용 등록 키(enroll)가 들어 있으면, 아직 이 키로
     # 등록하지 않은 경우 처음 한 번 스스로 등록해 이 PC 전용 토큰을 받는다. 그 뒤로는
     # 일반 원클릭 설치와 똑같이 "새 토큰이 내장된 설치"로 처리된다.
+    tls_from_installer(embedded_cfg)
     global AGENT_MODE
     AGENT_MODE = existing_cfg.get('mode') or (embedded_cfg or {}).get('mode')
     if embedded_cfg and embedded_cfg.get('mode') == 'pc' and embedded_cfg.get('enroll'):
@@ -2259,7 +2427,7 @@ def main():
                 print('[agent] PC 등록 완료')
             except Exception as e:
                 # 서버 주소/토큰을 직접 묻는 서버용 입력 화면으로 넘어가면 헷갈리므로 여기서 끝낸다.
-                print('[agent] PC 등록에 실패했습니다 -- InfraSight 서버에 연결되는지(방화벽 5057 포트), '
+                print('[agent] PC 등록에 실패했습니다 -- InfraSight 서버에 연결되는지(방화벽 5057, 8443 포트), '
                       '설치 파일이 최신인지(관리자가 등록 키를 바꿨다면 새로 받아야 함) 확인해주세요.')
                 print('        원인:', e)
                 if not args.silent:

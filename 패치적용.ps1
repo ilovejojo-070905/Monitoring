@@ -27,6 +27,7 @@ $EMBEDDED_PATCH_B64 = '__EMBEDDED_PATCH_B64__'
 # 안 담기므로, 에이전트 다운로드 기능이 계속 최신으로 유지되도록 별도로
 # base64 내장해 배치한다 (install.ps1과 동일한 패턴).
 $EMBEDDED_AGENT_EXE_B64 = '__EMBEDDED_AGENT_EXE_B64__'
+$EMBEDDED_AGENT_SIG_B64 = '__EMBEDDED_AGENT_SIG_B64__'   # 자동 업데이트 서명 (InfraSightAgent.exe.sig)
 
 # 'Stop'으로 두면 ps2exe로 컴파일된 실행 파일 안에서는 git(네이티브 exe)이
 # stderr에 한 줄만 써도(리다이렉션 여부와 무관하게) 스크립트 전체가 죽어버린다
@@ -270,6 +271,11 @@ try {
         $distDir = Join-Path $InstallDir 'dist'
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
         [System.IO.File]::WriteAllBytes((Join-Path $distDir 'InfraSightAgent.exe'), [Convert]::FromBase64String($EMBEDDED_AGENT_EXE_B64))
+        $sigPath = Join-Path $distDir 'InfraSightAgent.exe.sig'
+        Remove-Item $sigPath -Force -ErrorAction SilentlyContinue
+        if ($EMBEDDED_AGENT_SIG_B64 -and $EMBEDDED_AGENT_SIG_B64 -notlike '__*') {
+            [System.IO.File]::WriteAllBytes($sigPath, [Convert]::FromBase64String($EMBEDDED_AGENT_SIG_B64))
+        }
         Write-Ok '에이전트 설치 파일(InfraSightAgent.exe)을 최신으로 갱신했습니다.'
     }
 } catch {
