@@ -621,6 +621,15 @@
     <button type="button" id="totpVerifyUseRecoveryBtn" style="background:none;border:none;color:var(--text-dim);font-size:11.5px;text-decoration:underline;cursor:pointer;padding:0;">인증 앱을 사용할 수 없나요? 복구 코드 사용</button>
   </form>
 </div>
+<div id="loginApprovalOverlay" style="position:fixed;inset:0;z-index:201;display:none;align-items:center;justify-content:center;background:rgba(4,6,14,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);">
+  <div style="width:340px;max-width:90vw;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:32px;display:flex;flex-direction:column;gap:12px;box-shadow:0 30px 80px rgba(0,0,0,.5);text-align:center;box-sizing:border-box">
+    <b style="font-size:16px;color:var(--text)">관리자 승인을 기다리는 중</b>
+    <div style="font-size:12.5px;color:var(--text-dim);line-height:1.6">평소와 다른 로그인이라 관리자의 확인이 필요합니다.<br>(<span id="loginApprovalWhy"></span>)</div>
+    <div><div style="font-size:11.5px;color:var(--text-dim)">확인 번호</div><b id="loginApprovalCode" class="mono" style="font-size:34px;letter-spacing:6px;color:var(--text)"></b></div>
+    <div style="font-size:12.5px;color:var(--text-dim);line-height:1.6">관리자에게 연락해 이 번호를 알려주세요. 승인되면 자동으로 로그인됩니다. 10분이 지나면 다시 로그인해야 합니다.</div>
+    <button type="button" class="btn" id="loginApprovalCancel">취소</button>
+  </div>
+</div>
 <div class="app-shell">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
@@ -672,7 +681,7 @@
     </button>
     <button class="nav-item" data-view="security">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-      보안 (2FA / API 토큰)
+      보안 (2FA / API 토큰) <span class="count" id="nav-count-logins" title="승인을 기다리는 로그인" style="display:none"></span>
     </button>
     </div></div>
 
@@ -1018,6 +1027,33 @@ function promptTotpVerify(){
   });
 }
 
+/* 의심 로그인 대응(2026-12-20): 2FA가 없는 계정이 처음 보는 위치 등에서 로그인하면 서버가 세션 대신
+   확인 번호를 준다 -- 관리자가 승인할 때까지 기다렸다가 승인되면 로그인 응답을 그대로 돌려준다. */
+function waitLoginApproval(info){
+  return new Promise((resolve, reject)=>{
+    const ov = $('#loginApprovalOverlay');
+    let done = false;
+    $('#loginApprovalCode').textContent = info.code;
+    $('#loginApprovalWhy').textContent = (info.reasons||[]).join(', ');
+    ov.style.display = 'flex';
+    const finish = (fn, v)=>{ if(done) return; done = true; ov.style.display = 'none'; $('#loginApprovalCancel').onclick = null; fn(v); };
+    $('#loginApprovalCancel').onclick = ()=> finish(reject, new Error('로그인 승인 대기를 취소했습니다'));
+    (async function poll(){
+      while(!done){
+        await new Promise(r=>setTimeout(r, 3000));
+        if(done) return;
+        try{
+          const r = await fetch('/api/auth/login-approval', {method:'POST'});
+          const j = await r.json();
+          if(done) return;
+          if(!r.ok) return finish(reject, new Error(j.error || '로그인 실패'));
+          if(j.status === 'approved') return finish(resolve, j);
+        }catch(e){}      // 잠깐 끊긴 연결은 다음 번에 다시
+      }
+    })();
+  });
+}
+
 function _completeLogin(j){
   CSRF_TOKEN = j.csrfToken; CURRENT_ROLE = j.role; CURRENT_USER = j.username;
   $('#loginOverlay').style.display = 'none';
@@ -1048,6 +1084,7 @@ function reAuth(){
         if(j.needsTotp){
           j = await promptTotpVerify();
         }
+        if(j.needsApproval) j = await waitLoginApproval(j);
         if(j.mustChangePassword){
           // Login itself succeeded (the server already set a valid session
           // cookie), but the account is still on the installer's default
@@ -1190,6 +1227,10 @@ async function stepUpRetry(url, opts, resp){
    the session has been invalidated (logout elsewhere, idle timeout, a
    password change) since the page loaded, re-shows the login overlay
    in-place instead of silently failing or leaving the button looking stuck. */
+const SESSION_END_TEXT = {
+  session_ended_by_admin: '관리자가 이 세션을 종료했습니다. 다시 로그인해주세요.',
+  session_ip_changed: '접속 위치(IP)가 바뀌어 세션을 끊었습니다. 다시 로그인해주세요.',
+};
 async function apiFetch(url, opts){
   opts = Object.assign({}, opts);
   opts.headers = Object.assign({}, opts.headers||{});
@@ -1202,7 +1243,11 @@ async function apiFetch(url, opts){
   // 본인 확인 창을 띄우고, 입력값을 X-Step-Up 헤더(UTF-8 base64)에 실어 같은 요청을 다시 보낸다.
   if(r.status === 403) r = await stepUpRetry(url, opts, r);
   if(r.status === 401){
-    await reAuth();
+    let why = null;
+    try{ why = SESSION_END_TEXT[(await r.clone().json()).error]; }catch(e){}
+    const login = reAuth();
+    if(why) $('#loginError').textContent = why;
+    await login;
     throw new Error('세션이 만료되어 다시 로그인했습니다. 다시 시도해주세요.');
   }
   // 5-1 "관리자 계정 2FA 적용 정책": require_role() 403s every OPERATOR+
@@ -1529,6 +1574,7 @@ async function syncState(){
       duringMaintenance: !!i.during_maintenance,
     }));
     if(j.serverInfo) SERVER_INFO = j.serverInfo;
+    PENDING_LOGINS = j.pendingLogins || 0;
     DEVICE_LLDP_LINKS = j.deviceLinks || [];
     rebuildTopology();
     notifyNewIncidents(INCIDENTS);
@@ -5515,6 +5561,11 @@ function renderSecuritySkeleton(){
       <div class="card-head"><div><h3>보안 정책 (제로 트러스트)</h3><span class="sub">관리자(ADMIN) 계정에 적용되고, 2FA 의무화는 운영자까지 넓힐 수 있습니다. 변경 내용은 감사 로그에 남습니다.</span></div></div>
       <div id="policy-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
+    <div class="card" id="logins-card" style="display:none">
+      <div class="card-head"><div><h3>로그인 승인 · 접속 중인 세션</h3><span class="sub">승인을 기다리는 로그인과 지금 접속 중인 화면입니다. 모르는 접속은 종료하고, 그 계정의 비밀번호를 바꾸세요.</span></div></div>
+      <div id="logins-msg" style="font-size:12px"></div>
+      <div id="logins-body"><div class="empty-note">불러오는 중…</div></div>
+    </div>
     <div class="card" id="agenttls-card" style="display:none">
       <div class="card-head"><div><h3>에이전트 통신 암호화</h3><span class="sub">서버·PC 에이전트(1.9.0 이상)가 HTTPS로 보고합니다. 연결이 안 되면 자동으로 예전 방식으로 보고를 이어갑니다.</span></div></div>
       <div id="agenttls-body"><div class="empty-note">불러오는 중…</div></div>
@@ -5762,6 +5813,7 @@ function wireSecurityHandlers(){
 function renderSecurity(){
   // Settings page, same "load once" rule as renderChannels() -- a periodic
   // re-render would wipe an in-progress QR/code-confirm or token-create form.
+  if(CURRENT_ROLE==='ADMIN') renderLogins();      // 입력 칸이 없는 목록이라 계속 새로 읽는다
   if(securityLoaded) return;
   securityLoaded = true;
   renderTotpBody();
@@ -5799,6 +5851,8 @@ async function renderSecurityPolicy(){
   const opNoTotp = (p.operatorsWithoutTotp||[]);
   const ah = p.adminHours || {enabled:false, start:8, end:20, weekend:false};
   const hourOpts = (sel, lo, hi) => { let o=''; for(let h=lo; h<=hi; h++) o += `<option value="${h}" ${h===sel?'selected':''}>${h}시</option>`; return o; };
+  const respSel = (id, on, verify) => { const cur = verify ? 'verify' : on ? 'alert' : 'off';
+    return `<select id="${id}">${[['off','사용 안 함'],['alert','알림만'],['verify','승인 후 로그인']].map(([v,t])=>`<option value="${v}" ${v===cur?'selected':''}>${t}</option>`).join('')}</select>`; };
   body.innerHTML = `
     <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-bottom:6px">
       <input type="checkbox" id="pol-require-totp" ${p.requireAdminTotp?'checked':''} style="margin-top:3px">
@@ -5823,11 +5877,14 @@ async function renderSecurityPolicy(){
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px">허용 시간이 아니면 관리자 계정으로 로그인할 수 없고, 열려 있던 관리자 화면도 로그아웃됩니다. 밤이나 주말에 장애를 처리하거나 관리자 계정으로 화면을 계속 띄워 두면 켜지 마세요. 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다. 서버 시각: <b class="mono">${escapeHtml(p.serverTime||'-')}</b></div>
     </div>
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
-      <b>이상 로그인 알림</b> <span style="font-size:11.5px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
-      <label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12.5px"><input type="checkbox" id="pol-la-newip" ${la.newIp?'checked':''}> 처음 보는 위치(IP)에서 로그인</label>
-      <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-off" ${la.offHours?'checked':''}> 근무 시간 외 관리자 로그인 -- 근무 시간
-        <select id="pol-la-start">${hourOpts(la.workStart, 0, 23)}</select> ~ <select id="pol-la-end">${hourOpts(la.workEnd, 1, 24)}</select>
-        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-la-weekend" ${la.weekendOff?'checked':''}> 주말은 근무 시간 외</label></label>
+      <b>의심 로그인 감지와 대응</b> <span style="font-size:11.5px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-newip">처음 보는 위치(IP)에서 로그인</label> ${respSel('pol-la-newip', la.newIp, la.newIpVerify)}</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-off">근무 시간 외 관리자 로그인</label> ${respSel('pol-la-off', la.offHours, la.offHoursVerify)}
+        <span>근무 시간 <select id="pol-la-start">${hourOpts(la.workStart, 0, 23)}</select> ~ <select id="pol-la-end">${hourOpts(la.workEnd, 1, 24)}</select></span>
+        <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-la-weekend" ${la.weekendOff?'checked':''}> 주말은 근무 시간 외</label></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><label for="pol-la-move">로그인한 뒤 위치(IP)가 바뀜</label>
+        <select id="pol-la-move">${[['off','사용 안 함'],['alert','알림만'],['end','세션 끊기']].map(([v,t])=>`<option value="${v}" ${la.ipChange===v?'selected':''}>${t}</option>`).join('')}</select></div>
+      <div style="font-size:11.5px;color:var(--text-dim);margin:6px 0 4px;line-height:1.5"><b>승인 후 로그인:</b> 2FA가 없는 계정은 로그인 중인 관리자가 아래 "로그인 승인 · 접속 중인 세션"에서 승인해야 들어올 수 있습니다. 2FA 계정은 인증 코드로 이미 확인했으므로 바로 로그인됩니다. 승인해 줄 관리자가 없으면 서버 PC에서 직접(localhost) 로그인하세요. 서버 PC는 승인을 기다리지 않습니다.</div>
       <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12.5px;flex-wrap:wrap"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''}> 같은 IP에서 10분 동안 로그인·인증 실패
         <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}" style="width:60px"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
     </div>
@@ -5842,7 +5899,8 @@ async function renderSecurityPolicy(){
     const payload = {requireAdminTotp: $('#pol-require-totp').checked, requireOperatorTotp: $('#pol-require-op-totp').checked,
       adminAllowedNetworks: $('#pol-networks').value,
       adminHours: {enabled: $('#pol-ah-on').checked, start: parseInt($('#pol-ah-start').value), end: parseInt($('#pol-ah-end').value), weekend: $('#pol-ah-weekend').checked},
-      loginAlerts: {newIp: $('#pol-la-newip').checked, offHours: $('#pol-la-off').checked, workStart: parseInt($('#pol-la-start').value),
+      loginAlerts: {newIp: $('#pol-la-newip').value!=='off', newIpVerify: $('#pol-la-newip').value==='verify',
+        offHours: $('#pol-la-off').value!=='off', offHoursVerify: $('#pol-la-off').value==='verify', ipChange: $('#pol-la-move').value, workStart: parseInt($('#pol-la-start').value),
         workEnd: parseInt($('#pol-la-end').value), weekendOff: $('#pol-la-weekend').checked, bruteForce: $('#pol-la-brute').checked,
         failThreshold: parseInt($('#pol-la-thr').value)}};
     try{
@@ -5853,6 +5911,51 @@ async function renderSecurityPolicy(){
       const m2 = $('#pol-msg'); if(m2){ m2.style.color = 'var(--good, #3fb950)'; m2.textContent = '저장했습니다'; }
     }catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message || '저장 실패'; }
   });
+}
+/* 의심 로그인 대응: 승인 대기 + 접속 중인 세션 (2026-12-20). 실시간 갱신이 1초마다 부르므로 5초에 한 번만 읽고,
+   승인 대기 수가 바뀌면 바로 읽는다. 내용이 같으면 다시 그리지 않는다(누르는 순간 버튼이 바뀌지 않게). */
+let PENDING_LOGINS = 0, loginsSeenAt = 0, loginsSeenCount = -1, loginsShown = '';
+async function renderLogins(force){
+  const card = $('#logins-card'); if(!card) return;
+  if(!force && Date.now() - loginsSeenAt < 5000 && loginsSeenCount === PENDING_LOGINS) return;
+  loginsSeenAt = Date.now(); loginsSeenCount = PENDING_LOGINS;
+  let d;
+  try{
+    const r = await apiFetch('/api/security/logins');
+    if(!r.ok){ card.style.display = ''; $('#logins-body').innerHTML = `<div class="empty-note">${await totpBlockedNote(r) || '불러오기 실패'}</div>`; loginsShown = ''; return; }
+    d = await r.json();
+  }catch(e){ return; }
+  card.style.display = '';
+  const ago = ms => { const s = Math.max(0, Math.round((Date.now()-ms)/60000)); return s < 1 ? '방금' : s + '분 전'; };
+  const how = {'LOGIN':'비밀번호', 'LOGIN (TOTP)':'비밀번호 + 2FA', 'LOGIN (recovery code)':'비밀번호 + 복구 코드', 'LOGIN (approved)':'비밀번호 + 관리자 승인'};
+  const html = `
+    ${d.pending.map(p=>`<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px 14px;margin-bottom:10px;border:1px solid var(--warn);border-radius:8px;background:var(--warn-soft)">
+      <div style="text-align:center"><div style="font-size:11px;color:var(--text-dim)">확인 번호</div><b class="mono" style="font-size:22px">${escapeHtml(p.code)}</b></div>
+      <div style="flex:1;min-width:200px;font-size:12.5px;line-height:1.6"><b>${escapeHtml(p.username)}</b> (${escapeHtml(p.role)}) 계정이 로그인 승인을 기다립니다<br>
+        <span class="mono">${escapeHtml(p.ip)}</span> · ${escapeHtml(p.client)} · ${fmtWhen(p.createdAt)}<br>이유: ${p.reasons.map(escapeHtml).join(', ')}<br>
+        <b>본인에게 직접 연락해 상대 화면의 번호가 같은지 확인한 뒤 승인하세요.</b></div>
+      <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-login-act="approve" data-id="${escapeHtml(p.id)}">승인</button>
+        <button type="button" class="btn" data-login-act="deny" data-id="${escapeHtml(p.id)}">거절</button></div></div>`).join('')}
+    <div class="table-wrap"><table class="data"><thead><tr><th>계정</th><th>위치(IP)</th><th>브라우저</th><th>확인 방법</th><th>로그인</th><th>마지막 사용</th><th></th></tr></thead><tbody>${d.sessions.map(s=>`
+      <tr><td>${escapeHtml(s.username)} <span style="font-size:11px;color:var(--text-dim)">${escapeHtml(s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td>${escapeHtml(s.client||'-')}</td>
+        <td style="font-size:11.5px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:11px">${fmtWhen(s.createdAt)}</td><td style="font-size:11px">${ago(s.lastSeen)}</td>
+        <td>${s.id===d.current ? '<span class="pill good">지금 이 화면</span>' : `<button type="button" class="btn" style="padding:3px 10px;font-size:11.5px" data-login-act="end" data-id="${escapeHtml(s.id)}" data-who="${escapeHtml(s.username)} (${escapeHtml(s.ip||'-')})">종료</button>`}</td></tr>`).join('')}</tbody></table></div>`;
+  if(html === loginsShown || uiPointerActive) return;
+  loginsShown = html;
+  $('#logins-body').innerHTML = html;
+  $$('#logins-body [data-login-act]').forEach(b=> b.addEventListener('click', async ()=>{
+    const act = b.dataset.loginAct, msg = $('#logins-msg');
+    if(act === 'end' && !confirm(`${b.dataset.who} 세션을 종료할까요?\n그 화면은 바로 로그인 창으로 돌아갑니다.`)) return;
+    b.disabled = true;
+    try{
+      const r = await apiFetch(act === 'end' ? `/api/security/sessions/${b.dataset.id}/end` : `/api/security/logins/${b.dataset.id}/${act}`, {method:'POST'});
+      const j = await r.json();
+      msg.style.color = r.ok ? 'var(--good)' : 'var(--crit)';
+      msg.textContent = r.ok ? {approve:'승인했습니다. 상대 화면이 곧 로그인됩니다.', deny:'거절했습니다. 이 위치에서는 30분 동안 다시 요청할 수 없습니다.', end:'세션을 종료했습니다.'}[act] : (j.error || '처리 실패');
+    }catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message || '처리 실패'; }
+    b.disabled = false;
+    renderLogins(true);
+  }));
 }
 /* 에이전트 통신 암호화 (제로 트러스트 가이드라인 3.3.1, 2026-12-20) */
 async function renderAgentTls(){
@@ -9359,6 +9462,8 @@ function refreshBadges(){
   $('#nav-count-net').textContent = NETS.length;
   $('#nav-count-fac').textContent = FACS.length;
   $('#nav-count-inc').textContent = INCIDENTS.filter(i=>i.status==='open').length;
+  $('#nav-count-logins').textContent = PENDING_LOGINS;
+  $('#nav-count-logins').style.display = PENDING_LOGINS ? '' : 'none';
   $('#foot-total').textContent = all.length + '대';
   $('#foot-addr').textContent = `${SERVER_INFO.lanIp}:${SERVER_INFO.port}`;
 }

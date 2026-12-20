@@ -48,6 +48,7 @@ from collector import pc_agents
 from collector import agent_tls
 from collector import pc_security
 from collector import login_watch
+from collector import login_guard
 from collector import netsec
 from collector import pc_groups
 from collector import pc_correlate
@@ -494,6 +495,13 @@ def require_role(min_role='VIEWER'):
             if session.get('boot') != BOOT_TIME:
                 session.clear()
                 return jsonify({'error': 'session_expired'}), 401
+            # 의심 로그인 대응: 관리자가 끊은 세션, 로그인한 곳과 다른 위치에서 쓰이는 세션
+            sid_state = login_guard.check_session(session.get('sid'), request.remote_addr)
+            if sid_state == 'moved':
+                sid_state = _session_moved(username)
+            if sid_state != 'ok':
+                session.clear()
+                return jsonify({'error': 'session_expired' if sid_state == 'unknown' else 'session_' + sid_state}), 401
             if storage.ROLE_RANK.get(session.get('role'), -1) < storage.ROLE_RANK.get(min_role, 0):
                 audit('AUTHORIZATION_FAILURE', target=request.path, details=f"role={session.get('role')} needs {min_role}")
                 return jsonify({'error': 'forbidden'}), 403
@@ -533,6 +541,22 @@ def require_role(min_role='VIEWER'):
             return fn(*args, **kwargs)
         return wrapper
     return decorator
+
+
+def _session_moved(username):
+    """로그인한 세션이 처음 보는 다른 위치에서 쓰였다 -- 설정대로 끊거나 알리고, 'ok' 또는 끝난 이유를 준다."""
+    sid, ip, mode = session['sid'], request.remote_addr, login_watch.get_settings()['ipChange']
+    if mode == 'end':
+        ended = login_guard.end_session(sid, 'ip_changed')
+        if ended:      # 동시에 온 요청들 중 하나만 기록한다
+            storage.write_audit(username, 'SESSION_IP_CHANGED', details=f"{ended['ip']} -> {ip}, 세션 종료", source_ip=ip)
+            login_watch.on_session_moved(username, ended['ip'], ip, True)
+        return 'ip_changed'
+    before = login_guard.accept_move(sid, ip)
+    if mode == 'alert' and before:
+        storage.write_audit(username, 'SESSION_IP_CHANGED', details=f'{before} -> {ip}', source_ip=ip)
+        login_watch.on_session_moved(username, before, ip, False)
+    return 'ok'
 
 
 STEP_UP_GRACE_SEC = 300
@@ -658,12 +682,35 @@ def api_login():
         session['pending_2fa_username'] = result['username']
         session['pending_2fa_exp'] = int(time.time()) + 300
         return jsonify({'ok': True, 'needsTotp': True})
+    # 의심 로그인 대응(2026-12-20): 2FA가 없는 계정은 여기까지 비밀번호 하나만 확인한 상태다 --
+    # 처음 보는 위치/근무 시간 외라면 세션을 만들지 않고 관리자 승인을 기다리게 한다.
+    reasons = login_watch.verify_reasons(result['username'], result['role'], ip)
+    if reasons:
+        if login_guard.is_denied(result['username'], ip):
+            storage.write_audit(result['username'], 'LOGIN_HELD_REFUSED', details='최근에 거절된 위치', source_ip=ip)
+            return jsonify({'error': '관리자가 이 위치에서의 로그인을 거절했습니다. 관리자에게 문의해주세요'}), 403
+        held = login_guard.request_approval(result['user_id'], result['username'], result['role'], result['session_version'],
+                                            ip, request.headers.get('User-Agent'), reasons)
+        session['pending_login'] = held['id']
+        login_watch.on_login_held(result['username'], ip, reasons)
+        storage.write_audit(result['username'], 'LOGIN_HELD', details=', '.join(reasons), source_ip=ip)
+        return jsonify({'ok': True, 'needsApproval': True, 'code': held['code'], 'reasons': reasons,
+                        'expiresInSec': login_guard.PENDING_TTL})
+    login_watch.on_login_success(result['username'], result['role'], ip)
+    return jsonify(_establish_session(result['username'], result['role'], result['session_version'],
+                                      result.get('must_change_password', False), ip, 'LOGIN'))
+
+
+def _establish_session(username, role, session_version, must_change_password, ip, action):
+    """로그인의 마지막 단계(비밀번호만 / 2FA / 관리자 승인이 모두 여기로 온다) -> 화면에 줄 응답."""
+    session.clear()
     csrf_token = secrets.token_hex(16)
-    session['user'] = result['username']
-    session['role'] = result['role']
-    session['sv'] = result['session_version']
+    session['user'] = username
+    session['role'] = role
+    session['sv'] = session_version
     session['csrf'] = csrf_token
     session['boot'] = BOOT_TIME
+    session['sid'] = login_guard.start_session(username, role, session_version, ip, request.headers.get('User-Agent'), action)
     session.permanent = True
     # 관리자 계정은 30분 유휴 자동로그아웃 대상에서 제외해달라는 요청 --
     # Flask는 session.permanent_session_lifetime로 세션별 수명을 전역
@@ -671,12 +718,35 @@ def api_login():
     # "무제한"은 아니고 1년으로 뒀는데, 이 서버 자체가 백엔드 재시작/재부팅마다
     # BOOT_TIME 불일치로 모든 세션을 강제 재로그인시키므로(위 BOOT_TIME 주석
     # 참고) 실질적으로는 "재시작 전까지 로그아웃 안 됨"과 같다.
-    if result['role'] == 'ADMIN':
+    if role == 'ADMIN':
         session.permanent_session_lifetime = timedelta(days=365)
-    login_watch.on_login_success(result['username'], result['role'], ip)
-    storage.write_audit(result['username'], 'LOGIN', source_ip=ip)
-    return jsonify({'ok': True, 'username': result['username'], 'role': result['role'], 'csrfToken': csrf_token,
-                     'mustChangePassword': result.get('must_change_password', False)})
+    storage.write_audit(username, action, source_ip=ip)
+    return {'ok': True, 'username': username, 'role': role, 'csrfToken': csrf_token,
+            'mustChangePassword': bool(must_change_password)}
+
+
+@app.post('/api/auth/login-approval')
+def api_login_approval():
+    """승인을 기다리는 로그인 화면이 몇 초마다 부른다. 승인되면 여기서 실제 세션이 만들어진다."""
+    ip = request.remote_addr
+    status, p = login_guard.poll(session.get('pending_login'), ip)
+    if status == 'pending':
+        return jsonify({'status': 'pending'})
+    session.clear()
+    if status == 'denied':
+        return jsonify({'status': 'denied', 'error': '관리자가 로그인을 거절했습니다'}), 403
+    if status != 'approved':
+        return jsonify({'status': 'expired', 'error': '승인 대기 시간이 지났습니다. 다시 로그인해주세요'}), 403
+    # 기다리는 사이에 계정이 비활성화되거나 비밀번호/권한이 바뀌었으면 처음부터 다시
+    user = storage.get_user_by_id(p['userId'])
+    if not user or not user['is_active'] or user['session_version'] != p['sv'] or user['role'] != p['role']:
+        return jsonify({'status': 'expired', 'error': '계정 정보가 바뀌었습니다. 다시 로그인해주세요'}), 403
+    if user['role'] == 'ADMIN':
+        blocked = _admin_login_ip_blocked(user['username'], ip)
+        if blocked:
+            return blocked
+    return jsonify({'status': 'approved', **_establish_session(user['username'], user['role'], user['session_version'],
+                                                               user['must_change_password'], ip, 'LOGIN (approved)')})
 
 
 @app.post('/api/auth/totp-verify')
@@ -722,19 +792,9 @@ def api_totp_verify():
         blocked = _admin_login_ip_blocked(user['username'], ip)
         if blocked:
             return blocked
-    csrf_token = secrets.token_hex(16)
-    session['user'] = user['username']
-    session['role'] = user['role']
-    session['sv'] = user['session_version']
-    session['csrf'] = csrf_token
-    session['boot'] = BOOT_TIME
-    session.permanent = True
-    if user['role'] == 'ADMIN':  # see the matching comment in api_login() above
-        session.permanent_session_lifetime = timedelta(days=365)
     login_watch.on_login_success(user['username'], user['role'], ip)
-    storage.write_audit(user['username'], 'LOGIN (TOTP)' if not used_recovery else 'LOGIN (recovery code)', source_ip=ip)
-    resp = {'ok': True, 'username': user['username'], 'role': user['role'], 'csrfToken': csrf_token,
-            'mustChangePassword': bool(user['must_change_password'])}
+    resp = _establish_session(user['username'], user['role'], user['session_version'], user['must_change_password'], ip,
+                              'LOGIN (TOTP)' if not used_recovery else 'LOGIN (recovery code)')
     if used_recovery:
         storage.write_audit(user['username'], 'RECOVERY_CODE_USED', source_ip=ip)
         resp['recoveryCodesRemaining'] = storage.count_unused_recovery_codes(pending_id)
@@ -1046,6 +1106,45 @@ def api_set_security_policy():
     return jsonify({'ok': True, **after, 'loginAlerts': login_alerts})
 
 
+@app.get('/api/security/logins')
+@require_role('ADMIN')
+def api_security_logins():
+    return jsonify({'pending': login_guard.list_pending(), 'current': session.get('sid'),
+                    'sessions': login_guard.list_sessions(app.config['PERMANENT_SESSION_LIFETIME'].total_seconds())})
+
+
+def _decide_login(rid, approve):
+    p = login_guard.decide(rid, approve, _current_username())
+    if not p:
+        return jsonify({'error': '이미 처리됐거나 시간이 지난 요청입니다'}), 404
+    audit('LOGIN_APPROVED' if approve else 'LOGIN_DENIED', target=p['username'], details=f"ip={p['ip']}, 번호 {p['code']}")
+    return jsonify({'ok': True})
+
+
+@app.post('/api/security/logins/<rid>/approve')
+@require_role('ADMIN')
+@require_step_up
+def api_approve_login(rid):
+    return _decide_login(rid, True)
+
+
+# 거절과 세션 종료는 막는 쪽이라 본인 확인을 다시 묻지 않는다 -- 급할 때 바로 할 수 있어야 한다.
+@app.post('/api/security/logins/<rid>/deny')
+@require_role('ADMIN')
+def api_deny_login(rid):
+    return _decide_login(rid, False)
+
+
+@app.post('/api/security/sessions/<sid>/end')
+@require_role('ADMIN')
+def api_end_session(sid):
+    ended = login_guard.end_session(sid, 'ended_by_admin')
+    if not ended:
+        return jsonify({'error': '이미 끝난 세션입니다'}), 404
+    audit('SESSION_ENDED', target=ended['username'], details=f"ip={ended['ip']}")
+    return jsonify({'ok': True})
+
+
 @app.post('/api/users/<int:user_id>/totp/reset')
 @require_role('OPERATOR')
 @require_step_up
@@ -1240,6 +1339,8 @@ def api_state():
     conn.close()
     out['incidents'] = [dict(r) for r in incidents]
     out['serverInfo'] = {'lanIp': storage.get_lan_ip(), 'port': PORT}
+    if session.get('role') == 'ADMIN':
+        out['pendingLogins'] = login_guard.pending_count()
     # Phase 7 LLDP groundwork (collector/lldp.py) has been populating this
     # table every 300s for any registered 'net' device all along; this is the
     # first thing that actually reads it back out, for the topology map to

@@ -284,6 +284,19 @@ def init_db():
     # lives here except the password itself, which reuses the credentials
     # table above (device_id='__system__') so no plaintext secret sits
     # alongside ordinary config values.
+    # 로그인 세션 (collector/login_guard.py, 2026-12-20): 쿠키만으로는 세션을 하나씩 끊을 수 없어 서버가 기억한다.
+    conn.execute('''CREATE TABLE IF NOT EXISTS login_sessions(
+        sid TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        role TEXT NOT NULL,
+        sv INTEGER NOT NULL,
+        ip TEXT,
+        client TEXT,
+        method TEXT,
+        created_at INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        ended_reason TEXT
+    )''')
     conn.execute('''CREATE TABLE IF NOT EXISTS settings(
         key TEXT PRIMARY KEY,
         value TEXT
@@ -2494,14 +2507,14 @@ def record_device_access(device_id, device_ip, ts, event_type, username, details
     conn.close()
 
 
-LOGIN_SUCCESS_ACTIONS = ('LOGIN', 'LOGIN (TOTP)', 'LOGIN (recovery code)')
+LOGIN_SUCCESS_ACTIONS = ('LOGIN', 'LOGIN (TOTP)', 'LOGIN (recovery code)', 'LOGIN (approved)')
 AUTH_FAILURE_ACTIONS = ('LOGIN_FAILED', 'TOTP_FAILED', 'STEP_UP_FAILED', 'ACCOUNT_LOCKED')
 
 
 def has_prior_login(username, ip=None):
     """이 계정이 (이 IP에서) 로그인에 성공한 기록이 감사 로그에 있는지."""
     conn = get_db()
-    q = 'SELECT 1 FROM audit_log WHERE username=? AND action IN (?,?,?)'
+    q = 'SELECT 1 FROM audit_log WHERE username=? AND action IN (?,?,?,?)'
     args = [username, *LOGIN_SUCCESS_ACTIONS]
     if ip is not None:
         q += ' AND source_ip=?'
@@ -3588,6 +3601,7 @@ def restore_database(backup_dir, filename):
                 dest.close()
         finally:
             src.close()
+        init_db()       # 예전 버전에서 만든 백업이면 그 뒤에 생긴 표/열을 채운다 (없으면 로그인부터 실패한다)
     finally:
         if os.path.exists(tmp_restore_path):
             try:

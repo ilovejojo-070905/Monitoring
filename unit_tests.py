@@ -2978,6 +2978,7 @@ def test_allowed_networks_parsing_and_matching():
 
 
 def _zt_client(username, role, ip, stepped_up=True):
+    from collector import login_guard
     # stepped_up: 중요 작업 재확인(step-up)을 방금 통과한 세션으로 만든다 -- 재확인 자체를 보는
     # 테스트(Y)만 False로 둔다.
     client = server.app.test_client()
@@ -2988,6 +2989,7 @@ def _zt_client(username, role, ip, stepped_up=True):
         sess['sv'] = storage.get_session_version(username)
         sess['csrf'] = 'unittest-csrf'
         sess['boot'] = server.BOOT_TIME
+        sess['sid'] = login_guard.start_session(username, role, sess['sv'], ip, 'unittest', 'LOGIN')
         if stepped_up:
             sess['stepup_until'] = time.time() + 300
     return client
@@ -4789,6 +4791,193 @@ def test_backup_vault_new_pc_restore():
         shutil.rmtree(d2, ignore_errors=True)
 
 
+# ======================================================================
+# SL. 의심 로그인 대응 (제로 트러스트 2단계, 2026-12-20): collector/login_guard.py
+# ======================================================================
+def test_login_guard():
+    import totp
+    from collector import login_guard as lg, login_watch
+    test_dir = tempfile.mkdtemp(prefix='infrasight_lg_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'lg.db')
+    login_watch.reset_dedup()
+    lg.reset_memory()
+    try:
+        storage.init_db()
+        pw = 'Unittest-Pass-123!'
+        for u, role in (('lg_admin', 'ADMIN'), ('lg_op', 'OPERATOR'), ('lg_2fa', 'ADMIN')):
+            storage.create_user(u, pw, role)
+            storage.write_audit(u, 'LOGIN', source_ip='192.168.30.36')      # 전에 쓰던 위치
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        admin = _zt_client('lg_admin', 'ADMIN', '192.168.30.36')
+
+        def browser(ip):
+            c = server.app.test_client()
+            c.environ_base['REMOTE_ADDR'] = ip
+            return c
+        login = lambda c, u: c.post('/api/auth/login', json={'username': u, 'password': pw},
+                                    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0) Chrome/140 Safari/537'})
+        poll = lambda c: c.post('/api/auth/login-approval')
+        me = lambda c: c.get('/api/auth/me')
+        pend = lambda: admin.get('/api/security/logins').get_json()['pending']
+        act = lambda rid, a, c=admin: c.post(f'/api/security/logins/{rid}/{a}', headers=hdr)
+        setting = lambda **k: login_watch.set_settings(dict(login_watch.DEFAULTS, offHours=False, **k))
+
+        check('SL1 기본은 승인 대기 없이 알림만', not login_watch.DEFAULTS['newIpVerify'] and not login_watch.DEFAULTS['offHoursVerify']
+              and login_watch.DEFAULTS['ipChange'] == 'alert')
+        r = login(browser('10.0.0.1'), 'lg_op')
+        check('SL2 기본 설정에서는 처음 보는 위치도 바로 로그인된다', r.status_code == 200 and r.get_json().get('csrfToken'), r.get_json())
+
+        setting(newIpVerify=True)
+        new = browser('10.0.0.2')
+        j = login(new, 'lg_op').get_json()
+        check('SL3 처음 보는 위치는 세션을 주지 않고 확인 번호만 준다', j.get('needsApproval') and len(j['code']) == 4 and 'csrfToken' not in j
+              and me(new).status_code == 401 and poll(new).get_json() == {'status': 'pending'}, j)
+        p = pend()
+        check('SL4 관리자 화면에 같은 번호와 위치가 보인다', len(p) == 1 and p[0]['code'] == j['code'] and p[0]['ip'] == '10.0.0.2'
+              and p[0]['client'] == 'Chrome · Windows' and admin.get('/api/state').get_json()['pendingLogins'] == 1, p)
+        op = _zt_client('lg_op', 'OPERATOR', '192.168.30.36')
+        nostep = _zt_client('lg_admin', 'ADMIN', '192.168.30.36', stepped_up=False)
+        check('SL5 승인은 관리자만, 본인 확인 후에만', act(p[0]['id'], 'approve', op).status_code == 403
+              and act(p[0]['id'], 'approve', nostep).get_json().get('stepUp') and op.get('/api/security/logins').status_code == 403
+              and 'pendingLogins' not in op.get('/api/state').get_json() and poll(new).get_json()['status'] == 'pending')
+        with new.session_transaction() as s:
+            rid = s['pending_login']
+        thief = browser('10.0.0.99')
+        with thief.session_transaction() as s:
+            s['pending_login'] = rid
+        check('SL6 승인하면 기다리던 화면만 로그인된다', act(rid, 'approve').status_code == 200 and poll(thief).status_code == 403
+              and poll(new).get_json().get('username') == 'lg_op' and me(new).status_code == 200)
+        with thief.session_transaction() as s:
+            s['pending_login'] = rid
+        thief.environ_base['REMOTE_ADDR'] = '10.0.0.2'
+        check('SL7 승인은 한 번만 쓸 수 있다', poll(thief).status_code == 403 and act(rid, 'approve').status_code == 404)
+        check('SL8 승인된 위치는 다음부터 아는 위치다', login(browser('10.0.0.2'), 'lg_op').get_json().get('csrfToken'))
+
+        bad = browser('10.0.0.3')
+        login(bad, 'lg_op')
+        act(pend()[0]['id'], 'deny', nostep)
+        r, r2 = poll(bad), login(bad, 'lg_op')
+        check('SL9 거절하면 로그인되지 않고 그 위치는 한동안 다시 요청할 수 없다', r.status_code == 403 and '거절' in r.get_json()['error']
+              and r2.status_code == 403 and not pend() and me(bad).status_code == 401, (r.get_json(), r2.get_json()))
+        check('SL10 거절돼도 원래 쓰던 위치는 된다', login(browser('192.168.30.36'), 'lg_op').get_json().get('csrfToken'))
+        r = browser('10.0.0.4').post('/api/auth/login', json={'username': 'lg_op', 'password': 'wrong'})
+        check('SL11 비밀번호가 틀리면 승인 대기를 알려주지 않는다', r.status_code == 401 and not pend())
+        check('SL12 서버 PC 자신은 기다리지 않는다', login(browser('127.0.0.1'), 'lg_op').get_json().get('csrfToken'))
+
+        late = browser('10.0.0.5')
+        login(late, 'lg_op')
+        rid = pend()[0]['id']
+        login(late, 'lg_op')
+        check('SL13 다시 시도하면 앞 요청을 대신한다', len(pend()) == 1 and pend()[0]['id'] != rid)
+        act(pend()[0]['id'], 'approve')
+        storage.bump_session_version('lg_op')
+        check('SL14 기다리는 사이 비밀번호·권한이 바뀌면 승인돼도 다시 로그인', poll(late).status_code == 403 and me(late).status_code == 401)
+        login(late, 'lg_op')
+        lg._PENDING[pend()[0]['id']]['created'] -= lg.PENDING_TTL + 1
+        check('SL15 10분이 지나면 만료', not pend() and '시간' in poll(late).get_json()['error'])
+
+        # 2FA 계정은 인증 코드로 이미 확인했다
+        uid = storage.get_user_by_username('lg_2fa')['id']
+        secret = totp.generate_secret()
+        storage.set_credential(f'user:{uid}', 'totp_secret', secret)
+        conn = storage.get_db()
+        conn.execute('UPDATE users SET totp_enabled=1 WHERE id=?', (uid,))
+        conn.commit()
+        conn.close()
+        c = browser('10.0.0.6')
+        j = login(c, 'lg_2fa').get_json()
+        r = c.post('/api/auth/totp-verify', json={'code': totp.totp_now(secret)})
+        check('SL16 2FA 계정은 처음 보는 위치여도 인증 코드로 로그인된다', j.get('needsTotp') and r.status_code == 200 and me(c).status_code == 200, r.get_json())
+
+        # 근무 시간 외 관리자
+        at = lambda h, day=16: int(datetime_mod.datetime(2026, 12, day, h, 0).timestamp() * 1000)
+        setting(offHoursVerify=True)
+        v = login_watch.verify_reasons
+        check('SL17 근무 시간 외에는 관리자만 승인 대기', v('lg_admin', 'ADMIN', '192.168.30.36', at(23)) and v('lg_admin', 'ADMIN', '192.168.30.36', at(12, 20))
+              and not v('lg_admin', 'ADMIN', '192.168.30.36', at(12)) and not v('lg_op', 'OPERATOR', '192.168.30.36', at(23))
+              and not v('lg_admin', 'ADMIN', '::1', at(23)))
+
+        # 세션 끊기
+        setting()
+        a, b = browser('192.168.30.36'), browser('192.168.30.36')
+        login(a, 'lg_op'), login(b, 'lg_op')
+        ss = [s for s in admin.get('/api/security/logins').get_json()['sessions'] if s['username'] == 'lg_op']
+        with a.session_transaction() as s:
+            sid = s['sid']
+            stolen = dict(s)
+        n_ok = op.post(f'/api/security/sessions/{sid}/end', headers=hdr).status_code
+        r = admin.post(f'/api/security/sessions/{sid}/end', headers=hdr)
+        r2 = me(a)
+        check('SL18 관리자가 고른 세션 하나만 끊긴다', n_ok in (401, 403) and r.status_code == 200 and r2.status_code == 401
+              and r2.get_json()['error'] == 'session_ended_by_admin' and me(b).status_code == 200 and sid in [s['id'] for s in ss], (n_ok, r2.get_json()))
+
+        def replay(ip, data=stolen):
+            c = browser(ip)
+            with c.session_transaction() as s:
+                s.update(data)
+            return me(c)
+        lg.reset_memory()      # 서버 다시 시작
+        check('SL19 끊긴 세션의 쿠키는 서버를 다시 시작해도 쓸 수 없고, 다른 세션은 이어진다', replay('192.168.30.36').status_code == 401 and me(b).status_code == 200)
+        check('SL20 세션 번호가 없거나 모르는 쿠키는 거부', replay('192.168.30.36', {**stolen, 'sid': 'x'}).status_code == 401
+              and replay('192.168.30.36', {k: x for k, x in stolen.items() if k != 'sid'}).status_code == 401)
+
+        # 세션 도중 위치 변경
+        audits = lambda: [e for e in storage.load_audit_log(limit=300) if e['action'] == 'SESSION_IP_CHANGED']
+        n0 = len(audits())
+        b.environ_base['REMOTE_ADDR'] = '10.5.5.5'
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            codes = [f.result().status_code for f in [ex.submit(me, b) for _ in range(8)]]
+        b.environ_base['REMOTE_ADDR'] = '192.168.30.36'
+        me(b)
+        check('SL21 알림 설정: 끊지 않고 위치가 바뀔 때 한 번만 기록', set(codes) == {200} and len(audits()) == n0 + 1, (codes, len(audits()) - n0))
+        setting(ipChange='end')
+        with b.session_transaction() as s:
+            data = dict(s)
+        r = replay('10.7.7.7', data)
+        check('SL22 끊기 설정: 훔친 쿠키와 원래 세션 모두 끊긴다', r.get_json()['error'] == 'session_ip_changed' and me(b).status_code == 401
+              and len(audits()) == n0 + 2)
+        l = browser('127.0.0.1')
+        login(l, 'lg_op')
+        l.environ_base['REMOTE_ADDR'] = '::1'
+        check('SL23 서버 PC의 127.0.0.1과 ::1은 같은 위치', me(l).status_code == 200)
+        l.post('/api/auth/logout')
+        check('SL24 로그아웃한 계정은 목록에서 빠진다', not [s for s in admin.get('/api/security/logins').get_json()['sessions'] if s['username'] == 'lg_op'])
+
+        # 정책 화면
+        pol = {'requireAdminTotp': False, 'adminAllowedNetworks': ''}
+        put = lambda la: admin.put('/api/security/policy', json={**pol, 'loginAlerts': la}, headers=hdr)
+        r = put({'newIp': False, 'newIpVerify': True, 'ipChange': 'end'})
+        s1 = login_watch.get_settings()
+        put({'newIp': True})      # 새 항목을 모르는 예전 화면
+        s2 = login_watch.get_settings()
+        check('SL25 정책 저장: 승인을 켜면 감지도 켜지고, 예전 화면이 저장해도 유지된다', r.status_code == 200 and s1['newIp'] and s1['newIpVerify']
+              and s2['newIpVerify'] and s2['ipChange'] == 'end' and put({'ipChange': 'x'}).status_code == 400, (s1, s2))
+        conn = storage.get_db()
+        msgs = [x[0] for x in conn.execute("SELECT message FROM incidents WHERE category='SECURITY'")]
+        conn.close()
+        acts = {e['action'] for e in storage.load_audit_log(limit=300)}
+        check('SL26 알림과 감사 로그에 남는다', any('승인을 기다리고' in m for m in msgs) and any('세션을 끊었습니다' in m for m in msgs)
+              and {'LOGIN_HELD', 'LOGIN_APPROVED', 'LOGIN_DENIED', 'LOGIN (approved)', 'SESSION_ENDED'} <= acts, (msgs, acts))
+
+        # 새 표가 없던 때의 백업을 되돌려도 로그인할 수 있다
+        bdir = os.path.join(test_dir, 'b')
+        os.makedirs(bdir)
+        shutil.copy(storage.backup_database(bdir), os.path.join(bdir, 'infrasight_old.db'))
+        old = sqlite3.connect(os.path.join(bdir, 'infrasight_old.db'))
+        old.execute('DROP TABLE login_sessions')
+        old.commit()
+        old.close()
+        storage.restore_database(bdir, 'infrasight_old.db')
+        lg.reset_memory()
+        check('SL27 예전 버전 백업을 복원한 뒤에도 로그인된다', login(browser('192.168.30.36'), 'lg_op').status_code == 200)
+    finally:
+        storage.DB_PATH = orig_path
+        login_watch.reset_dedup()
+        lg.reset_memory()
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -4866,6 +5055,7 @@ def main():
         test_backup_vault_file_format,
         test_backup_vault_server,
         test_backup_vault_new_pc_restore,
+        test_login_guard,
     ):
         try:
             fn()
