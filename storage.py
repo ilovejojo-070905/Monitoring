@@ -4265,6 +4265,15 @@ def load_pc_security(pc_id):
     return dict(row) if row else None
 
 
+def pc_security_statuses():
+    """{pc_id: 'crit'|'warn'|'good'} -- 토플로지 스위치별 PC 요약용(무거운 posture 열은 안 읽음)."""
+    conn = get_db()
+    try:
+        return {r['pc_id']: r['status'] for r in conn.execute('SELECT pc_id, status FROM pc_security').fetchall()}
+    finally:
+        conn.close()
+
+
 def list_pc_security():
     conn = get_db()
     rows = conn.execute('SELECT * FROM pc_security').fetchall()

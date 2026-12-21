@@ -1556,7 +1556,10 @@ def api_state():
     # draw those auto-discovered links alongside the manually-drawn ones.
     out['deviceLinks'] = storage.load_device_links()
     # 토플로지 1단계(2026-12-21): 지도에 그릴 실제 연결(LLDP/CDP + MAC 표 추정).
-    out['topoLinks'] = topology.discovered_links()
+    topo = topology.summary()
+    out['topoLinks'] = topo['links']
+    # 토플로지 2단계: 스위치별 아래에 물린 단말 수 + PC 에이전트 보안 요약(숫자만).
+    out['topoPcs'] = topo['pcs']
     return jsonify(out)
 
 

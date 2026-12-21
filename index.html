@@ -398,6 +398,13 @@
   .topo-node.sel .node-box{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft),var(--glow-accent)}
   .topo-node.multi-sel .node-box{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft),var(--glow-accent)}
   .topo-node.dim{opacity:.32}
+  .topo-node .node-pcs{font-size:10.5px;font-family:var(--font-mono);color:var(--chrome-text-faint);white-space:nowrap;margin-top:-2px}
+  .topo-node.topo-down .node-box{border-color:#ef3b5c;box-shadow:0 0 0 4px rgba(239,59,92,.28)}
+  .topo-node.topo-impact .node-box{outline:2px dashed #ef3b5c;outline-offset:4px}
+  .topo-node.topo-impact .node-name{color:#fda4af}
+  .topo-node.topo-whatif .node-box{outline:2px dashed #f97316;outline-offset:4px}
+  .topo-util{font-size:11px;font-weight:700;font-family:var(--font-mono);paint-order:stroke;stroke:#13213d;stroke-width:3.5px;pointer-events:none}
+  .topo-impact-bar{margin-bottom:10px;padding:7px 12px;border-radius:8px;background:rgba(127,29,29,.85);border:1px solid #ef3b5c;color:#fee2e2;font-size:13px;line-height:1.5}
   .topo-select-rect{position:absolute;border:1.5px dashed var(--accent);background:var(--accent-soft);pointer-events:none;z-index:6}
   .topo-tip{
     position:fixed;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:var(--radius-sm);
@@ -1401,6 +1408,7 @@ function renderPagination(container, page, totalPages, onChange){
   }));
 }
 let DEVICE_LLDP_LINKS = [];
+let TOPO_PCS = {};   // 토플로지 2단계: 스위치 id -> {endpoints, ports, agents, online, crit, warn}
 let SERVER_INFO = { lanIp: location.hostname || 'localhost', port: location.port || '5057' };
 
 // 사용자 요청("등록 된 네트워크 장비 인터페이스에 mac address 를 볼 수
@@ -1624,6 +1632,7 @@ async function syncState(){
     onMyRole(j.me);
     QUARANTINE_PROPOSALS = j.quarantineProposals || 0;
     DEVICE_LLDP_LINKS = j.topoLinks || [];
+    TOPO_PCS = j.topoPcs || {};
     rebuildTopology();
     notifyNewIncidents(INCIDENTS);
     return true;
@@ -1822,7 +1831,7 @@ function topoAutoLayout(nodes, links){
   const byId = new Map(nodes.map(n=>[n.id, n]));
   const adj = new Map(nodes.map(n=>[n.id, []]));
   links.forEach(l=>{ adj.get(l.a).push(l.b); adj.get(l.b).push(l.a); });
-  const rank = n => n.icon==='cloud'?0 : n.icon==='firewall'?1 : n.icon==='router'?2 : n.cat==='net'?3 : 4;
+  const rank = topoRank;
   const grp = n => n.group || '\uffff';
   const byOrder = (x, y) => grp(x).localeCompare(grp(y)) || rank(x)-rank(y) || String(x.label).localeCompare(String(y.label));
   const linked = nodes.filter(n=>adj.get(n.id).length);
@@ -1884,7 +1893,8 @@ function topoComputeBoxes(){
   TOPO_BOXES = boxes.map(b=>{
     const xs = b.nodes.map(n=>n.x), ys = b.nodes.map(n=>n.y), s = Math.max(...b.nodes.map(n=>n.size||TOPO_DEFAULT_ICON_SIZE));
     const x = Math.min(...xs) - 64, y = Math.min(...ys) - s/2 - 26;
-    return {label:b.label, x, y, w: Math.max(...xs) + 64 - x, h: Math.max(...ys) + s/2 + 30 - y};
+    const extra = b.nodes.some(n=>n.cat==='net') ? 16 : 0;   // 스위치 아래 '단말 N · PC M' 줄
+    return {label:b.label, x, y, w: Math.max(...xs) + 64 - x, h: Math.max(...ys) + s/2 + 30 + extra - y};
   });
 }
 function findEntity(ref){
@@ -2271,6 +2281,75 @@ function timeAgo(d){
 }
 
 /* ================= TOPOLOGY ================= */
+/* ---- 토플로지 2단계(2026-12-21): 연결선 사용률, 스위치별 단말 요약, 장애 영향 범위 ---- */
+const TOPO_UTIL_WARN = 50, TOPO_UTIL_CRIT = 80;
+// 연결 포트를 그 장비의 인터페이스 목록(포트맵과 같은 자료)에서 찾는다.
+// 이름 표기가 장비마다 달라서(GigabitEthernet1/0/1, Gi1/0/1, ge-0/0/0.0) 짧은 이름·논리 단위도 비교.
+function topoFindIface(ent, port){
+  if(!ent || !Array.isArray(ent.interfaces) || !port) return null;
+  const p = String(port).toLowerCase(), base = p.replace(/\.\d+$/, ''), short = topoShortPort(port).toLowerCase();
+  return ent.interfaces.find(f=>{
+    const n = String(f.name||'').toLowerCase();
+    return n === p || n === base || topoShortPort(f.name).toLowerCase() === short || String(f.idx) === String(port);
+  }) || null;
+}
+// 양 끝 포트 중 사용률이 더 높은 쪽 + 포트가 내려가 있는지
+function topoLinkUsage(l){
+  let use = null, down = null;
+  [[l.a, l.aPort], [l.b, l.bPort]].forEach(([id, port])=>{
+    const n = topoNodeById(id), ent = n && n.ref ? findEntity(n.ref) : null;
+    if(!ent || ent.reachable === false) return;
+    const f = topoFindIface(ent, port);
+    if(!f) return;
+    if(f.status === 'down' && !l.stale) down = {node:n, port, admin: f.adminStatus === 'down'};
+    const pcts = [f.utilInPct, f.utilOutPct].filter(v => typeof v === 'number');
+    const u = {pct: pcts.length ? Math.max(...pcts) : null, inMbps: f.inMbps||0, outMbps: f.outMbps||0, speed: f.speedMbps||null, node:n, port, low: !!f.trafficLowConfidence};
+    if(!use || (u.pct ?? -1) > (use.pct ?? -1) || (u.pct == null && use.pct == null && u.inMbps + u.outMbps > use.inMbps + use.outMbps)) use = u;
+  });
+  return {use, down};
+}
+function topoFmtMbps(v){ const r = x => +(+x).toFixed(1); return v >= 1000 ? `${r(v/1000)} Gbps` : v >= 1 ? `${r(v)} Mbps` : `${Math.round(v*1000)} kbps`; }
+function topoUsageText(u){
+  if(!u) return '';
+  const traffic = `받기 ${topoFmtMbps(u.inMbps)} / 보내기 ${topoFmtMbps(u.outMbps)}`;
+  return u.pct != null ? `사용률 ${fmt0(u.pct)}% (${traffic}, 속도 ${topoFmtMbps(u.speed)})` : traffic;
+}
+// 응답이 없는 네트워크 장비(스위치·라우터·방화벽). 서버·DB는 다른 장비의 길을 막지 않으므로 뺀다.
+function topoIsDown(n){
+  if(n.cat !== 'net' || !n.ref) return false;
+  const ent = findEntity(n.ref);
+  return !!ent && (ent.mode === 'snmp' || ent.mode === 'ping') && ent.reachable === false;
+}
+function topoRank(n){ return n.icon==='cloud'?0 : n.icon==='firewall'?1 : n.icon==='router'?2 : n.cat==='net'?3 : 4; }
+// failed 장비가 멈췄을 때 중심(그 묶음에서 가장 위쪽 장비: 방화벽·라우터·코어 순)과의 길이 끊기는 장비들.
+// 중심 장비 자신이 멈추면 남은 장비 중 가장 위쪽 장비를 중심으로 본다.
+function topoImpact(failed){
+  const adj = new Map(TOPO_NODES.map(n=>[n.id, []]));
+  TOPO_LINKS.forEach(l=>{ if(adj.has(l.a) && adj.has(l.b)){ adj.get(l.a).push(l.b); adj.get(l.b).push(l.a); } });
+  const seen = new Set(), affected = new Set();
+  TOPO_NODES.forEach(start=>{
+    if(seen.has(start.id) || !adj.get(start.id).length) return;
+    const comp = [start.id]; seen.add(start.id);
+    for(let i = 0; i < comp.length; i++) adj.get(comp[i]).forEach(k=>{ if(!seen.has(k)){ seen.add(k); comp.push(k); } });
+    const alive = comp.filter(id => !failed.has(id)).map(topoNodeById);
+    if(alive.length === comp.length || !alive.length) return;
+    alive.sort((x,y)=> topoRank(x)-topoRank(y) || adj.get(y.id).length-adj.get(x.id).length || String(x.label).localeCompare(String(y.label)));
+    const reach = new Set([alive[0].id]), q = [alive[0].id];
+    while(q.length) adj.get(q.shift()).forEach(k=>{ if(!reach.has(k) && !failed.has(k)){ reach.add(k); q.push(k); } });
+    comp.forEach(id=>{ if(!failed.has(id) && !reach.has(id)) affected.add(id); });
+  });
+  return affected;
+}
+// 장비 묶음 아래의 단말·PC 수 합계(스위치별 요약 TOPO_PCS)
+function topoPcTotals(ids){
+  const t = {endpoints:0, agents:0, crit:0, warn:0};
+  ids.forEach(id=>{ const n = topoNodeById(id), p = n && n.ref ? TOPO_PCS[n.ref] : null; if(p){ t.endpoints += p.endpoints||0; t.agents += p.agents||0; t.crit += p.crit||0; t.warn += p.warn||0; } });
+  return t;
+}
+function topoCurrentFailure(){
+  const failed = new Set(TOPO_NODES.filter(topoIsDown).map(n=>n.id));
+  return {failed, affected: failed.size ? topoImpact(failed) : new Set()};
+}
 const TOPO_SOURCE_LABEL = {lldp:'장비가 알려준 연결 (LLDP/CDP)', mac:'MAC 표로 추정한 연결', custom:'직접 그린 연결'};
 function topoNodeById(id){ return TOPO_NODES.find(n=>n.id===id); }
 function topoLinkBase(l){
@@ -2309,6 +2388,7 @@ function topoLinkSvg(l, i){
   const lbl = (p, end) => { if(!p) return ''; const q = topoPortLabelPos(na, nb, end); return `<text class="topo-port" data-port-label="${i}" data-end="${end}" x="${q.x}" y="${q.y}" text-anchor="${q.anchor}">${escapeHtml(topoShortPort(p))}</text>`; };
   return `<line data-link="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="${base.color}" stroke-width="2"${dash}${op}/>`
     + lbl(l.aPort, 'a') + lbl(l.bPort, 'b')
+    + `<text class="topo-util" data-util-label="${i}" x="${(na.x+nb.x)/2}" y="${(na.y+nb.y)/2 + 4}" text-anchor="middle"></text>`
     + `<line data-link-hit="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="transparent" stroke-width="16" style="cursor:${topoLinkMode?'pointer':'default'}"><title>${escapeHtml(topoLinkTitle(l))}</title></line>`;
 }
 function topoMoveLinkEnds(nodeId){
@@ -2319,6 +2399,8 @@ function topoMoveLinkEnds(nodeId){
     document.querySelectorAll(`line[data-link="${i}"], line[data-link-hit="${i}"]`).forEach(line=>{
       line.setAttribute('x1', na.x); line.setAttribute('y1', na.y); line.setAttribute('x2', nb.x); line.setAttribute('y2', nb.y);
     });
+    const ut = document.querySelector(`text[data-util-label="${i}"]`);
+    if(ut){ ut.setAttribute('x', (na.x+nb.x)/2); ut.setAttribute('y', (na.y+nb.y)/2 + 4); }
     document.querySelectorAll(`text[data-port-label="${i}"]`).forEach(t=>{
       const q = topoPortLabelPos(na, nb, t.dataset.end);
       t.setAttribute('x', q.x); t.setAttribute('y', q.y); t.setAttribute('text-anchor', q.anchor);
@@ -2339,7 +2421,7 @@ function topoFit(){
   if(!W || !H) return;   // 화면이 아직 안 보임(크기 0) -- 보일 때 refreshTopologyView가 다시 맞춘다
   if(!TOPO_NODES.length){ topoView = {s:1, tx:0, ty:0}; topoApplyView(); return; }
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+30); });
+  TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+(n.cat==='net'?46:30)); });
   if(TOPO_UNLINKED_Y != null) y0 = Math.min(y0, TOPO_UNLINKED_Y - 10);
   const s = Math.max(0.2, Math.min(1.2, (W-40)/(x1-x0), (H-40)/(y1-y0)));
   topoView = {s, tx: (W - (x1-x0)*s)/2 - x0*s, ty: (H - (y1-y0)*s)/2 - y0*s};
@@ -2387,6 +2469,7 @@ function renderTopologySkeleton(){
     <div class="topo-node${n.custom?' custom':''}${topoSelectedNodes.has(n.id)?' multi-sel':''}" data-node="${escapeHtml(n.id)}" draggable="false" style="left:${n.x}px;top:${n.y}px;--topo-icon-size:${n.size||TOPO_DEFAULT_ICON_SIZE}px">
       <div class="node-box">${iconSvg(n.icon)}${dot}${CURRENT_ROLE_RANK>=1?`<button type="button" class="node-del" data-del-node="${escapeHtml(n.id)}" title="${n.custom?'삭제':'지도에서 숨기기 (장비 등록은 그대로 유지)'}">×</button>`:''}</div>
       <span class="node-name">${escapeHtml(n.label)}</span>
+      ${n.cat==='net' ? `<span class="node-pcs" data-pcs="${escapeHtml(n.id)}"></span>` : ''}
     </div>`;
   }).join('');
   const boxesHtml = TOPO_BOXES.map(b=>`<div class="topo-group" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><span>${escapeHtml(b.label)}</span></div>`).join('')
@@ -2439,6 +2522,7 @@ function renderTopologySkeleton(){
         <button type="button" class="btn primary" id="topoAddIconConfirm">추가</button>
         <button type="button" class="btn" id="topoAddIconCancel">취소</button>
       </div>` : ''}
+      <div class="topo-impact-bar" id="topoImpactBar" style="display:none"></div>
       <div class="topo-wrap">
         <div class="topo-canvas${topoLinkMode?' link-mode':''}">
           <div class="topo-stage">
@@ -2452,8 +2536,10 @@ function renderTopologySkeleton(){
         <div class="l"><span class="ln" style="border-top:2px solid #22d3ee"></span>장비가 알려준 연결 (LLDP/CDP)</div>
         <div class="l"><span class="ln" style="border-top:2px dashed #7c8db5"></span>MAC 표로 추정한 연결</div>
         <div class="l"><span class="ln" style="border-top:2px solid #c7cede"></span>직접 그린 연결</div>
-        <div class="l"><span class="sw" style="background:var(--crit)"></span>연결된 장비 장애</div>
-        <div class="l"><span class="sw" style="background:var(--warn)"></span>연결된 장비 주의</div>
+        <div class="l"><span class="ln" style="border-top:3px solid #facc15"></span>사용률 ${TOPO_UTIL_WARN}% 넘음</div>
+        <div class="l"><span class="ln" style="border-top:4px solid #f97316"></span>사용률 ${TOPO_UTIL_CRIT}% 넘음</div>
+        <div class="l"><span class="ln" style="border-top:2px dashed #ef3b5c"></span>끊김 (장비 응답 없음 · 포트 꺼짐)</div>
+        <div class="l"><span class="sw" style="border:2px dashed #ef3b5c;border-radius:4px"></span>장애 때문에 함께 끊긴 것으로 보이는 장비</div>
         <div class="l"><span class="ln" style="border-top:2px solid #7c8db5;opacity:.45"></span>하루 넘게 확인 안 된 연결</div>
       </div>
     </div>
@@ -2472,9 +2558,9 @@ function renderTopologySkeleton(){
   $('#topoZoomOutBtn').addEventListener('click', ()=> zoomCenter(0.8));
   $('#topoFitBtn').addEventListener('click', topoFit);
   $$('.topo-node', el).forEach(node=>{
-    node.addEventListener('mouseenter', e=>{ if(!topoDragging) showTopoTip(node); });
+    node.addEventListener('mouseenter', e=>{ if(!topoDragging){ showTopoTip(node); topoShowWhatIf(node.dataset.node); } });
     node.addEventListener('mousemove', e=>{ if(!topoDragging) positionTip(e); });
-    node.addEventListener('mouseleave', ()=> $('#topoTip').classList.remove('show'));
+    node.addEventListener('mouseleave', ()=>{ $('#topoTip').classList.remove('show'); topoShowWhatIf(null); });
     node.addEventListener('dragstart', e=> e.preventDefault());
     node.addEventListener('mousedown', e=>{ e.stopPropagation(); startTopoDrag(e, node); });
     node.addEventListener('wheel', e=>{
@@ -2726,10 +2812,28 @@ function showTopoTip(node){
   if(mine.length){
     html += `<div class="t-row" style="margin-top:4px"><span>연결</span><span></span></div>` + mine.slice(0, 8).map(l=>{
       const me = l.a===n.id, other = topoNodeById(me ? l.b : l.a), port = me ? l.aPort : l.bPort;
-      return `<div class="t-row"><span>${escapeHtml(topoShortPort(port) || '포트 모름')}</span><span>→ ${escapeHtml(other ? other.label : '?')}</span></div>`;
+      const {use: u, down} = topoLinkUsage(l), cur = topoCurrentFailure();
+      const broken = down || [l.a, l.b].some(id => cur.failed.has(id) || cur.affected.has(id));
+      const pct = broken ? ' <span style="color:var(--crit)">끊김</span>' : u && u.pct != null ? ` <span style="color:${u.pct>=TOPO_UTIL_CRIT?'#f97316':u.pct>=TOPO_UTIL_WARN?'#facc15':'var(--chrome-text-dim)'}">${fmt0(u.pct)}%</span>` : '';
+      return `<div class="t-row"><span>${escapeHtml(topoShortPort(port) || '포트 모름')}</span><span>→ ${escapeHtml(other ? other.label : '?')}${pct}</span></div>`;
     }).join('') + (mine.length > 8 ? `<div class="t-row"><span></span><span>외 ${mine.length-8}개</span></div>` : '');
   } else if(!n.custom){
     html += `<div class="t-row"><span>연결</span><span>찾지 못함</span></div>`;
+  }
+  const pcs = n.ref ? TOPO_PCS[n.ref] : null;
+  if(pcs){
+    html += `<div class="t-row" style="margin-top:4px"><span>아래 단말</span><span>${pcs.endpoints}대 (포트 ${pcs.ports}개)</span></div>`;
+    if(pcs.agents) html += `<div class="t-row"><span>에이전트 PC</span><span>${pcs.agents}대 (켜짐 ${pcs.online})${pcs.crit?` · <span style="color:var(--crit)">위험 ${pcs.crit}</span>`:''}${pcs.warn?` · <span style="color:var(--warn)">주의 ${pcs.warn}</span>`:''}</span></div>`;
+  }
+  if(n.cat === 'net' && mine.length){
+    const cur = topoCurrentFailure();
+    if(cur.failed.has(n.id) || cur.affected.has(n.id)){
+      html += `<div class="t-row" style="margin-top:4px;color:var(--crit)"><span>${cur.failed.has(n.id) ? '응답 없음' : '장애 영향'}</span><span>${cur.failed.has(n.id) ? '이 장비가 응답하지 않습니다' : '위쪽 장비 장애로 끊긴 것으로 보입니다'}</span></div>`;
+    } else {
+      const extra = [...topoImpact(new Set([...cur.failed, n.id]))].filter(id => !cur.affected.has(id));
+      const t = topoPcTotals([n.id, ...extra]);
+      html += `<div class="t-row" style="margin-top:4px"><span>멈추면 영향</span><span>${extra.length ? `장비 ${extra.length}대` : '다른 장비 없음'}${t.endpoints ? ` · 단말 약 ${t.endpoints}대` : ''}</span></div>`;
+    }
   }
   tip.innerHTML = html;
   tip.classList.add('show');
@@ -2976,15 +3080,73 @@ function refreshTopology(){
     const box = document.querySelector(`.topo-node[data-node="${n.id}"] .node-status`);
     if(box) box.style.background = levelColor(ent.status);
   });
-  // 선 색: 양 끝 장비 중 하나라도 장애면 빨강, 주의면 주황, 아니면 연결 종류 색
+  // 토플로지 2단계: 선은 연결 상태를 보여 준다 -- 끊김(끝 장비 응답 없음, 장애로 함께 끊긴 장비, 포트 꺼짐)은
+  // 빨간 점선, 포트 사용률 50%/80% 넘으면 노랑/주황 굵은 선, 아니면 연결 종류 색. 10G 이상 포트는 조금 굵게.
+  // (장비 자체 상태는 아이콘의 점 색으로 본다)
+  const cur = topoCurrentFailure();
+  const cut = id => cur.failed.has(id) || cur.affected.has(id);
   TOPO_LINKS.forEach((l,i)=>{
     const line = document.querySelector(`line[data-link="${i}"]`);
     if(!line) return;
-    const st = [l.a, l.b].map(id=>{ const n = topoNodeById(id); const ent = n && n.ref ? findEntity(n.ref) : null; return ent ? ent.status : null; });
-    const base = topoLinkBase(l);
-    const color = st.includes('crit') ? '#ef3b5c' : st.includes('warn') ? '#e6960f' : base.color;
+    const base = topoLinkBase(l), {use, down} = topoLinkUsage(l);
+    let color = base.color, width = use && use.speed >= 10000 ? 3 : 2, dash = base.dash;
+    if(cut(l.a) || cut(l.b) || down){ color = '#ef3b5c'; width = 2.6; dash = '5,4'; }
+    else if(use && use.pct >= TOPO_UTIL_CRIT){ color = '#f97316'; width = 4.5; }
+    else if(use && use.pct >= TOPO_UTIL_WARN){ color = '#facc15'; width = 3.5; }
     line.setAttribute('stroke', color);
-    line.setAttribute('stroke-width', color === base.color ? 2 : 2.6);
+    line.setAttribute('stroke-width', width);
+    if(dash) line.setAttribute('stroke-dasharray', dash); else line.removeAttribute('stroke-dasharray');
+    const ut = document.querySelector(`text[data-util-label="${i}"]`);
+    if(ut){
+      const show = !down && use && ((use.pct != null && use.pct >= 1) || (use.pct == null && use.inMbps + use.outMbps >= 1));
+      ut.textContent = show ? (use.pct != null ? `${fmt0(use.pct)}%` : topoFmtMbps(use.inMbps + use.outMbps)) : '';
+      ut.setAttribute('fill', use && use.pct >= TOPO_UTIL_CRIT ? '#fdba74' : use && use.pct >= TOPO_UTIL_WARN ? '#fde68a' : '#cbd5e1');
+    }
+    const hit = document.querySelector(`line[data-link-hit="${i}"] title`);
+    if(hit){
+      let t = topoLinkTitle(l);
+      if(down) t += `\n${down.node.label} ${down.port} 포트가 ${down.admin ? '관리자에 의해 꺼져' : '내려가'} 있습니다`;
+      else if(use) t += `\n${use.node.label} ${topoShortPort(use.port)}: ${topoUsageText(use)}${use.low ? ' (측정 간격이 길어 대략값)' : ''}`;
+      if(hit.textContent !== t) hit.textContent = t;
+    }
+  });
+  TOPO_NODES.forEach(n=>{
+    const el = document.querySelector(`.topo-node[data-node="${n.id}"]`);
+    if(!el) return;
+    el.classList.toggle('topo-down', cur.failed.has(n.id));
+    el.classList.toggle('topo-impact', cur.affected.has(n.id));
+    const badge = el.querySelector('.node-pcs');
+    if(badge){
+      const p = n.ref ? TOPO_PCS[n.ref] : null;
+      badge.innerHTML = p ? `단말 ${p.endpoints}${p.agents ? ` · PC ${p.agents}` : ''}${p.crit ? ` · <b style="color:var(--crit)">위험 ${p.crit}</b>` : p.warn ? ` · <b style="color:var(--warn)">주의 ${p.warn}</b>` : ''}` : '';
+      badge.style.display = p ? '' : 'none';
+    }
+  });
+  const bar = $('#topoImpactBar');
+  if(bar){
+    if(cur.failed.size){
+      const names = ids => ids.map(id => escapeHtml((topoNodeById(id)||{}).label || id));
+      const aff = [...cur.affected], t = topoPcTotals([...cur.failed, ...aff]);
+      bar.innerHTML = `<b>응답 없음:</b> ${names([...cur.failed]).join(', ')}`
+        + (aff.length ? ` → <b>함께 끊긴 것으로 보이는 장비 ${aff.length}대:</b> ${names(aff.slice(0, 5)).join(', ')}${aff.length > 5 ? ` 외 ${aff.length-5}대` : ''}` : ' → 다른 장비로 가는 길은 영향 없음')
+        + (t.endpoints ? ` · <b>영향 단말 약 ${t.endpoints}대</b>${t.agents ? ` (에이전트 PC ${t.agents}대)` : ''}` : '');
+      bar.style.display = '';
+    } else {
+      bar.style.display = 'none';
+    }
+  }
+}
+// 마우스를 올린 네트워크 장비가 멈추면 끊기는 장비를 주황 점선으로 미리 보여 준다.
+function topoShowWhatIf(id){
+  $$('#view-topology .topo-node.topo-whatif').forEach(el=> el.classList.remove('topo-whatif'));
+  const n = id ? topoNodeById(id) : null;
+  if(!n || n.cat !== 'net') return;
+  const cur = topoCurrentFailure();
+  if(cur.failed.has(id) || cur.affected.has(id)) return;
+  topoImpact(new Set([...cur.failed, id])).forEach(k=>{
+    if(cur.affected.has(k)) return;
+    const el = document.querySelector(`#view-topology .topo-node[data-node="${k}"]`);
+    if(el) el.classList.add('topo-whatif');
   });
 }
 function refreshTopologyView(){

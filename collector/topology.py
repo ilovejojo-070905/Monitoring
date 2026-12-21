@@ -16,22 +16,29 @@
    잇는 포트가 아닌 곳)에 보이면 그 스위치에 연결된 것으로 본다. 여러 대가 물린
    포트(미등록 스위치·허브 너머)면 확실하지 않아 잇지 않는다.
 
+토플로지 2단계(2026-12-21): 스위치마다 그 아래에 물린 단말(PC·프린터 등) 수와
+PC 에이전트 PC의 보안 상태 요약(compute_switch_pcs). 장애가 나면 몇 대가 영향을
+받는지 지도에서 바로 보이게 하려는 것. 역시 이미 모은 MAC 표만 쓴다.
+
 결과는 60초 동안 재사용한다(/api/state가 몇 초마다 불리므로).
 """
+import re
 import threading
 import time
 
 CACHE_SEC = 60
 STALE_MS = 24 * 3600 * 1000      # 하루 넘게 다시 확인되지 않은 연결은 흐리게
 ENDPOINT_MAX_MACS = 4            # 서버를 스위치에 바로 이을 때 그 포트에 보이는 MAC 수 상한
+PC_FRESH_MS = 24 * 3600 * 1000   # 단말 수는 하루 안에 MAC 표에서 본 것만 센다
 
 _lock = threading.Lock()
-_cache = {'at': 0.0, 'links': []}
+_cache = {'at': 0.0, 'links': [], 'pcs': {}}
 
 
 def _norm_mac(m):
-    s = str(m or '').strip().lower().replace('-', ':')
-    return s if len(s) == 17 and s.count(':') == 5 else None
+    """'AA-BB-..', 'aa:bb:..', 'aabb.ccdd.eeff' -> 'aa:bb:cc:dd:ee:ff' (아니면 None)."""
+    s = re.sub(r'[^0-9a-f]', '', str(m or '').lower())
+    return ':'.join(s[i:i + 2] for i in range(0, 12, 2)) if len(s) == 12 else None
 
 
 def _block(mac):
@@ -170,17 +177,112 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
     return out
 
 
-def discovered_links(force=False):
+def compute_switch_pcs(devices, mac_rows, arp_rows, links, identities, pcs, pc_status, now_ms=None):
+    """스위치별로 그 아래(스위치끼리 잇는 포트가 아닌 포트)에서 본 단말 수와 PC 에이전트 요약.
+
+    같은 MAC이 여러 스위치에 보이면(상위 스위치는 하위 스위치 너머의 MAC도 배운다) 그 MAC이
+    보인 포트에 MAC 수가 가장 적은 쪽(가장 가까운 쪽) 하나에만 센다. 등록된 장비(스위치·서버)
+    자신의 MAC은 빼고, 하루 넘게 안 보인 MAC도 뺀다.
+    pcs: [{id, mac, ip, online}], pc_status: {pc_id: 'crit'|'warn'|'good'}
+    반환: {switch_id: {endpoints, ports, agents, online, crit, warn}}"""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    net_ids = {d['id'] for d in devices if d.get('category') == 'net'}
+    ip_mac = {}
+    for r in sorted(arp_rows, key=lambda r: r.get('last_seen') or 0):
+        m = _norm_mac(r.get('mac'))
+        if m and r.get('ip'):
+            ip_mac[r['ip']] = m
+    device_macs, switch_blocks = set(), set()
+    for d in devices:
+        own = {ip_mac[d['ip']]} if d.get('ip') in ip_mac else set()
+        m = _norm_mac((identities.get(d['id']) or {}).get('chassis_mac'))
+        if m:
+            own.add(m)
+        device_macs |= own
+        if d['id'] in net_ids:
+            switch_blocks |= {_block(x) for x in own}
+    trunk = set()
+    for l in links:
+        if l.get('endpoint'):
+            continue
+        for side, port in (('a', 'aPort'), ('b', 'bPort')):
+            if l.get(port):
+                trunk.add((l[side], l[port]))
+    port_count, rows = {}, []
+    for r in mac_rows:
+        m = _norm_mac(r.get('mac'))
+        seen = r.get('last_seen') or 0
+        if not m or r.get('device_id') not in net_ids or now_ms - seen > PC_FRESH_MS:
+            continue
+        key = (r['device_id'], str(r.get('if_name') or ''))
+        port_count[key] = port_count.get(key, 0) + 1
+        if key in trunk or m in device_macs or _block(m) in switch_blocks:
+            continue
+        rows.append((key, m, seen))
+    best = {}
+    for key, m, seen in rows:
+        cand = (port_count[key], -seen, key)
+        if m not in best or cand < best[m]:
+            best[m] = cand
+    out = {}
+    for m, (_, _, (sw, port)) in best.items():
+        o = out.setdefault(sw, {'endpoints': 0, 'ports': set(), 'agents': 0, 'online': 0, 'crit': 0, 'warn': 0})
+        o['endpoints'] += 1
+        o['ports'].add(port)
+    for pc in pcs:
+        macs = {x for x in (_norm_mac(pc.get('mac')), ip_mac.get(pc.get('ip'))) if x}
+        sw = next((best[x][2][0] for x in macs if x in best), None)
+        if not sw:
+            continue
+        o = out[sw]
+        o['agents'] += 1
+        o['online'] += 1 if pc.get('online') else 0
+        st = pc_status.get(pc.get('id'))
+        if st in ('crit', 'warn'):
+            o[st] += 1
+    for o in out.values():
+        o['ports'] = len(o['ports'])
+    return out
+
+
+def _pc_inputs():
+    import storage
+    from collector import pc_agents
+    now_ms = int(time.time() * 1000)
+    pcs = []
+    for row in storage.list_pc_agents():
+        rep, ts, ip = pc_agents.latest(row)
+        mac = ((rep or {}).get('net') or {}).get('mac') or row.get('mac')
+        pcs.append({'id': row['id'], 'mac': mac, 'ip': ip or row.get('ip'),
+                    'online': bool(ts and now_ms - ts <= pc_agents.ONLINE_WINDOW_SEC * 1000)})
+    return pcs, storage.pc_security_statuses()
+
+
+def summary(force=False):
+    """{'links': [...], 'pcs': {switch_id: {...}}} -- 60초 재사용."""
     now = time.time()
     with _lock:
         if not force and now - _cache['at'] < CACHE_SEC:
-            return _cache['links']
+            return {'links': _cache['links'], 'pcs': _cache['pcs']}
     import storage
     try:
         devices, macs, arps, lldp_rows, identities = storage.load_topology_sources()
         links = compute_links(devices, macs, arps, lldp_rows, identities)
     except Exception:
-        return _cache['links']
+        return {'links': _cache['links'], 'pcs': _cache['pcs']}
+    try:
+        pcs, statuses = _pc_inputs()
+        pc_summary = compute_switch_pcs(devices, macs, arps, links, identities, pcs, statuses)
+    except Exception:
+        pc_summary = _cache['pcs']
     with _lock:
-        _cache.update(at=now, links=links)
-    return links
+        _cache.update(at=now, links=links, pcs=pc_summary)
+    return {'links': links, 'pcs': pc_summary}
+
+
+def discovered_links(force=False):
+    return summary(force)['links']
+
+
+def switch_pcs(force=False):
+    return summary(force)['pcs']

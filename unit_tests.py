@@ -5988,6 +5988,55 @@ def test_topology_state_api():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_topology_switch_pcs():
+    """토플로지 2단계(2026-12-21): 스위치마다 그 아래 단말 수와 PC 에이전트 보안 요약을 세는지(가짜 자료)."""
+    from collector import topology
+    now = 1_800_000_000_000
+    old = now - 2 * 24 * 3600 * 1000
+    devices = [{'id': 'core', 'category': 'net', 'name': 'core', 'ip': '10.0.0.1'},
+               {'id': 'sw2', 'category': 'net', 'name': 'sw2', 'ip': '10.0.0.2'},
+               {'id': 'srv', 'category': 'server', 'name': 'srv', 'ip': '10.0.0.50'}]
+    identities = {'core': {'chassis_mac': '00:1a:2b:01:00:00'}, 'sw2': {'chassis_mac': '00:1a:2b:02:00:00'}}
+    arps = [{'ip': '10.0.0.50', 'mac': 'aa:bb:cc:00:00:50', 'last_seen': now},
+            {'ip': '10.0.1.7', 'mac': 'dd:00:00:00:00:07', 'last_seen': now}]
+
+    def m(dev, port, mac, seen=now):
+        return {'device_id': dev, 'if_name': port, 'mac': mac, 'last_seen': seen}
+    macs = [m('core', 'Gi1/0/2', '00:1a:2b:02:00:01'), m('sw2', 'Gi1/0/48', '00:1a:2b:01:00:02'),   # core<->sw2
+            # PC 3대가 sw2 포트에 있고, 위쪽 core 업링크 포트에도 같은 MAC이 보임 -> sw2에만 센다
+            m('sw2', 'Gi1/0/5', 'dd:00:00:00:00:05'), m('sw2', 'Gi1/0/6', 'dd:00:00:00:00:06'), m('sw2', 'Gi1/0/7', 'dd:00:00:00:00:07'),
+            m('core', 'Gi1/0/2', 'dd:00:00:00:00:05'), m('core', 'Gi1/0/2', 'dd:00:00:00:00:06'),
+            m('sw2', 'Gi1/0/8', 'dd:00:00:00:00:08', old),            # 하루 넘게 안 보임 -> 안 셈
+            m('core', 'Gi1/0/10', 'aa:bb:cc:00:00:50'),               # 등록된 서버 -> 단말로 안 셈
+            m('core', 'Gi1/0/20', 'ee:00:00:00:00:01')]               # core 아래 프린터 1대
+    links = topology.compute_links(devices, macs, arps, [], identities, now_ms=now)
+    pcs = [{'id': 'p5', 'mac': 'DD-00-00-00-00-05', 'ip': '10.0.1.5', 'online': True},
+           {'id': 'p7', 'mac': None, 'ip': '10.0.1.7', 'online': False},            # MAC 모름 -> ARP로 IP의 MAC
+           {'id': 'px', 'mac': 'ff:00:00:00:00:01', 'ip': '10.9.9.9', 'online': True}]  # 어디에도 안 보임
+    r = topology.compute_switch_pcs(devices, macs, arps, links, identities, pcs, {'p5': 'crit', 'p7': 'warn'}, now_ms=now)
+    check('TC1 PCs counted once, under the closest switch (not the uplink above), stale/registered MACs skipped',
+          r.get('sw2', {}).get('endpoints') == 3 and r.get('sw2', {}).get('ports') == 3
+          and r.get('core', {}).get('endpoints') == 1, r)
+    check('TC2 agent PCs matched by MAC (any format) or by IP->MAC, with online and security counts',
+          {k: r['sw2'][k] for k in ('agents', 'online', 'crit', 'warn')} == {'agents': 2, 'online': 1, 'crit': 1, 'warn': 1}
+          and r['core']['agents'] == 0, r)
+    check('TC3 no data -> empty summary', topology.compute_switch_pcs([], [], [], [], {}, [], {}, now_ms=now) == {})
+    test_dir = tempfile.mkdtemp(prefix='infrasight_topo_pcs_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'topo.db')
+    try:
+        storage.init_db()
+        storage.create_user('ut_topo_pcs', 'Unittest-Pass-123!', 'VIEWER')
+        topology.summary(force=True)
+        j = _zt_client('ut_topo_pcs', 'VIEWER', '192.168.30.36').get('/api/state').get_json()
+        check('TC4 /api/state carries the per-switch summary for the map', isinstance(j.get('topoPcs'), dict) and isinstance(j.get('topoLinks'), list),
+              {k: j.get(k) for k in ('topoPcs', 'topoLinks')})
+    finally:
+        storage.DB_PATH = orig_path
+        topology.summary(force=True)
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -5997,7 +6046,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
-        test_topology_state_api,
+        test_topology_state_api, test_topology_switch_pcs,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
