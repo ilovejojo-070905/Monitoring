@@ -451,27 +451,24 @@
   /* ---------- register form ---------- */
   .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   .field{display:flex;flex-direction:column;gap:6px;min-width:0}
-  /* 모든 메뉴 공통: 칸 안의 글자와 옆(위) 글자는 같은 13px, 칸과 버튼 높이는 34px. 화면마다 따로 정하지 말 것.
+  /* 모든 메뉴 공통(2026-12-21 사용자 요청 "글자랑 옆 칸 비율"): 칸 안의 글자와 옆(위) 글자는 같은 13px,
+     칸 높이는 글자에 맞춘 26px, 선택칸 폭은 안에 든 글자 길이만큼. 화면마다 따로 정하지 말 것.
      :where()는 우선순위가 0이라 검색창·도구 모음처럼 자기 모양이 있는 칸은 그대로 둔다. */
   .field label{font-size:13px;color:var(--text-dim);font-weight:600}
   :where(.view,.confirm-modal,.field) select,
   :where(.view,.confirm-modal,.field) input:where(:not([type=checkbox],[type=radio],[type=file],[type=range],[type=color],.search-box *)),
   :where(.view,.confirm-modal,.field) textarea{
-    background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:var(--radius-sm);
-    height:34px;padding:0 10px;font-size:13px;font-family:inherit;box-sizing:border-box;vertical-align:middle}
-  :where(.view,.confirm-modal,.field) select{min-width:110px;cursor:pointer}
-  :where(.view,.confirm-modal,.field) select.hour{min-width:80px}
-  :where(.view,.confirm-modal,.field) textarea{height:auto;min-height:88px;padding:8px 10px;line-height:1.55;resize:vertical}
-  :where(.view) table select{height:30px}
-  /* 보안 정책: 문장 사이에 들어가는 칸이 많아서, 칸을 옆 글자(13px) 크기에 맞춰 낮고 좁게 */
-  #policy-body select,#policy-body input:not([type=checkbox],[type=radio]){height:26px;padding:0 6px;min-width:0;line-height:24px;border-radius:5px}
-  #policy-body select.hour{min-width:0}
+    background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:5px;
+    height:26px;padding:0 8px;font-size:13px;line-height:24px;font-family:inherit;box-sizing:border-box;vertical-align:middle}
+  :where(.view,.confirm-modal,.field) select{min-width:0;padding:0 4px 0 6px;cursor:pointer}
+  :where(.view,.confirm-modal,.field) textarea{height:auto;min-height:88px;padding:6px 8px;line-height:1.55;resize:vertical}
+  :where(.view) input[type=number]:where(:not([style*="width"])){width:64px}
   #policy-body input[type=number]{width:56px;text-align:center}
   :where(.view,.confirm-modal,.field) input:is([type=checkbox],[type=radio]){width:16px;height:16px;flex:none;cursor:pointer}
   .field input:where(:not([type=checkbox],[type=radio])),.field select,.field textarea{width:100%}
   .field input::placeholder{color:var(--text-faint)}
   :where(.view,.confirm-modal,.field) :is(select,textarea):focus,.field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
-  :is(.view form,.form-actions,#view-pcsecurity,#view-netsec,#view-zerotrust,#view-security,#view-users,#view-backup) .btn:where(:not([style*="padding"],table *)){min-height:34px;padding:6px 14px;font-size:13px}
+  :is(.view form,.form-actions,#view-pcsecurity,#view-netsec,#view-zerotrust,#view-security,#view-users,#view-backup) .btn:where(:not([style*="padding"],table *)){min-height:26px;padding:3px 12px;font-size:13px}
   #policy-body{font-size:13px}
   .form-actions{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:16px}
   @media (max-width:600px){ .form-grid{grid-template-columns:1fr} }
