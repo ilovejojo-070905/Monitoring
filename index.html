@@ -463,6 +463,10 @@
   :where(.view,.confirm-modal,.field) select.hour{min-width:80px}
   :where(.view,.confirm-modal,.field) textarea{height:auto;min-height:88px;padding:8px 10px;line-height:1.55;resize:vertical}
   :where(.view) table select{height:30px}
+  /* 보안 정책: 문장 사이에 들어가는 칸이 많아서, 칸을 옆 글자(13px) 크기에 맞춰 낮고 좁게 */
+  #policy-body select,#policy-body input:not([type=checkbox],[type=radio]){height:26px;padding:0 6px;min-width:0;line-height:24px;border-radius:5px}
+  #policy-body select.hour{min-width:0}
+  #policy-body input[type=number]{width:56px;text-align:center}
   :where(.view,.confirm-modal,.field) input:is([type=checkbox],[type=radio]){width:16px;height:16px;flex:none;cursor:pointer}
   .field input:where(:not([type=checkbox],[type=radio])),.field select,.field textarea{width:100%}
   .field input::placeholder{color:var(--text-faint)}
@@ -6534,8 +6538,8 @@ async function renderSecurityPolicy(){
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:13px;flex-wrap:wrap"><label for="pol-la-move">로그인한 뒤 위치(IP)가 바뀜</label>
         <select id="pol-la-move">${[['off','사용 안 함'],['alert','알림만'],['end','세션 끊기']].map(([v,t])=>`<option value="${v}" ${la.ipChange===v?'selected':''}>${t}</option>`).join('')}</select></div>
       <div style="font-size:13px;color:var(--text-dim);margin:6px 0 4px;line-height:1.5"><b>승인 후 로그인:</b> 2FA가 없는 계정은 로그인 중인 관리자가 아래 "로그인 승인 · 접속 중인 세션"에서 승인해야 들어올 수 있습니다. 2FA 계정은 인증 코드로 이미 확인했으므로 바로 로그인됩니다. 승인해 줄 관리자가 없으면 서버 PC에서 직접(localhost) 로그인하세요. 서버 PC는 승인을 기다리지 않습니다.</div>
-      <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:13px;flex-wrap:wrap"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''}> 같은 IP에서 10분 동안 로그인·인증 실패
-        <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
+      <label style="display:block;margin-top:6px;font-size:13px;line-height:30px"><input type="checkbox" id="pol-la-brute" ${la.bruteForce?'checked':''} style="vertical-align:middle;margin:0 6px 0 0"> 같은 IP에서 10분 동안 로그인·인증 실패
+        <input type="number" id="pol-la-thr" min="3" max="50" value="${la.failThreshold}" style="margin:0 4px"> 회 이상 / 잠긴 계정 접속 시도 / 허용 안 된 위치의 관리자 접속 시도</label>
     </div>
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
       <b>중요 작업은 안전한 PC에서만</b> <span style="font-size:13px;color:var(--text-dim)">-- PC 에이전트의 보안 점검 결과로 판단합니다. 조회는 막지 않습니다</span>
