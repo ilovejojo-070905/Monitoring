@@ -4003,9 +4003,17 @@ function renderPcFinderSkeleton(){
       <div class="pcf-pager" id="pcf-list-pager"></div>
     </div>
     <div class="card" id="pcf-setup-card" style="display:none">
-      <div class="card-head"><h3>PC 에이전트 설치 (관리자)</h3><span class="sub">사용자 PC 상태(CPU·메모리·디스크·무선·게이트웨이/DNS 응답)를 진단에 함께 보려면 각 PC에 설치</span></div>
+      <div class="card-head collapsible collapsed" data-collapse="pcf-setup-wrap"><div><h3>PC 에이전트 설치 (관리자)</h3><span class="sub">사용자 PC 상태(CPU·메모리·디스크·무선·게이트웨이/DNS 응답)를 진단에 함께 보려면 각 PC에 설치 · 설치 번호 · 자동 업데이트</span></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+      <div class="collapse-wrap collapsed" id="pcf-setup-wrap"><div class="collapse-inner" style="padding-top:12px">
       <div id="pcf-setup-body" class="empty-note">불러오는 중...</div>
+      </div></div>
     </div>`;
+  // 알림 채널 화면처럼 제목을 누르면 설치 안내가 아래로 펼쳐진다(평소에는 접어 둠)
+  $$('#pcf-setup-card .card-head.collapsible').forEach(head=>{
+    if(head.dataset.wired) return;
+    head.dataset.wired = '1';
+    head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed')));
+  });
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
   $('#pcf-now-btn').addEventListener('click', ()=>{ $('#pcf-at').value = ''; if($('#pcf-q').value.trim()) pcFinderSearch($('#pcf-q').value); });
   $('#pcf-list-q').addEventListener('input', ()=>{ PCF_PAGE = 0; renderPcfList(); });
@@ -4097,6 +4105,7 @@ async function loadPcfSetup(){
   try{
     const r = await apiFetch('/api/pc-agents/setup'); if(!r.ok) throw new Error();
     const j = await r.json();
+    $('#pcf-setup-body').classList.remove('empty-note');   // "불러오는 중" 가운데 정렬을 풀고 안내는 왼쪽 정렬
     $('#pcf-setup-body').innerHTML = `
       <div style="font-size:13px;line-height:1.75">
         <b>설치 파일 하나로 모든 PC에 설치</b>합니다 (PC마다 장비 등록 필요 없음 -- 설치하면 자동으로 이 목록에 나타납니다).
@@ -5761,6 +5770,9 @@ function renderRegisterSkeleton(){
   });
 
   $$('.card-head.collapsible').forEach(head=>{
+    // 다른 화면(PC 찾기·보안)의 접는 제목도 여기에 걸리므로, 한 번만 연결한다(두 번 걸리면 눌러도 그대로)
+    if(head.dataset.wired) return;
+    head.dataset.wired = '1';
     head.addEventListener('click', (e)=>{
       // 헤더 안에 들어있는 버튼/링크/체크박스(예: 임계치 카드의 "수정"
       // 버튼)를 눌렀을 때는 그 자체 동작만 하고, 카드 접기/펼치기는
@@ -6206,7 +6218,11 @@ function renderSecuritySkeleton(){
   `;
   wireSecurityHandlers();
   // 알림 채널 화면처럼 제목을 누르면 내용이 아래로 펼쳐진다. 감사 로그 카드는 항상 펼쳐 둔다.
-  $$('.card-head.collapsible', el).forEach(head=> head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed'))));
+  $$('.card-head.collapsible', el).forEach(head=>{
+    if(head.dataset.wired) return;
+    head.dataset.wired = '1';
+    head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed')));
+  });
 }
 function setSecCard(head, collapsed){
   head.classList.toggle('collapsed', collapsed);
