@@ -467,6 +467,8 @@
   :where(.view,.confirm-modal,.field) input:is([type=checkbox],[type=radio]){width:16px;height:16px;flex:none;cursor:pointer}
   .field input:where(:not([type=checkbox],[type=radio])),.field select,.field textarea{width:100%}
   .field input::placeholder{color:var(--text-faint)}
+  /* 사용자 요청("새그룹 ... 칸 테두리를 좀 찐하게"): 회색 상자 안에 같은 회색 칸이라 칸이 묻혀 보였다 -> 흰 칸 + 진한 테두리 */
+  #pcgrp-form :is(input:not([type=checkbox],[type=radio]),select,textarea):not(:focus){background:var(--surface);border-color:rgba(30,41,59,.34)}
   :where(.view,.confirm-modal,.field) :is(select,textarea):focus,.field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
   :is(.view form,.form-actions,#view-pcsecurity,#view-netsec,#view-zerotrust,#view-security,#view-users,#view-backup) .btn:where(:not([style*="padding"],table *)){min-height:26px;padding:3px 12px;font-size:13px}
   #policy-body{font-size:13px}
