@@ -374,7 +374,7 @@
   .topo-stage.plan .topo-util{font-size:calc(11px * var(--inv,1));stroke-width:calc(3.5px * var(--inv,1))}
   .topo-stage.plan .topo-node .node-name{background:rgba(15,23,42,.78);padding:1px 6px;border-radius:4px;color:#e2e8f0}
   .topo-stage.plan .topo-node .node-pcs{background:rgba(15,23,42,.78);padding:0 6px;border-radius:4px}
-  .topo-toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:-6px 0 10px}
+  .topo-toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:1 1 auto;min-width:0}
   .topo-toolbar .btn{padding:3px 9px;font-size:12px;line-height:1.5}
   .topo-toolbar select,.topo-toolbar input{width:auto;padding:3px 6px;font-size:12px}
   .topo-tb-sep{width:1px;height:18px;background:var(--border-strong);margin:0 4px}
@@ -2688,16 +2688,15 @@ function renderTopologySkeleton(){
   const editHelp = '빈 곳을 끌면 지도가 움직이고, Ctrl+휠(또는 −/+ 버튼)로 확대/축소합니다. 아이콘은 끌어서 옮기고, Shift를 누른 채 빈 곳을 끌면 여러 개를 고릅니다. 아이콘 위에서 Shift+휠을 돌리면 그 아이콘 크기가 바뀝니다.';
   el.innerHTML = `
     <div class="card" style="background:var(--bg);display:flex;flex-direction:column;flex:1;min-height:0">
-      <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
+      <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:8px 14px;justify-content:flex-start">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <h3 style="color:var(--chrome-text);font-size:16px">인프라 토플로지</h3>
+          <h3 style="color:var(--chrome-text);font-size:16px;white-space:nowrap">인프라 토플로지</h3>
           <span class="topo-help" title="${escapeHtml(CURRENT_ROLE_RANK < 1 ? '조회 전용 — 배치 편집은 운영자 이상 권한이 필요합니다. 빈 곳을 끌어 이동하고 Ctrl+휠(또는 −/+ 버튼)로 확대/축소합니다.' : editHelp)}">?</span>
-          <input type="text" id="topoSearch" placeholder="장비 이름 / IP / 그룹 찾기" value="${escapeHtml(topoSearch)}" style="width:220px">
+          <input type="text" id="topoSearch" placeholder="장비 이름 / IP / 그룹 찾기" value="${escapeHtml(topoSearch)}" style="width:190px;padding:4px 8px;font-size:12.5px">
           <span id="topoSearchCount" style="font-size:13px;color:var(--chrome-text-dim)"></span>
         </div>
         ${topoModeMsg ? `<div class="sub" style="flex-basis:100%;color:var(--chrome-text-faint);order:3">${topoModeMsg}</div>` : ''}
-      </div>
-      <div class="topo-toolbar">
+        <div class="topo-toolbar">
         ${CURRENT_ROLE_RANK >= 1 ? `
           <button type="button" class="btn${topoLinkMode?' primary':''}" id="topoLinkModeBtn" style="white-space:nowrap">${topoLinkMode?'연결선 그리기 종료':'연결선 그리기'}</button>
           <button type="button" class="btn" id="topoAddIconBtn" style="white-space:nowrap">아이콘 추가</button>
@@ -2711,6 +2710,7 @@ function renderTopologySkeleton(){
         ` : ''}
         ${TOPO_PLANS.length || CURRENT_ROLE_RANK >= 1 ? `${CURRENT_ROLE_RANK >= 1 ? '<span class="topo-tb-sep"></span>' : ''}${topoPlanTabsHtml(plan)}` : ''}
         ${topoPlanToolsHtml(plan)}
+        </div>
       </div>
       ${hint}
       ${topoAddPanelOpen ? `
