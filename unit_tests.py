@@ -3458,6 +3458,76 @@ def test_pc_security_scale_alert_grouping():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_pc_install_code():
+    """짧은 설치 주소(2026-12-21): /agent 에서 6자리 설치 번호로 PC 에이전트 설치 파일 받기 -- 기간, 틀린 번호 막기, 권한."""
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pccode_')
+    orig_path, orig_exe = storage.DB_PATH, server._agent_exe_path
+    storage.DB_PATH = os.path.join(test_dir, 'code.db')
+    exe = os.path.join(test_dir, 'InfraSightAgent.exe')
+    with open(exe, 'wb') as f:
+        f.write(b'MZ-fake-agent')
+    server._agent_exe_path = lambda: exe
+    server._install_code_fails.clear()
+    try:
+        storage.init_db()
+        storage.create_user('ut_code_admin', 'Unittest-Pass-123!', 'ADMIN')
+        storage.create_user('ut_code_oper', 'Unittest-Pass-123!', 'OPERATOR')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        pub = server.app.test_client()
+        r = pub.get('/agent')
+        check('IC1 /agent page opens without login (form only)', r.status_code == 200 and '설치 번호' in r.get_data(as_text=True))
+        r = pub.post('/agent', data={'code': '123456'}, environ_base={'REMOTE_ADDR': '10.9.0.1'})
+        check('IC2 no code made yet -> refused, no file', r.status_code == 403 and r.mimetype == 'text/html')
+        o = _zt_client('ut_code_oper', 'OPERATOR', '192.168.30.36')
+        check('IC3 OPERATOR cannot make a code', o.post('/api/pc-agents/install-code', json={'hours': 8}, headers=hdr).status_code == 403)
+        a = _zt_client('ut_code_admin', 'ADMIN', '192.168.30.36')
+        check('IC4 odd duration refused', a.post('/api/pc-agents/install-code', json={'hours': 5}, headers=hdr).status_code == 400)
+        j = a.post('/api/pc-agents/install-code', json={'hours': 8}, headers=hdr).get_json()
+        code = (j.get('installCode') or {}).get('code', '')
+        check('IC5 ADMIN makes a 6-digit code valid about 8 hours; short url shown',
+              len(code) == 6 and code.isdigit() and j['shortUrl'].endswith('/agent')
+              and abs(j['installCode']['expiresAt'] - (time.time() + 8 * 3600) * 1000) < 60000, j)
+        r = pub.post('/agent', data={'code': code[:3] + ' ' + code[3:]}, environ_base={'REMOTE_ADDR': '10.9.0.2'})
+        key = storage.get_pc_enroll_key()
+        check('IC6 right code (spaces ok) -> installer with the enroll key built in',
+              r.status_code == 200 and r.data.startswith(b'MZ-fake-agent') and key.encode() in r.data
+              and 'InfraSightPCAgent.exe' in r.headers.get('Content-Disposition', ''), r.status_code)
+        wrong = '000000' if code != '000000' else '111111'
+        codes = [pub.post('/agent', data={'code': wrong}, environ_base={'REMOTE_ADDR': '10.9.0.3'}).status_code for _ in range(5)]
+        r = pub.post('/agent', data={'code': code}, environ_base={'REMOTE_ADDR': '10.9.0.3'})
+        check('IC7 5 wrong tries from one PC -> that PC blocked even with the right code',
+              codes == [403] * 5 and r.status_code == 429, (codes, r.status_code))
+        r = pub.post('/agent', data={'code': code}, environ_base={'REMOTE_ADDR': '10.9.0.4'})
+        check('IC8 other PCs still work', r.status_code == 200)
+        for i in range(server.PC_INSTALL_CODE_TOTAL_FAILS):
+            pub.post('/agent', data={'code': wrong}, environ_base={'REMOTE_ADDR': f'10.8.{i}.1'})
+        r = pub.post('/agent', data={'code': code}, environ_base={'REMOTE_ADDR': '10.9.0.5'})
+        acts = [x for (x,) in storage.get_db().execute("SELECT action FROM audit_log WHERE action LIKE 'PC_INSTALL_CODE%' ORDER BY id").fetchall()]
+        check('IC9 too many wrong tries overall -> code removed and audited',
+              r.status_code == 403 and a.get('/api/pc-agents/setup').get_json()['installCode'] is None
+              and acts == ['PC_INSTALL_CODE_CREATE', 'PC_INSTALL_CODE_LOCKED'], (r.status_code, acts))
+        server._install_code_fails.clear()
+        code = a.post('/api/pc-agents/install-code', json={'hours': 1}, headers=hdr).get_json()['installCode']['code']
+        cur = json.loads(storage.get_setting(server.PC_INSTALL_CODE_KEY))
+        cur['expiresAt'] = int(time.time() * 1000) - 1
+        storage.set_setting(server.PC_INSTALL_CODE_KEY, json.dumps(cur))
+        r = pub.post('/agent', data={'code': code}, environ_base={'REMOTE_ADDR': '10.9.0.6'})
+        check('IC10 expired code refused', r.status_code == 403)
+        code = a.post('/api/pc-agents/install-code', json={'hours': 1}, headers=hdr).get_json()['installCode']['code']
+        j = a.delete('/api/pc-agents/install-code', headers=hdr).get_json()
+        r = pub.post('/agent', data={'code': code}, environ_base={'REMOTE_ADDR': '10.9.0.7'})
+        check('IC11 removed code refused', j['installCode'] is None and r.status_code == 403)
+        a.post('/api/pc-agents/install-code', json={'hours': 1}, headers=hdr)
+        r = a.post('/api/pc-agents/rotate-key', headers=hdr)
+        check('IC12 new enroll key also removes the install code', r.status_code == 200 and r.get_json()['installCode'] is None, r.get_json())
+        check('IC13 long address still works', pub.get('/download/pc-agent/' + storage.get_pc_enroll_key()).status_code == 200)
+    finally:
+        server._agent_exe_path = orig_exe
+        server._install_code_fails.clear()
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def test_pc_agent_auto_update():
     """에이전트 자동 업데이트: 서버가 새 버전을 안내(속도 제한 포함)하고 토큰으로만 내려준다."""
     from collector import pc_agents
@@ -6126,7 +6196,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
-        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api,
+        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,

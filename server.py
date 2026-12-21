@@ -9,6 +9,7 @@ routes and reads/writes the shared state in collector.state / storage.
 Run:  python server.py   (see start.bat for a one-click launcher)
 """
 import base64
+import html
 import json
 import os
 import secrets
@@ -3883,15 +3884,144 @@ def download_pc_agent(key):
         return jsonify({'error': 'too many requests'}), 429
     if not _pc_key_ok(key):
         return jsonify({'error': 'invalid key'}), 404
+    resp = _pc_agent_installer_response(key)
+    if resp is None:
+        return jsonify({'error': '에이전트 실행 파일이 서버에 없습니다. 패치(Patch.exe)를 적용해주세요.'}), 500
+    return resp
+
+
+# ---- 짧은 설치 주소 + 설치 번호 (2026-12-21) ----
+# 사용자 요청("토큰 주소를 외우기가 힘들어"): 긴 등록 키 주소 대신 http://서버:5057/agent 를 열고
+# 관리자 화면에 보이는 6자리 번호를 넣으면 같은 설치 파일을 받는다. 번호는 정해진 시간 뒤 끝나고,
+# 한 PC(IP)에서 틀리게 5번 넣으면 10분 막고, 전체로 30번 틀리면 번호를 없앤다(아무 번호나 넣어 보기 방지).
+PC_INSTALL_CODE_KEY = 'pc_install_code'
+PC_INSTALL_CODE_HOURS = (1, 8, 24, 72)
+PC_INSTALL_CODE_IP_FAILS = 5
+PC_INSTALL_CODE_IP_BLOCK_SEC = 600
+PC_INSTALL_CODE_TOTAL_FAILS = 30
+_install_code_fails = {}          # ip -> [실패 시각들]
+_install_code_lock = threading.Lock()
+
+
+def _pc_install_code():
+    """지금 쓸 수 있는 설치 번호 {'code','expiresAt','fails'} 또는 None(없거나 끝남)."""
+    try:
+        cur = json.loads(storage.get_setting(PC_INSTALL_CODE_KEY) or 'null')
+    except ValueError:
+        return None
+    if not isinstance(cur, dict) or not cur.get('code') or int(cur.get('expiresAt') or 0) <= int(time.time() * 1000):
+        return None
+    return cur
+
+
+def _install_code_ip_blocked(ip, now):
+    with _install_code_lock:
+        fails = [t for t in _install_code_fails.get(ip, []) if now - t < PC_INSTALL_CODE_IP_BLOCK_SEC]
+        _install_code_fails[ip] = fails
+        if not fails:
+            _install_code_fails.pop(ip, None)
+        return len(fails) >= PC_INSTALL_CODE_IP_FAILS
+
+
+def _install_code_failed(ip, now):
+    with _install_code_lock:
+        _install_code_fails.setdefault(ip, []).append(now)
+    cur = _pc_install_code()
+    if cur:
+        cur['fails'] = int(cur.get('fails') or 0) + 1
+        if cur['fails'] >= PC_INSTALL_CODE_TOTAL_FAILS:
+            storage.set_setting(PC_INSTALL_CODE_KEY, 'null')
+            storage.write_audit(None, 'PC_INSTALL_CODE_LOCKED', details=f'틀린 번호 {cur["fails"]}번 -> 설치 번호 없앰',
+                                source_ip=ip)
+        else:
+            storage.set_setting(PC_INSTALL_CODE_KEY, json.dumps(cur))
+
+
+def _agent_short_page(msg='', ok=False):
+    color = '#15803d' if ok else '#b91c1c'
+    note = f'<p style="color:{color};font-weight:600">{html.escape(msg)}</p>' if msg else ''
+    body = f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>InfraSight PC 에이전트 설치</title></head>
+<body style="font-family:'Malgun Gothic',sans-serif;background:#0f172a;color:#e2e8f0;display:flex;justify-content:center;padding:60px 16px">
+<form method="post" action="/agent" style="background:#fff;color:#0f172a;border-radius:12px;padding:28px 30px;max-width:420px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.4)">
+<h2 style="margin:0 0 8px;font-size:20px">InfraSight PC 에이전트 설치</h2>
+<p style="margin:0 0 16px;font-size:14px;color:#475569;line-height:1.6">관리자에게 받은 <b>설치 번호 6자리</b>를 넣으면 설치 파일을 받습니다. 받은 파일을 더블클릭해서 설치하세요.</p>
+{note}
+<input name="code" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="설치 번호" autofocus
+ style="width:100%;box-sizing:border-box;font-size:26px;letter-spacing:6px;text-align:center;padding:10px;border:2px solid #cbd5e1;border-radius:8px">
+<button type="submit" style="margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:700;border:0;border-radius:8px;background:#4f46e5;color:#fff;cursor:pointer">설치 파일 받기</button>
+</form></body></html>"""
+    resp = Response(body, mimetype='text/html')
+    resp.headers['Cache-Control'] = 'no-store'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['X-Frame-Options'] = 'DENY'
+    return resp
+
+
+def _pc_agent_installer_response(key):
     exe_path = _agent_exe_path()
     if not os.path.exists(exe_path):
-        return jsonify({'error': '에이전트 실행 파일이 서버에 없습니다. 패치(Patch.exe)를 적용해주세요.'}), 500
+        return None
     payload = _agent_payload(enroll=key, mode='pc')
     with open(exe_path, 'rb') as f:
         exe_bytes = f.read()
     resp = Response(exe_bytes + _AGENT_CONFIG_MARKER + payload, mimetype='application/octet-stream')
     resp.headers['Content-Disposition'] = 'attachment; filename="InfraSightPCAgent.exe"'
     return resp
+
+
+@app.get('/agent')
+def agent_short_page():
+    if _public_rate_limited(request.remote_addr):
+        return jsonify({'error': 'too many requests'}), 429
+    return _agent_short_page()
+
+
+@app.post('/agent')
+def agent_short_download():
+    ip = request.remote_addr
+    if _public_rate_limited(ip):
+        return jsonify({'error': 'too many requests'}), 429
+    now = time.time()
+    if _install_code_ip_blocked(ip, now):
+        return _agent_short_page('번호를 여러 번 틀려서 10분 동안 막혔습니다. 잠시 뒤 다시 해 주세요.'), 429
+    code = ''.join(ch for ch in str(request.form.get('code') or '') if ch.isdigit())[:12]
+    cur = _pc_install_code()
+    if not cur or not code or not secrets.compare_digest(code, str(cur['code'])):
+        _install_code_failed(ip, now)
+        return _agent_short_page('설치 번호가 맞지 않거나 사용 기간이 끝났습니다. 관리자에게 번호를 다시 받아 주세요.'), 403
+    key = storage.get_pc_enroll_key()
+    resp = _pc_agent_installer_response(key)
+    if resp is None:
+        return _agent_short_page('서버에 에이전트 설치 파일이 없습니다. 관리자에게 알려 주세요.'), 500
+    with _install_code_lock:
+        _install_code_fails.pop(ip, None)
+    app_logger.info('PC 에이전트 설치 파일(설치 번호로) 전송: %s', ip)
+    return resp
+
+
+@app.post('/api/pc-agents/install-code')
+@require_role('ADMIN')
+def api_pc_agents_install_code():
+    body = request.get_json(silent=True) or {}
+    try:
+        hours = int(body.get('hours') or 8)
+    except (TypeError, ValueError):
+        hours = 0
+    if hours not in PC_INSTALL_CODE_HOURS:
+        return jsonify({'error': '사용 기간이 올바르지 않습니다'}), 400
+    code = f'{secrets.randbelow(900000) + 100000}'
+    storage.set_setting(PC_INSTALL_CODE_KEY, json.dumps({'code': code, 'expiresAt': int(time.time() * 1000) + hours * 3600_000, 'fails': 0}))
+    audit('PC_INSTALL_CODE_CREATE', details=f'{hours}시간')
+    return api_pc_agents_setup()
+
+
+@app.delete('/api/pc-agents/install-code')
+@require_role('ADMIN')
+def api_pc_agents_install_code_delete():
+    storage.set_setting(PC_INSTALL_CODE_KEY, 'null')
+    audit('PC_INSTALL_CODE_DELETE')
+    return api_pc_agents_setup()
 
 
 @app.post('/api/pc-agent/enroll')
@@ -4106,8 +4236,11 @@ def api_pc_groups_assign():
 @require_role('ADMIN')
 def api_pc_agents_setup():
     key = storage.get_pc_enroll_key()
+    cur = _pc_install_code()
     return jsonify({'installerUrl': f"http://{storage.get_lan_ip()}:{PORT}/download/pc-agent/{key}",
-                    'installerPath': f'/download/pc-agent/{key}'})
+                    'installerPath': f'/download/pc-agent/{key}',
+                    'shortUrl': f"http://{storage.get_lan_ip()}:{PORT}/agent",
+                    'installCode': {'code': cur['code'], 'expiresAt': cur['expiresAt']} if cur else None})
 
 
 @app.post('/api/pc-agents/rotate-key')
@@ -4115,6 +4248,7 @@ def api_pc_agents_setup():
 @require_step_up
 def api_pc_agents_rotate_key():
     storage.rotate_pc_enroll_key()
+    storage.set_setting(PC_INSTALL_CODE_KEY, 'null')
     audit('PC_AGENT_ENROLL_KEY_ROTATE')
     return api_pc_agents_setup()
 

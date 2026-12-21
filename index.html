@@ -4106,7 +4106,9 @@ async function loadPcfSetup(){
           <li>바탕화면에 <b>"InfraSight 네트워크 점검"</b> 바로가기가 생깁니다 -- 사용자가 느릴 때 누르면 즉시 점검 결과가 여기로 옵니다.</li>
         </ol>
       </div>
+      <div id="pcf-short" style="text-align:left;margin-bottom:12px;padding:12px 14px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2)"></div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="font-size:13px;color:var(--text-dim)">긴 주소:</span>
         <span class="mono" style="font-size:13px;padding:6px 10px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);overflow-x:auto;white-space:nowrap;max-width:100%">${escapeHtml(j.installerUrl)}</span>
         <a class="btn primary" href="${escapeHtml(j.installerPath)}" download style="text-decoration:none;font-size:13px;padding:6px 12px">⬇ 설치 파일 받기</a>
         <button type="button" class="btn" id="pcf-rotate-btn" style="font-size:13px;padding:6px 12px">설치 주소(등록 키) 새로 만들기</button>
@@ -4136,12 +4138,45 @@ async function loadPcfSetup(){
       try{ await navigator.clipboard.writeText($('#pcf-deploy-cmd').textContent); $('#pcf-deploy-copy').textContent = '복사됨'; }
       catch(e){ const r = document.createRange(); r.selectNodeContents($('#pcf-deploy-cmd')); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
     });
+    renderPcfShort(j);
     loadPcfVersions();
     $('#pcf-rotate-btn').addEventListener('click', async ()=>{
       if(!confirm('설치 주소(등록 키)를 새로 만들까요? 예전에 받아 둔 설치 파일로는 더 이상 새 PC를 등록할 수 없습니다.')) return;
       try{ const r2 = await apiFetch('/api/pc-agents/rotate-key', {method:'POST'}); if(!r2.ok) throw new Error((await r2.json()).error); PCF_SETUP_LOADED = false; loadPcfSetup(); }catch(e){ alert(e.message || '변경에 실패했습니다.'); }
     });
   }catch(e){ $('#pcf-setup-body').textContent = '설치 정보를 불러오지 못했습니다.'; }
+}
+/* 짧은 설치 주소 + 설치 번호 (2026-12-21): 긴 등록 키 주소 대신 http://서버:5057/agent 에서 6자리 번호 입력 */
+function renderPcfShort(j){
+  const box = $('#pcf-short'); if(!box) return;
+  const c = j.installCode;
+  const until = c ? new Date(c.expiresAt) : null;
+  const pad = n => String(n).padStart(2, '0');
+  const untilTxt = until ? `${until.getMonth()+1}/${until.getDate()} ${pad(until.getHours())}:${pad(until.getMinutes())}` : '';
+  box.innerHTML = `
+    <div style="font-size:13px;font-weight:700;margin-bottom:6px">외우기 쉬운 설치 방법</div>
+    <div style="font-size:13px;line-height:1.7">다른 PC의 브라우저에서 <span class="mono" style="font-size:14px;font-weight:700">${escapeHtml(j.shortUrl)}</span> 을 열고 아래 설치 번호를 넣으면 같은 설치 파일을 받습니다.</div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">
+      ${c ? `<span class="mono" style="font-size:24px;font-weight:800;letter-spacing:5px;padding:2px 12px;border-radius:6px;background:var(--surface);border:1px solid var(--border-strong)">${escapeHtml(c.code)}</span>
+             <span style="font-size:13px;color:var(--text-dim)">${untilTxt}까지 사용</span>
+             <button type="button" class="btn" id="pcf-code-del" style="font-size:13px;padding:5px 10px">번호 없애기</button>`
+          : `<span style="font-size:13px;color:var(--text-dim)">지금은 설치 번호가 없습니다.</span>`}
+      <select id="pcf-code-hours" style="width:auto;font-size:13px;padding:5px 8px">
+        <option value="1">1시간</option><option value="8" selected>8시간</option><option value="24">하루</option><option value="72">3일</option>
+      </select>
+      <button type="button" class="btn primary" id="pcf-code-new" style="font-size:13px;padding:5px 12px">${c ? '새 번호 만들기' : '설치 번호 만들기'}</button>
+    </div>
+    <div style="font-size:12px;color:var(--text-faint);margin-top:6px">번호는 정한 시간이 지나면 끝납니다. 한 PC에서 5번 틀리면 10분 막히고, 전체로 30번 틀리면 번호가 자동으로 없어집니다. 설치를 다 했으면 "번호 없애기"를 누르세요.</div>`;
+  const act = async (method, body)=>{
+    try{
+      const r = await apiFetch('/api/pc-agents/install-code', {method, headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined});
+      const k = await r.json();
+      if(!r.ok) throw new Error(k.error);
+      renderPcfShort(k);
+    }catch(e){ alert(e.message || '처리하지 못했습니다.'); }
+  };
+  $('#pcf-code-new').addEventListener('click', ()=> act('POST', {hours: parseInt($('#pcf-code-hours').value, 10)}));
+  const del = $('#pcf-code-del'); if(del) del.addEventListener('click', ()=> act('DELETE'));
 }
 /* 에이전트 자동 업데이트 (1.5.0+): 서버의 최신 에이전트로 PC들이 스스로 교체 */
 async function loadPcfVersions(){
