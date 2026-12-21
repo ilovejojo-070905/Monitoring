@@ -17,6 +17,7 @@
     --surface-hover:#e9edf6;
     --border:rgba(30,41,59,.08);
     --border-strong:rgba(30,41,59,.16);
+    --input-border:rgba(30,41,59,.34);
     --text:#1c2333;
     --text-dim:#5b6478;
     --text-faint:#8f99b3;
@@ -333,13 +334,13 @@
   .chip-btn.active{background:var(--chip-active);color:#fff;border-color:transparent;box-shadow:0 4px 14px var(--chip-active-shadow)}
   .chip-row{display:flex;gap:8px;flex-wrap:wrap}
 
-  .search-box{display:flex;align-items:center;gap:8px;background:var(--surface-2);border:1px solid var(--border);border-radius:20px;padding:6px 12px;min-width:220px;transition:border-color .15s,box-shadow .15s}
+  .search-box{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--input-border);border-radius:20px;padding:6px 12px;min-width:220px;transition:border-color .15s,box-shadow .15s}
   .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
   .search-box svg{width:14px;height:14px;color:var(--text-faint);flex:none}
   .search-box input{background:none;border:none;color:var(--text);font-size:13px;font-family:inherit;width:100%}
   .search-box input:focus{outline:none}
   .search-box input::placeholder{color:var(--text-faint)}
-  .group-filter-select{background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:var(--radius-sm);padding:7px 12px;font-size:13px;font-family:inherit;min-width:140px;box-sizing:border-box}
+  .group-filter-select{background:var(--surface);border:1px solid var(--input-border);color:var(--text);border-radius:var(--radius-sm);padding:7px 12px;font-size:13px;font-family:inherit;min-width:140px;box-sizing:border-box}
   .group-filter-select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
 
   .empty-note{padding:26px;text-align:center;color:var(--text-faint);font-size:13px}
@@ -458,7 +459,7 @@
   :where(.view,.confirm-modal,.field) select,
   :where(.view,.confirm-modal,.field) input:where(:not([type=checkbox],[type=radio],[type=file],[type=range],[type=color],.search-box *)),
   :where(.view,.confirm-modal,.field) textarea{
-    background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:5px;
+    background:var(--surface);border:1px solid var(--input-border);color:var(--text);border-radius:5px;
     height:26px;padding:0 8px;font-size:13px;line-height:24px;font-family:inherit;box-sizing:border-box;vertical-align:middle}
   :where(.view,.confirm-modal,.field) select{min-width:0;padding:0 4px 0 6px;cursor:pointer}
   :where(.view,.confirm-modal,.field) textarea{height:auto;min-height:88px;padding:6px 8px;line-height:1.55;resize:vertical}
@@ -467,8 +468,8 @@
   :where(.view,.confirm-modal,.field) input:is([type=checkbox],[type=radio]){width:16px;height:16px;flex:none;cursor:pointer}
   .field input:where(:not([type=checkbox],[type=radio])),.field select,.field textarea{width:100%}
   .field input::placeholder{color:var(--text-faint)}
-  /* 사용자 요청("새그룹 ... 칸 테두리를 좀 찐하게"): 회색 상자 안에 같은 회색 칸이라 칸이 묻혀 보였다 -> 흰 칸 + 진한 테두리 */
-  #pcgrp-form :is(input:not([type=checkbox],[type=radio]),select,textarea):not(:focus){background:var(--surface);border-color:rgba(30,41,59,.34)}
+  /* 사용자 요청("새그룹 ... 칸 테두리를 좀 찐하게" -> "전체 메뉴 다 적용해줘"): 회색 상자 안에 같은 회색 칸이라
+     칸이 묻혀 보였다 -> 모든 화면의 입력칸을 흰 칸 + 진한 테두리(--input-border)로 (위 공통 규칙) */
   :where(.view,.confirm-modal,.field) :is(select,textarea):focus,.field input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
   :is(.view form,.form-actions,#view-pcsecurity,#view-netsec,#view-zerotrust,#view-security,#view-users,#view-backup) .btn:where(:not([style*="padding"],table *)){min-height:26px;padding:3px 12px;font-size:13px}
   #policy-body{font-size:13px}
@@ -639,10 +640,10 @@
       <b style="font-size:18px;background:var(--accent-gradient);-webkit-background-clip:text;background-clip:text;color:transparent;">InfraSight</b>
     </div>
     <label style="font-size:13px;color:var(--text-dim);">아이디
-      <input id="loginUsername" type="text" autocomplete="username" required style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:inherit;box-sizing:border-box;">
+      <input id="loginUsername" type="text" autocomplete="username" required style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;box-sizing:border-box;">
     </label>
     <label style="font-size:13px;color:var(--text-dim);">비밀번호
-      <input id="loginPassword" type="password" autocomplete="current-password" required style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:inherit;box-sizing:border-box;">
+      <input id="loginPassword" type="password" autocomplete="current-password" required style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;box-sizing:border-box;">
     </label>
     <div id="loginError" style="color:var(--crit);font-size:13px;min-height:16px;"></div>
     <button type="submit" style="padding:11px;border-radius:8px;border:none;background:var(--accent-gradient);color:#fff;font-weight:600;box-shadow:0 4px 18px rgba(124,92,255,.4);">로그인</button>
@@ -659,10 +660,10 @@
     </div>
     <div style="font-size:13px;color:var(--text-dim);line-height:1.5;">기본 계정(admin/admin)으로 처음 로그인하셨습니다. 보안을 위해 계속하기 전에 비밀번호를 변경해주세요.</div>
     <label style="font-size:13px;color:var(--text-dim);">새 비밀번호 (8자 이상)
-      <input id="forcePwNew" type="password" autocomplete="new-password" required minlength="8" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:inherit;box-sizing:border-box;">
+      <input id="forcePwNew" type="password" autocomplete="new-password" required minlength="8" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;box-sizing:border-box;">
     </label>
     <label style="font-size:13px;color:var(--text-dim);">새 비밀번호 확인
-      <input id="forcePwNew2" type="password" autocomplete="new-password" required minlength="8" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:inherit;box-sizing:border-box;">
+      <input id="forcePwNew2" type="password" autocomplete="new-password" required minlength="8" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;box-sizing:border-box;">
     </label>
     <div id="forcePwError" style="color:var(--crit);font-size:13px;min-height:16px;"></div>
     <button type="submit" style="padding:11px;border-radius:8px;border:none;background:var(--accent-gradient);color:#fff;font-weight:600;box-shadow:0 4px 18px rgba(124,92,255,.4);">비밀번호 변경</button>
@@ -678,7 +679,7 @@
     </div>
     <div id="totpVerifyHint" style="font-size:13px;color:var(--text-dim);line-height:1.5;">인증 앱에 표시된 6자리 코드를 입력하세요.</div>
     <label style="font-size:13px;color:var(--text-dim);">
-      <input id="totpVerifyCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:inherit;font-size:20px;letter-spacing:6px;text-align:center;box-sizing:border-box;">
+      <input id="totpVerifyCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;font-size:20px;letter-spacing:6px;text-align:center;box-sizing:border-box;">
     </label>
     <div id="totpVerifyError" style="color:var(--crit);font-size:13px;min-height:16px;"></div>
     <button type="submit" style="padding:11px;border-radius:8px;border:none;background:var(--accent-gradient);color:#fff;font-weight:600;box-shadow:0 4px 18px rgba(124,92,255,.4);">확인</button>
@@ -1266,7 +1267,7 @@ function askStepUp(method, errorText){
     ov.innerHTML = `<form style="width:340px;max-width:90vw;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:26px;display:flex;flex-direction:column;gap:12px;box-shadow:0 30px 80px rgba(0,0,0,.5)">
       <div style="font-size:16px;font-weight:700">본인 확인</div>
       <div style="font-size:13px;color:var(--text-dim);line-height:1.5">중요한 작업이라 한 번 더 확인합니다. ${isTotp ? '인증 앱의 6자리 코드를 입력하세요.' : '지금 계정의 비밀번호를 입력하세요. (2단계 인증을 등록하면 비밀번호 대신 인증 코드로 확인합니다)'}<br>확인 후 5분 동안은 다시 묻지 않습니다.</div>
-      <input type="${isTotp?'text':'password'}" ${isTotp?'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"':'autocomplete="current-password"'} style="padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:${isTotp?'20px;letter-spacing:6px;text-align:center':'14px'}">
+      <input type="${isTotp?'text':'password'}" ${isTotp?'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"':'autocomplete="current-password"'} style="padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-size:${isTotp?'20px;letter-spacing:6px;text-align:center':'14px'}">
       <div class="su-err" style="color:var(--crit);font-size:13px;min-height:16px">${errorText ? escapeHtml(errorText) : ''}</div>
       <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn su-cancel">취소</button><button type="submit" class="btn primary">확인</button></div>
     </form>`;
@@ -9435,7 +9436,7 @@ function renderIfaceModal(){
     : macEntries;
   const macCard = macEntries.length ? `
     <div class="card"><div class="card-head"><div><h3>학습된 MAC 주소</h3><span class="sub">BRIDGE-MIB/Q-BRIDGE-MIB 실측 · ${macEntries.length}개</span></div></div>
-      ${macEntries.length > 8 ? `<input type="text" id="iface-mac-search" placeholder="MAC 주소 또는 VLAN 검색" autocomplete="off" style="margin-top:8px;width:100%;box-sizing:border-box;padding:6px 10px;font-size:13px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">` : ''}
+      ${macEntries.length > 8 ? `<input type="text" id="iface-mac-search" placeholder="MAC 주소 또는 VLAN 검색" autocomplete="off" style="margin-top:8px;width:100%;box-sizing:border-box;padding:6px 10px;font-size:13px;border:1px solid var(--input-border);border-radius:7px;background:var(--surface);color:var(--text)">` : ''}
       <div data-scroll-key="iface-mac-list" style="max-height:160px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-top:6px">
         ${macEntriesFiltered.length ? macEntriesFiltered.map(m=>`<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:4px 2px">
           <span class="mono">${escapeHtml(m.mac)}</span>
