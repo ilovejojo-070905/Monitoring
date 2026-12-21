@@ -3710,6 +3710,143 @@ def api_set_topology_state():
     return jsonify({'ok': True})
 
 
+TOPO_PLAN_MAX = 30
+TOPO_PLAN_MAX_BYTES = 1_900_000   # 요청 크기 제한(2MB) 안쪽. 큰 그림은 화면이 올리기 전에 줄인다.
+
+
+def _plan_image_info(data):
+    """그림 파일 종류와 크기(가로, 세로)를 파일 앞부분에서 직접 읽는다(PNG/JPEG/WebP만).
+    확장자·브라우저가 보낸 종류는 믿지 않는다. 모르는 형식이면 None."""
+    if len(data) < 32:
+        return None
+    if data[:8] == b'\x89PNG\r\n\x1a\n' and data[12:16] == b'IHDR':
+        return 'image/png', int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big')
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        kind = data[12:16]
+        if kind == b'VP8X':
+            return 'image/webp', int.from_bytes(data[24:27], 'little') + 1, int.from_bytes(data[27:30], 'little') + 1
+        if kind == b'VP8L' and data[20] == 0x2f:
+            bits = int.from_bytes(data[21:25], 'little')
+            return 'image/webp', (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
+        if kind == b'VP8 ' and data[23:26] == b'\x9d\x01\x2a':
+            return 'image/webp', int.from_bytes(data[26:28], 'little') & 0x3fff, int.from_bytes(data[28:30], 'little') & 0x3fff
+        return None
+    if data[:3] == b'\xff\xd8\xff':
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xff:
+                return None
+            marker = data[i + 1]
+            if marker in (0xd8, 0x01) or 0xd0 <= marker <= 0xd7:
+                i += 2
+                continue
+            seg = int.from_bytes(data[i + 2:i + 4], 'big')
+            if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf):
+                return 'image/jpeg', int.from_bytes(data[i + 7:i + 9], 'big'), int.from_bytes(data[i + 5:i + 7], 'big')
+            i += 2 + seg
+        return None
+    return None
+
+
+def _clean_plan_text(v, limit=60):
+    return ' '.join(str(v or '').split())[:limit]
+
+
+def _clean_plan_positions(raw, width, height):
+    if not isinstance(raw, dict) or len(raw) > 2000:
+        return None
+    out = {}
+    for node_id, pos in raw.items():
+        if not _clean_topo_id(node_id) or not isinstance(pos, dict):
+            continue
+        x = validation.clamp_float(pos.get('x'), 0, width)
+        y = validation.clamp_float(pos.get('y'), 0, height)
+        if x is not None and y is not None:
+            out[node_id] = {'x': round(x, 1), 'y': round(y, 1)}
+    return out
+
+
+@app.get('/api/topology/plans')
+@require_role('VIEWER')
+def api_topology_plans():
+    # 토플로지 도면(2026-12-21): 층·건물 도면 그림 위에 장비를 놓아 보는 화면. 목록에는 그림 바이트를 빼고 준다.
+    return jsonify({'plans': storage.topo_plan_list()})
+
+
+@app.get('/api/topology/plans/<int:plan_id>/image')
+@require_role('VIEWER')
+def api_topology_plan_image(plan_id):
+    got = storage.topo_plan_image(plan_id)
+    if not got:
+        return jsonify({'error': '도면이 없습니다'}), 404
+    mime, data, image_at = got
+    resp = Response(data, mimetype=mime)
+    # 그림을 바꾸면 주소(?v=image_at)가 바뀌므로 하루 동안 다시 받지 않게 한다(로그인한 사람만 받음 -> private).
+    resp.headers['Cache-Control'] = 'private, max-age=86400'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Content-Disposition'] = 'inline'
+    return resp
+
+
+@app.post('/api/topology/plans')
+@require_role('OPERATOR')
+def api_topology_plan_add():
+    f = request.files.get('file')
+    if not f:
+        return jsonify({'error': '도면 그림 파일을 골라 주세요'}), 400
+    data = f.read(TOPO_PLAN_MAX_BYTES + 1)
+    if len(data) > TOPO_PLAN_MAX_BYTES:
+        return jsonify({'error': '그림 파일이 너무 큽니다(1.9MB까지)'}), 400
+    info = _plan_image_info(data)
+    if not info:
+        return jsonify({'error': 'PNG, JPG, WebP 그림만 올릴 수 있습니다. PDF·CAD 도면은 그림 파일로 저장해서 올려 주세요'}), 400
+    mime, width, height = info
+    if not (16 <= width <= 10000 and 16 <= height <= 10000):
+        return jsonify({'error': '그림 크기를 읽을 수 없거나 너무 큽니다(가로·세로 10000픽셀까지)'}), 400
+    name = _clean_plan_text(request.form.get('name')) or '도면'
+    grp = _clean_plan_text(request.form.get('group'))
+    if len(storage.topo_plan_list()) >= TOPO_PLAN_MAX:
+        return jsonify({'error': f'도면은 {TOPO_PLAN_MAX}개까지 올릴 수 있습니다'}), 400
+    plan_id = storage.topo_plan_add(name, grp, mime, data, width, height)
+    audit('TOPO_PLAN_ADD', target=name, details=f'{width}x{height} {len(data)//1024}KB')
+    return jsonify({'ok': True, 'plan': storage.topo_plan_get(plan_id)})
+
+
+@app.put('/api/topology/plans/<int:plan_id>')
+@require_role('OPERATOR')
+def api_topology_plan_update(plan_id):
+    plan = storage.topo_plan_get(plan_id)
+    if not plan:
+        return jsonify({'error': '도면이 없습니다'}), 404
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': '형식이 잘못되었습니다'}), 400
+    name = _clean_plan_text(body['name']) if 'name' in body else None
+    if name is not None and not name:
+        return jsonify({'error': '도면 이름을 적어 주세요'}), 400
+    grp = _clean_plan_text(body['group']) if 'group' in body else None
+    positions = None
+    if 'positions' in body:
+        positions = _clean_plan_positions(body['positions'], plan['width'], plan['height'])
+        if positions is None:
+            return jsonify({'error': '장비 위치 형식이 잘못되었습니다'}), 400
+    storage.topo_plan_update(plan_id, name=name, grp=grp, positions=positions)
+    if (name is not None and name != plan['name']) or (grp is not None and grp != plan['group']):
+        # 위치 이동은 끌 때마다 저장되므로 감사 로그에는 이름·그룹 변경만 남긴다.
+        audit('TOPO_PLAN_RENAME', target=plan['name'], details=f"{plan['name']} -> {name or plan['name']}, 그룹 {grp if grp is not None else plan['group']}")
+    return jsonify({'ok': True, 'plan': storage.topo_plan_get(plan_id)})
+
+
+@app.delete('/api/topology/plans/<int:plan_id>')
+@require_role('OPERATOR')
+def api_topology_plan_delete(plan_id):
+    plan = storage.topo_plan_get(plan_id)
+    if not plan or not storage.topo_plan_delete(plan_id):
+        return jsonify({'error': '도면이 없습니다'}), 404
+    audit('TOPO_PLAN_DELETE', target=plan['name'])
+    return jsonify({'ok': True})
+
+
 @app.get('/api/devices/<device_id>/mac-table')
 @require_role('VIEWER')
 def api_device_mac_table(device_id):

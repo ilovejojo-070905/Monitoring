@@ -824,6 +824,20 @@ def init_db():
         sys_name TEXT,
         updated_at INTEGER NOT NULL
     )''')
+    # 토플로지 도면(2026-12-21): 층·건물 도면 그림을 올리고 그 위에 장비를 놓는다.
+    # positions = {장비 id: {x, y}} (그림 픽셀 좌표). 그림은 DB에 둬서 백업에 같이 들어간다.
+    conn.execute('''CREATE TABLE IF NOT EXISTS topo_plans(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        grp TEXT,
+        mime TEXT NOT NULL,
+        image BLOB NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        positions TEXT NOT NULL DEFAULT '{}',
+        image_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )''')
     # PC 에이전트 (PC 찾기 2단계, 2026-12-10) -- 사용자 PC 상태(CPU/메모리/디스크/
     # 무선/게이트웨이·DNS·인터넷 응답)를 PC 찾기 판정에 합친다. 500대 규모라
     # 서버/DB 장비 표(devices)와 분리: 등록은 PC가 설치 시 공용 등록 키로 스스로
@@ -4432,6 +4446,79 @@ def get_topology_state():
     for k in TOPOLOGY_EXTRA_FIELDS:
         out[k] = extras.get(k) if isinstance(extras.get(k), (dict, list)) else ({} if k == 'sizes' else [])
     return out
+
+
+def topo_plan_list():
+    """도면 목록(그림 바이트는 빼고)."""
+    conn = get_db()
+    try:
+        rows = conn.execute('SELECT id, name, grp, mime, width, height, positions, image_at, updated_at, length(image) AS bytes '
+                            'FROM topo_plans ORDER BY id').fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        try:
+            pos = json.loads(r['positions'] or '{}')
+        except Exception:
+            pos = {}
+        out.append({'id': r['id'], 'name': r['name'], 'group': r['grp'] or '', 'mime': r['mime'], 'width': r['width'],
+                    'height': r['height'], 'positions': pos if isinstance(pos, dict) else {}, 'imageAt': r['image_at'],
+                    'updatedAt': r['updated_at'], 'bytes': r['bytes']})
+    return out
+
+
+def topo_plan_get(plan_id):
+    return next((p for p in topo_plan_list() if p['id'] == plan_id), None)
+
+
+def topo_plan_image(plan_id):
+    conn = get_db()
+    try:
+        r = conn.execute('SELECT mime, image, image_at FROM topo_plans WHERE id=?', (plan_id,)).fetchone()
+    finally:
+        conn.close()
+    return (r['mime'], bytes(r['image']), r['image_at']) if r else None
+
+
+def topo_plan_add(name, grp, mime, image, width, height):
+    now_ms = int(time.time() * 1000)
+    conn = get_db()
+    try:
+        cur = conn.execute('INSERT INTO topo_plans(name, grp, mime, image, width, height, positions, image_at, updated_at) '
+                           'VALUES (?,?,?,?,?,?,?,?,?)', (name, grp or '', mime, image, width, height, '{}', now_ms, now_ms))
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def topo_plan_update(plan_id, name=None, grp=None, positions=None):
+    sets, vals = [], []
+    if name is not None:
+        sets.append('name=?'); vals.append(name)
+    if grp is not None:
+        sets.append('grp=?'); vals.append(grp)
+    if positions is not None:
+        sets.append('positions=?'); vals.append(json.dumps(positions))
+    sets.append('updated_at=?'); vals.append(int(time.time() * 1000))
+    conn = get_db()
+    try:
+        cur = conn.execute(f"UPDATE topo_plans SET {','.join(sets)} WHERE id=?", vals + [plan_id])
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def topo_plan_delete(plan_id):
+    conn = get_db()
+    try:
+        cur = conn.execute('DELETE FROM topo_plans WHERE id=?', (plan_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def set_topology_extras(extras):

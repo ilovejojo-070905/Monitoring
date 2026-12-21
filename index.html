@@ -366,6 +366,22 @@
   .topo-canvas.panning{cursor:grabbing}
   /* 토플로지 1단계(2026-12-21): 확대/이동은 이 무대(stage) 하나에 translate+scale만 건다 -- 장비 좌표는 그대로 */
   .topo-stage{position:absolute;left:0;top:0;transform-origin:0 0}
+  /* 도면 보기: 그림을 바탕에 깔고, 아이콘·글자·선 굵기는 확대/축소와 상관없이 화면에서 같은 크기 */
+  .topo-plan-img{position:absolute;left:0;top:0;max-width:none;pointer-events:none;user-select:none;border-radius:4px;box-shadow:0 0 0 1px rgba(255,255,255,.18),0 8px 30px rgba(0,0,0,.4)}
+  .topo-stage.plan .topo-node{transform:translate(-50%, calc(-1 * var(--topo-icon-size, 52px) / 2)) scale(var(--inv,1));transform-origin:50% calc(var(--topo-icon-size,52px) / 2)}
+  .topo-stage.plan svg.links line{vector-effect:non-scaling-stroke}
+  .topo-stage.plan .topo-port{display:none}
+  .topo-stage.plan .topo-util{font-size:calc(11px * var(--inv,1));stroke-width:calc(3.5px * var(--inv,1))}
+  .topo-stage.plan .topo-node .node-name{background:rgba(15,23,42,.78);padding:1px 6px;border-radius:4px;color:#e2e8f0}
+  .topo-stage.plan .topo-node .node-pcs{background:rgba(15,23,42,.78);padding:0 6px;border-radius:4px}
+  .topo-tabs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .topo-tab{padding:5px 12px;border-radius:999px;border:1px solid var(--border-strong);background:transparent;color:var(--chrome-text-dim);font-size:13px;cursor:pointer;white-space:nowrap}
+  .topo-tab:hover{color:var(--chrome-text);border-color:var(--accent)}
+  .topo-tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .topo-tab.add{border-style:dashed}
+  .topo-plan-tools{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .topo-plan-tools select,.topo-plan-tools input{width:auto;padding:5px 8px;font-size:13px}
+  .topo-plan-empty{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:5;padding:7px 14px;border-radius:8px;background:rgba(15,23,42,.88);color:var(--chrome-text);font-size:13px;pointer-events:none;white-space:nowrap}
   .topo-canvas svg.links{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;shape-rendering:geometricPrecision}
   .topo-canvas svg.links line.dim{opacity:.15}
   .topo-port{font-size:10px;font-family:var(--font-mono);fill:var(--chrome-text-dim);paint-order:stroke;stroke:#13213d;stroke-width:3px;pointer-events:none}
@@ -1709,6 +1725,113 @@ let topoSelectedNodes = new Set();
 let topoView = null;         // {s, tx, ty}: 확대/이동 상태. 다시 그려도 유지, null이면 다음에 화면 맞춤
 let topoAutoFit = true;      // 사용자가 직접 확대/이동하기 전까지는 지도 칸 크기가 바뀔 때마다 한 화면에 다시 맞춘다
 let topoSearch = '', topoSearchIdx = -1;
+
+/* ---- 토플로지 도면(2026-12-21): 층·건물 도면 그림 위에 장비를 놓아 본다 ---- */
+let TOPO_PLANS = [];           // [{id, name, group, width, height, positions:{id:{x,y}}, imageAt}]
+let topoPlanId = null;         // 지금 보는 도면(null = 연결도). 이 브라우저에만 기억한다.
+try{ topoPlanId = JSON.parse(localStorage.getItem('infrasight_topo_plan') || 'null'); }catch(e){}
+let topoPlanPanelOpen = false, topoPlanRenaming = false, topoPlansAt = 0;
+const topoPlanDirty = {}, topoPlanSaveTimers = {};
+let TOPO_GRAPH = {nodes: [], links: [], byId: new Map()};   // 화면에 안 보이는 장비까지 포함한 전체 연결(장애 영향 계산용)
+function topoGraphNode(id){ return TOPO_GRAPH.byId.get(id); }
+function topoActivePlan(){ return topoPlanId == null ? null : TOPO_PLANS.find(p => p.id === topoPlanId) || null; }
+async function loadTopoPlans(){
+  topoPlansAt = Date.now();
+  try{
+    const r = await apiFetch('/api/topology/plans', {cache:'no-store'});
+    if(!r.ok) return;
+    const old = new Map(TOPO_PLANS.map(p => [p.id, p]));
+    TOPO_PLANS = ((await r.json()).plans || []).map(p => topoPlanDirty[p.id] && old.has(p.id) ? Object.assign(p, {positions: old.get(p.id).positions}) : p);
+  }catch(e){}
+}
+function selectTopoPlan(id){
+  topoPlanId = id;
+  try{ localStorage.setItem('infrasight_topo_plan', JSON.stringify(id)); }catch(e){}
+  topoView = null; topoAutoFit = true; topoSelectedNodes.clear(); topoLinkFrom = null; topoPlanRenaming = false;
+  rebuildTopology(); renderTopologySkeleton(); refreshTopology();
+}
+// 끌어 옮길 때마다 0.4초 모아서 그 도면의 위치 전체를 저장
+function queueTopoPlanSave(plan){
+  if(CURRENT_ROLE_RANK < 1) return;
+  const id = plan.id;
+  topoPlanDirty[id] = true;
+  clearTimeout(topoPlanSaveTimers[id]);
+  topoPlanSaveTimers[id] = setTimeout(()=>{
+    const p = TOPO_PLANS.find(x => x.id === id);
+    if(!p) return;
+    apiFetch(`/api/topology/plans/${id}`, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({positions: p.positions || {}})})
+      .catch(()=>{}).finally(()=>{ delete topoPlanDirty[id]; });
+  }, 400);
+}
+// 장비를 도면에 놓기: atCenter면 지금 보이는 곳 가운데(여러 개면 조금씩 비켜서), 아니면 도면 위에 바둑판으로
+function topoPlacePlanNodes(ids, atCenter){
+  const p = topoActivePlan();
+  if(!p || !ids.length) return;
+  p.positions = Object.assign({}, p.positions || {});
+  const cx = v => Math.max(0, Math.min(p.width, Math.round(v))), cy = v => Math.max(0, Math.min(p.height, Math.round(v)));
+  const wrap = document.querySelector('#view-topology .topo-wrap');
+  if(atCenter && wrap && topoView){
+    const x = (wrap.clientWidth/2 - topoView.tx) / topoView.s, y = (wrap.clientHeight/2 - topoView.ty) / topoView.s, step = 40 / topoView.s;
+    ids.forEach((id, i) => { p.positions[id] = {x: cx(x + i*step), y: cy(y + i*step)}; });
+  } else {
+    const cols = Math.max(1, Math.ceil(Math.sqrt(ids.length * p.width / p.height))), rows = Math.ceil(ids.length / cols);
+    ids.forEach((id, i) => { p.positions[id] = {x: cx(p.width * ((i % cols) + 1) / (cols + 1)), y: cy(p.height * (Math.floor(i / cols) + 1) / (rows + 1))}; });
+  }
+  queueTopoPlanSave(p);
+  rebuildTopology(); renderTopologySkeleton(); refreshTopology();
+}
+// 큰 그림은 올리기 전에 줄인다(서버 요청 크기 2MB 제한). 작은 PNG/JPG는 그대로 올려 선이 뭉개지지 않게.
+async function topoShrinkImage(file){
+  const LIMIT = 1800000;
+  const img = await new Promise((ok, bad)=>{
+    const u = URL.createObjectURL(file), im = new Image();
+    im.onload = ()=>{ URL.revokeObjectURL(u); ok(im); };
+    im.onerror = ()=>{ URL.revokeObjectURL(u); bad(new Error('그림 파일이 아니거나 손상되었습니다')); };
+    im.src = u;
+  });
+  if(file.size <= LIMIT && img.naturalWidth <= 6000 && img.naturalHeight <= 6000) return file;
+  let maxSide = 4000, q = 0.9;
+  for(let k = 0; k < 14; k++){
+    const s = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.max(16, Math.round(img.naturalWidth * s)); c.height = Math.max(16, Math.round(img.naturalHeight * s));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);   // 투명한 도면은 흰 바탕으로
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const b = await new Promise(ok => c.toBlob(ok, 'image/webp', q));
+    if(b && b.size <= LIMIT) return b;
+    if(q > 0.65) q -= 0.1; else maxSide = Math.round(maxSide * 0.8);
+  }
+  throw new Error('그림을 충분히 줄이지 못했습니다. 더 작은 그림으로 저장해서 올려 주세요');
+}
+async function topoUploadPlan(){
+  const fileEl = $('#topoPlanFile'), file = fileEl && fileEl.files[0], msg = $('#topoPlanMsg');
+  const say = (t, bad) => { if(msg){ msg.textContent = t; msg.style.color = bad ? 'var(--crit)' : 'var(--text-dim)'; } };
+  if(!file){ say('그림 파일을 골라 주세요', true); return; }
+  if(!/^image\/(png|jpeg|webp)$/.test(file.type)){ say('PNG, JPG, WebP 그림만 올릴 수 있습니다. PDF·CAD 도면은 그림 파일로 저장해서 올려 주세요', true); return; }
+  const btn = $('#topoPlanUploadBtn'); if(btn) btn.disabled = true;
+  say('올리는 중…');
+  try{
+    const blob = await topoShrinkImage(file);
+    const grp = $('#topoPlanGroup').value;
+    const fd = new FormData();
+    fd.append('file', blob, 'plan');
+    fd.append('name', ($('#topoPlanName').value || '').trim() || file.name.replace(/\.[^.]+$/, ''));
+    fd.append('group', grp);
+    const r = await apiFetch('/api/topology/plans', {method:'POST', body: fd});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok){ say(j.error || '올리지 못했습니다', true); return; }
+    topoPlanPanelOpen = false;
+    await loadTopoPlans();
+    selectTopoPlan(j.plan.id);
+    if(grp) topoPlacePlanNodes(TOPO_GRAPH.nodes.filter(n => n.group === grp).map(n => n.id), false);
+  }catch(e){
+    say(e.message || '올리지 못했습니다', true);
+  }finally{
+    const b = $('#topoPlanUploadBtn'); if(b) b.disabled = false;
+  }
+}
+function topoGroupNames(){ return [...new Set(TOPO_GRAPH.nodes.map(n => n.group).filter(Boolean))].sort((a,b)=>a.localeCompare(b)); }
 const ICON_LABELS = {router:'라우터', switch:'스위치', server:'서버', db:'데이터베이스', firewall:'방화벽', cloud:'클라우드', monitor:'모니터', ups:'UPS', alert:'경고', question:'기타'};
 const TOPO_DEFAULT_ICON_SIZE = 52;
 const TOPO_GAP_X = 150, TOPO_GAP_Y = 140;
@@ -1803,29 +1926,42 @@ function rebuildTopology(){
   loadTopoCustomNodes().forEach(c=> nodes.push({id:c.id, label:c.label, icon:c.icon, cat:'custom', ref:null, custom:true, ip:'', group:''}));
   // 장비 아이콘의 ×는 지도에서만 숨긴다(장비 등록·감시는 그대로). 직접 추가한 아이콘의 ×는 아예 지운다.
   const hiddenNodes = new Set(loadTopoHiddenNodes());
-  const visible = nodes.filter(n => !hiddenNodes.has(n.id));
-  const ids = new Set(visible.map(n=>n.id));
+  const allIds = new Set(nodes.map(n=>n.id));
   const hidden = new Set(loadTopoHiddenLinks());
   const links = [];
   const has = (a,b) => links.some(l => (l.a===a&&l.b===b)||(l.a===b&&l.b===a));
   DEVICE_LLDP_LINKS.forEach(dl=>{
     const a = dl.a, b = dl.b;
-    if(!ids.has(a) || !ids.has(b) || hidden.has(topoLinkKey(a,b)) || has(a,b)) return;
+    if(!allIds.has(a) || !allIds.has(b) || hidden.has(topoLinkKey(a,b)) || has(a,b)) return;
     links.push({a, b, source: dl.source==='lldp' ? 'lldp' : 'mac', aPort: dl.aPort||'', bPort: dl.bPort||'',
                 confirmed: !!dl.confirmed, endpoint: !!dl.endpoint, stale: !!dl.stale, lastSeen: dl.lastSeen||0});
   });
   loadTopoCustomLinks().forEach(([a,b])=>{
-    if(ids.has(a) && ids.has(b) && !has(a,b)) links.push({a, b, source:'custom', custom:true, aPort:'', bPort:''});
+    if(allIds.has(a) && allIds.has(b) && !has(a,b)) links.push({a, b, source:'custom', custom:true, aPort:'', bPort:''});
   });
-  topoAutoLayout(visible, links);
-  const layout = loadTopoLayout();
   const sizes = loadTopoNodeSizes();
+  nodes.forEach(n=>{ n.size = sizes[n.id] || TOPO_DEFAULT_ICON_SIZE; });
+  TOPO_GRAPH = {nodes, links, byId: new Map(nodes.map(n=>[n.id, n]))};
+  // 도면 보기: 그 도면에 놓은 장비만, 도면 그림 좌표로. 연결선은 놓은 장비끼리만.
+  const plan = topoActivePlan();
+  if(plan){
+    const pos = plan.positions || {};
+    TOPO_NODES = nodes.filter(n => pos[n.id]).map(n => Object.assign({}, n, {x: pos[n.id].x, y: pos[n.id].y, placed: true}));
+    const placed = new Set(TOPO_NODES.map(n=>n.id));
+    TOPO_LINKS = links.filter(l => placed.has(l.a) && placed.has(l.b));
+    TOPO_BOXES = []; TOPO_UNLINKED_Y = null;
+    return;
+  }
+  const visible = nodes.filter(n => !hiddenNodes.has(n.id));
+  const ids = new Set(visible.map(n=>n.id));
+  const visLinks = links.filter(l => ids.has(l.a) && ids.has(l.b));
+  topoAutoLayout(visible, visLinks);
+  const layout = loadTopoLayout();
   visible.forEach(n=>{
     const p = layout[n.id];
     if(p && isFinite(p.x) && isFinite(p.y)){ n.x = p.x; n.y = p.y; n.placed = true; }
-    n.size = sizes[n.id] || TOPO_DEFAULT_ICON_SIZE;
   });
-  TOPO_NODES = visible; TOPO_LINKS = links;
+  TOPO_NODES = visible; TOPO_LINKS = visLinks;
   topoComputeBoxes();
 }
 // 연결된 장비: 가장 위쪽 장비(클라우드 > 방화벽 > 라우터 > 연결이 많은 스위치)를 뿌리로 위에서
@@ -2328,14 +2464,15 @@ function topoRank(n){ return n.icon==='cloud'?0 : n.icon==='firewall'?1 : n.icon
 // failed 장비가 멈췄을 때 중심(그 묶음에서 가장 위쪽 장비: 방화벽·라우터·코어 순)과의 길이 끊기는 장비들.
 // 중심 장비 자신이 멈추면 남은 장비 중 가장 위쪽 장비를 중심으로 본다.
 function topoImpact(failed){
-  const adj = new Map(TOPO_NODES.map(n=>[n.id, []]));
-  TOPO_LINKS.forEach(l=>{ if(adj.has(l.a) && adj.has(l.b)){ adj.get(l.a).push(l.b); adj.get(l.b).push(l.a); } });
+  const G = TOPO_GRAPH;
+  const adj = new Map(G.nodes.map(n=>[n.id, []]));
+  G.links.forEach(l=>{ if(adj.has(l.a) && adj.has(l.b)){ adj.get(l.a).push(l.b); adj.get(l.b).push(l.a); } });
   const seen = new Set(), affected = new Set();
-  TOPO_NODES.forEach(start=>{
+  G.nodes.forEach(start=>{
     if(seen.has(start.id) || !adj.get(start.id).length) return;
     const comp = [start.id]; seen.add(start.id);
     for(let i = 0; i < comp.length; i++) adj.get(comp[i]).forEach(k=>{ if(!seen.has(k)){ seen.add(k); comp.push(k); } });
-    const alive = comp.filter(id => !failed.has(id)).map(topoNodeById);
+    const alive = comp.filter(id => !failed.has(id)).map(topoGraphNode);
     if(alive.length === comp.length || !alive.length) return;
     alive.sort((x,y)=> topoRank(x)-topoRank(y) || adj.get(y.id).length-adj.get(x.id).length || String(x.label).localeCompare(String(y.label)));
     const reach = new Set([alive[0].id]), q = [alive[0].id];
@@ -2347,11 +2484,11 @@ function topoImpact(failed){
 // 장비 묶음 아래의 단말·PC 수 합계(스위치별 요약 TOPO_PCS)
 function topoPcTotals(ids){
   const t = {endpoints:0, agents:0, crit:0, warn:0};
-  ids.forEach(id=>{ const n = topoNodeById(id), p = n && n.ref ? TOPO_PCS[n.ref] : null; if(p){ t.endpoints += p.endpoints||0; t.agents += p.agents||0; t.crit += p.crit||0; t.warn += p.warn||0; } });
+  ids.forEach(id=>{ const n = topoGraphNode(id), p = n && n.ref ? TOPO_PCS[n.ref] : null; if(p){ t.endpoints += p.endpoints||0; t.agents += p.agents||0; t.crit += p.crit||0; t.warn += p.warn||0; } });
   return t;
 }
 function topoCurrentFailure(){
-  const failed = new Set(TOPO_NODES.filter(topoIsDown).map(n=>n.id));
+  const failed = new Set(TOPO_GRAPH.nodes.filter(topoIsDown).map(n=>n.id));
   return {failed, affected: failed.size ? topoImpact(failed) : new Set()};
 }
 const TOPO_SOURCE_LABEL = {lldp:'장비가 알려준 연결 (LLDP/CDP)', mac:'MAC 표로 추정한 연결', custom:'직접 그린 연결'};
@@ -2415,6 +2552,7 @@ function topoApplyView(){
   const stage = document.querySelector('#view-topology .topo-stage');
   if(!stage || !topoView) return;
   stage.style.transform = `translate(${topoView.tx}px, ${topoView.ty}px) scale(${topoView.s})`;
+  stage.style.setProperty('--inv', stage.classList.contains('plan') ? (1 / topoView.s).toFixed(4) : 1);
   const pct = document.getElementById('topoZoomPct');
   if(pct) pct.textContent = Math.round(topoView.s * 100) + '%';
 }
@@ -2423,13 +2561,15 @@ function topoFit(){
   if(!wrap) return;
   const W = wrap.clientWidth, H = wrap.clientHeight;
   if(!W || !H) return;   // 화면이 아직 안 보임(크기 0) -- 보일 때 refreshTopologyView가 다시 맞춘다
-  if(!TOPO_NODES.length){ topoView = {s:1, tx:0, ty:0}; topoApplyView(); return; }
+  const plan = topoActivePlan();
+  if(!TOPO_NODES.length && !plan){ topoView = {s:1, tx:0, ty:0}; topoApplyView(); return; }
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+(n.cat==='net'?46:30)); });
+  if(plan){ x0 = 0; y0 = 0; x1 = plan.width; y1 = plan.height; }
+  else TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+(n.cat==='net'?46:30)); });
   if(TOPO_UNLINKED_Y != null) y0 = Math.min(y0, TOPO_UNLINKED_Y - 10);
   // 위쪽 44px은 오른쪽 위 확대/축소 버튼 자리로 비워 둔다.
   const TOP = 44, BOTTOM = 16, availH = Math.max(40, H - TOP - BOTTOM);
-  const s = Math.max(0.2, Math.min(1.2, (W-40)/(x1-x0), availH/(y1-y0)));
+  const s = Math.max(plan ? 0.03 : 0.2, Math.min(plan ? 3 : 1.2, (W-40)/(x1-x0), availH/(y1-y0)));
   topoView = {s, tx: (W - (x1-x0)*s)/2 - x0*s, ty: TOP + (availH - (y1-y0)*s)/2 - y0*s};
   topoAutoFit = true;
   topoApplyView();
@@ -2441,7 +2581,7 @@ const topoResizeObs = typeof ResizeObserver === 'function' ? new ResizeObserver(
 }) : null;
 function topoZoomAt(factor, cx, cy){
   if(!topoView) return;
-  const s = Math.max(0.2, Math.min(3, topoView.s * factor));
+  const s = Math.max(topoActivePlan() ? 0.03 : 0.2, Math.min(topoActivePlan() ? 8 : 3, topoView.s * factor));
   topoView = {s, tx: cx - (cx - topoView.tx) * s / topoView.s, ty: cy - (cy - topoView.ty) * s / topoView.s};
   topoAutoFit = false;
   topoApplyView();
@@ -2472,8 +2612,55 @@ function topoApplySearch(center){
     }
   }
 }
+function topoPlanTabsHtml(plan){
+  if(!TOPO_PLANS.length && CURRENT_ROLE_RANK < 1) return '';
+  const edit = CURRENT_ROLE_RANK >= 1;
+  let tools = '';
+  if(plan && edit && topoPlanRenaming){
+    tools = `<span class="topo-plan-tools">
+      <input id="topoPlanRenameInput" value="${escapeHtml(plan.name)}" maxlength="60" placeholder="도면 이름">
+      <select id="topoPlanRenameGroup" title="그룹"><option value="">그룹 없음</option>${topoGroupNames().map(g=>`<option${g===plan.group?' selected':''}>${escapeHtml(g)}</option>`).join('')}</select>
+      <button type="button" class="btn primary" id="topoPlanRenameSave">저장</button>
+      <button type="button" class="btn" id="topoPlanRenameCancel">취소</button>
+    </span>`;
+  } else if(plan && edit){
+    const pos = plan.positions || {};
+    const unplaced = TOPO_GRAPH.nodes.filter(n => !pos[n.id]).sort((a,b)=> String(a.label).localeCompare(String(b.label)));
+    const opt = n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.label)}${n.ip ? ' (' + escapeHtml(n.ip) + ')' : ''}</option>`;
+    const mine = unplaced.filter(n => plan.group && n.group === plan.group), rest = unplaced.filter(n => !(plan.group && n.group === plan.group));
+    const groupLeft = mine.length;
+    tools = `<span class="topo-plan-tools">
+      <select id="topoPlanPlaceSel" title="고른 장비를 지금 보이는 곳 가운데에 놓습니다"><option value="">장비 놓기… (${unplaced.length})</option>
+        ${mine.length ? `<optgroup label="${escapeHtml(plan.group)}">${mine.map(opt).join('')}</optgroup>` : ''}
+        ${rest.length ? `<optgroup label="${mine.length ? '다른 장비' : '장비'}">${rest.map(opt).join('')}</optgroup>` : ''}
+      </select>
+      ${groupLeft ? `<button type="button" class="btn" id="topoPlanPlaceGroupBtn">${escapeHtml(plan.group)} 장비 모두 놓기 (${groupLeft})</button>` : ''}
+      <button type="button" class="btn" id="topoPlanRenameBtn">이름·그룹 바꾸기</button>
+      <button type="button" class="btn" id="topoPlanDeleteBtn">도면 삭제</button>
+    </span>`;
+  }
+  return `<div class="topo-tabs">
+    <button type="button" class="topo-tab${plan ? '' : ' on'}" data-plan="" title="장비끼리 실제 연결을 자동으로 그린 그림">연결도</button>
+    ${TOPO_PLANS.map(p => `<button type="button" class="topo-tab${plan && plan.id === p.id ? ' on' : ''}" data-plan="${p.id}" title="${escapeHtml(p.group ? '그룹: ' + p.group : '도면')}">${escapeHtml(p.name)}</button>`).join('')}
+    ${edit ? `<button type="button" class="topo-tab add" id="topoPlanAddBtn" title="층·건물 도면 그림을 올려 그 위에 장비를 놓습니다">+ 도면 올리기</button>` : ''}
+    ${tools}
+  </div>`;
+}
+function topoPlanPanelHtml(){
+  const lab = 'display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-faint)';
+  return `<div class="card" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:10px;padding:12px 14px">
+    <label style="${lab}">도면 이름<input id="topoPlanName" maxlength="60" placeholder="예: 본사 3층" style="width:170px"></label>
+    <label style="${lab}">그룹 (그 그룹 장비를 자동으로 놓음)<select id="topoPlanGroup" style="width:auto"><option value="">없음</option>${topoGroupNames().map(g=>`<option>${escapeHtml(g)}</option>`).join('')}</select></label>
+    <label style="${lab}">도면 그림 파일<input type="file" id="topoPlanFile" accept="image/png,image/jpeg,image/webp" style="width:auto"></label>
+    <button type="button" class="btn primary" id="topoPlanUploadBtn">올리기</button>
+    <button type="button" class="btn" id="topoPlanCancelBtn">취소</button>
+    <span id="topoPlanMsg" style="font-size:13px"></span>
+    <div style="flex-basis:100%;font-size:12px;color:var(--text-faint)">PNG·JPG·WebP 그림을 올릴 수 있습니다. PDF·CAD(DWG) 도면은 그림 파일(PNG/JPG)로 저장하거나 화면을 캡처해서 올려 주세요. 큰 그림은 자동으로 줄여서 올립니다.</div>
+  </div>`;
+}
 function renderTopologySkeleton(){
   const el = $('#view-topology');
+  const plan = topoActivePlan();
   const searchFocused = document.activeElement && document.activeElement.id === 'topoSearch';
   const linksSvg = TOPO_LINKS.map(topoLinkSvg).join('');
   const nodesHtml = TOPO_NODES.map(n=>{
@@ -2481,7 +2668,7 @@ function renderTopologySkeleton(){
     const dot = n.custom ? '' : `<span class="node-status" style="background:${ent ? levelColor(ent.status) : 'var(--text-faint)'}"></span>`;
     return `
     <div class="topo-node${n.custom?' custom':''}${topoSelectedNodes.has(n.id)?' multi-sel':''}" data-node="${escapeHtml(n.id)}" draggable="false" style="left:${n.x}px;top:${n.y}px;--topo-icon-size:${n.size||TOPO_DEFAULT_ICON_SIZE}px">
-      <div class="node-box">${iconSvg(n.icon)}${dot}${CURRENT_ROLE_RANK>=1?`<button type="button" class="node-del" data-del-node="${escapeHtml(n.id)}" title="${n.custom?'삭제':'지도에서 숨기기 (장비 등록은 그대로 유지)'}">×</button>`:''}</div>
+      <div class="node-box">${iconSvg(n.icon)}${dot}${CURRENT_ROLE_RANK>=1?`<button type="button" class="node-del" data-del-node="${escapeHtml(n.id)}" title="${plan ? '이 도면에서 빼기 (장비 등록·연결도는 그대로)' : n.custom?'삭제':'지도에서 숨기기 (장비 등록은 그대로 유지)'}">×</button>`:''}</div>
       <span class="node-name">${escapeHtml(n.label)}</span>
       ${n.cat==='net' ? `<span class="node-pcs" data-pcs="${escapeHtml(n.id)}"></span>` : ''}
     </div>`;
@@ -2489,7 +2676,7 @@ function renderTopologySkeleton(){
   const boxesHtml = TOPO_BOXES.map(b=>`<div class="topo-group" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><span>${escapeHtml(b.label)}</span></div>`).join('')
     + (TOPO_UNLINKED_Y != null ? `<div class="topo-unlinked-title" style="left:20px;top:${TOPO_UNLINKED_Y}px">연결을 찾지 못한 장비${CURRENT_ROLE_RANK>=1?' — "연결선 그리기"로 직접 이을 수 있습니다':''}</div>` : '');
   const nLldp = TOPO_LINKS.filter(l=>l.source==='lldp').length, nMac = TOPO_LINKS.filter(l=>l.source==='mac').length;
-  const hint = (NETS.length >= 2 && !nLldp)
+  const hint = (!plan && NETS.length >= 2 && !nLldp)
     ? `<div class="topo-hint">${nMac ? '장비가 직접 알려준 연결(LLDP/CDP)이 없어 <b>MAC 표로 추정한 연결(점선)</b>만 보입니다.' : '스위치 사이의 연결을 아직 찾지 못했습니다.'} 스위치에서 LLDP를 켜면 5분 안에 정확한 연결(실선)로 바뀝니다. 예: Cisco는 설정 모드에서 <span class="mono">lldp run</span>.</div>` : '';
   const topoModeMsg = CURRENT_ROLE_RANK < 1 ? '' : topoLinkMode ? '연결선 그리기 모드: 노드 두 개를 순서대로 클릭해 연결하고, 선을 클릭하면 삭제(자동으로 찾은 선은 숨김)됩니다' : topoSelectedNodes.size > 1 ? `${topoSelectedNodes.size}개 선택됨 — 지도 안에서 Shift+휠을 돌리면 고른 아이콘 크기가 같이 바뀝니다` : '';
   const editHelp = '빈 곳을 끌면 지도가 움직이고, Ctrl+휠(또는 −/+ 버튼)로 확대/축소합니다. 아이콘은 끌어서 옮기고, Shift를 누른 채 빈 곳을 끌면 여러 개를 고릅니다. 아이콘 위에서 Shift+휠을 돌리면 그 아이콘 크기가 바뀝니다.';
@@ -2512,8 +2699,8 @@ function renderTopologySkeleton(){
             <button type="button" class="btn" id="topoSizeAllUpBtn" style="white-space:nowrap;padding:6px 10px" title="전체 아이콘 확대">전체 +</button>
           </span>
           ${topoSelectedNodes.size > 0 ? `<button type="button" class="btn" id="topoSelClearBtn" style="white-space:nowrap">선택 해제 (${topoSelectedNodes.size})</button>` : ''}
-          <button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap" title="직접 옮긴 위치를 지우고 연결 관계대로 다시 배치">자동 배치</button>
-          ${loadTopoHiddenNodes().length ? `<button type="button" class="btn" id="topoShowHiddenBtn" style="white-space:nowrap">숨긴 장비 ${loadTopoHiddenNodes().length}개 표시</button>` : ''}
+          ${plan ? '' : `<button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap" title="직접 옮긴 위치를 지우고 연결 관계대로 다시 배치">자동 배치</button>`}
+          ${!plan && loadTopoHiddenNodes().length ? `<button type="button" class="btn" id="topoShowHiddenBtn" style="white-space:nowrap">숨긴 장비 ${loadTopoHiddenNodes().length}개 표시</button>` : ''}
         </div>` : ''}
       </div>
       ${hint}
@@ -2530,6 +2717,8 @@ function renderTopologySkeleton(){
         <button type="button" class="btn primary" id="topoAddIconConfirm">추가</button>
         <button type="button" class="btn" id="topoAddIconCancel">취소</button>
       </div>` : ''}
+      ${topoPlanTabsHtml(plan)}
+      ${topoPlanPanelOpen && CURRENT_ROLE_RANK >= 1 ? topoPlanPanelHtml() : ''}
       <div class="topo-impact-bar" id="topoImpactBar" style="display:none"></div>
       <div class="topo-wrap">
         <div class="topo-zoom">
@@ -2538,8 +2727,10 @@ function renderTopologySkeleton(){
           <button type="button" class="btn" id="topoZoomInBtn" title="확대 (Ctrl+휠)" style="padding:5px 11px">+</button>
           <button type="button" class="btn" id="topoFitBtn" title="모든 장비가 한 화면에 보이게" style="padding:5px 10px">화면 맞춤</button>
         </div>
+        ${plan && !TOPO_NODES.length ? `<div class="topo-plan-empty">${CURRENT_ROLE_RANK >= 1 ? '아직 놓은 장비가 없습니다. 위의 "장비 놓기"에서 고르면 화면 가운데에 놓이고, 끌어서 자리를 옮길 수 있습니다.' : '이 도면에는 아직 놓은 장비가 없습니다.'}</div>` : ''}
         <div class="topo-canvas${topoLinkMode?' link-mode':''}">
-          <div class="topo-stage">
+          <div class="topo-stage${plan ? ' plan' : ''}">
+            ${plan ? `<img class="topo-plan-img" src="/api/topology/plans/${plan.id}/image?v=${plan.imageAt}" width="${plan.width}" height="${plan.height}" draggable="false" alt="">` : ''}
             ${boxesHtml}
             <svg class="links">${linksSvg}</svg>
             ${nodesHtml}
@@ -2670,6 +2861,14 @@ function renderTopologySkeleton(){
       const node = btn.closest('.topo-node');
       if(node && node.dataset.dragged === '1'){ node.dataset.dragged = ''; return; }
       const id = btn.dataset.delNode;
+      const plan = topoActivePlan();
+      if(plan){
+        plan.positions = Object.assign({}, plan.positions || {});
+        delete plan.positions[id];
+        queueTopoPlanSave(plan);
+        rebuildTopology(); renderTopologySkeleton(); refreshTopology();
+        return;
+      }
       const n = topoNodeById(id);
       if(n && n.custom){
         // 직접 추가한 아이콘: 지도에만 있던 것이라 ×는 아예 지운다(이 아이콘에 그린 선도 같이).
@@ -2706,6 +2905,35 @@ function renderTopologySkeleton(){
   });
   const on = (id, fn) => { const b = $('#'+id); if(b) b.addEventListener('click', fn); };
   const redraw = () => { rebuildTopology(); renderTopologySkeleton(); refreshTopology(); };
+  // 도면 탭·도구
+  $$('[data-plan]', el).forEach(b => b.addEventListener('click', ()=> selectTopoPlan(b.dataset.plan ? parseInt(b.dataset.plan, 10) : null)));
+  on('topoPlanAddBtn', ()=>{ topoPlanPanelOpen = !topoPlanPanelOpen; renderTopologySkeleton(); refreshTopology(); });
+  on('topoPlanCancelBtn', ()=>{ topoPlanPanelOpen = false; renderTopologySkeleton(); refreshTopology(); });
+  on('topoPlanUploadBtn', topoUploadPlan);
+  const placeSel = $('#topoPlanPlaceSel');
+  if(placeSel) placeSel.addEventListener('change', ()=>{ if(placeSel.value) topoPlacePlanNodes([placeSel.value], true); });
+  on('topoPlanPlaceGroupBtn', ()=>{
+    const p = topoActivePlan();
+    if(p) topoPlacePlanNodes(TOPO_GRAPH.nodes.filter(n => n.group === p.group && !(p.positions||{})[n.id]).map(n => n.id), false);
+  });
+  on('topoPlanRenameBtn', ()=>{ topoPlanRenaming = true; renderTopologySkeleton(); refreshTopology(); const i = $('#topoPlanRenameInput'); if(i){ i.focus(); i.select(); } });
+  on('topoPlanRenameCancel', ()=>{ topoPlanRenaming = false; renderTopologySkeleton(); refreshTopology(); });
+  const doRename = async ()=>{
+    const p = topoActivePlan(), name = (($('#topoPlanRenameInput')||{}).value || '').trim();
+    if(!p || !name) return;
+    const r = await apiFetch(`/api/topology/plans/${p.id}`, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name, group: ($('#topoPlanRenameGroup')||{}).value || ''})});
+    if(r.ok){ topoPlanRenaming = false; await loadTopoPlans(); redraw(); }
+  };
+  on('topoPlanRenameSave', doRename);
+  const ri = $('#topoPlanRenameInput');
+  if(ri) ri.addEventListener('keydown', e=>{ if(e.key === 'Enter') doRename(); if(e.key === 'Escape'){ topoPlanRenaming = false; redraw(); } });
+  on('topoPlanDeleteBtn', async ()=>{
+    const p = topoActivePlan();
+    if(!p) return;
+    if(!await showConfirm(`"${p.name}" 도면을 지울까요?\n\n도면 그림과 그 위에 놓은 장비 위치가 지워집니다. 장비 등록과 연결도는 그대로입니다.`, {title:'도면 삭제', okText:'삭제'})) return;
+    const r = await apiFetch(`/api/topology/plans/${p.id}`, {method:'DELETE'});
+    if(r.ok){ await loadTopoPlans(); selectTopoPlan(null); }
+  });
   on('topoResetLayoutBtn', ()=>{ saveTopoLayout({}); topoView = null; redraw(); });
   on('topoShowHiddenBtn', ()=>{ saveTopoHiddenNodes([]); redraw(); });
   on('topoLinkModeBtn', ()=>{ topoLinkMode = !topoLinkMode; topoLinkFrom = null; renderTopologySkeleton(); refreshTopology(); });
@@ -2714,11 +2942,12 @@ function renderTopologySkeleton(){
   on('topoAddIconConfirm', ()=>{
     const icon = $('#topoAddIconType').value;
     const label = ($('#topoAddIconLabel').value||'').trim() || ICON_LABELS[icon] || '아이콘';
-    const list = loadTopoCustomNodes();
-    list.push({id:'custom-'+Date.now(), label, icon, x:0, y:0});
+    const list = loadTopoCustomNodes(), cid = 'custom-'+Date.now();
+    list.push({id:cid, label, icon, x:0, y:0});
     saveTopoCustomNodes(list);
     topoAddPanelOpen = false;
     redraw();
+    if(topoActivePlan()) topoPlacePlanNodes([cid], true);
   });
   on('topoSizeAllDownBtn', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), -4));
   on('topoSizeAllUpBtn', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), 4));
@@ -2794,6 +3023,21 @@ function startTopoDrag(e, node){
     topoDragging = false;
     if(!moved) return;
     node.dataset.dragged = '1';
+    const plan = topoActivePlan();
+    if(plan){
+      plan.positions = Object.assign({}, plan.positions || {});
+      group.forEach(id=>{
+        const n = topoNodeById(id);
+        if(!n) return;
+        n.x = Math.max(0, Math.min(plan.width, n.x)); n.y = Math.max(0, Math.min(plan.height, n.y));
+        plan.positions[id] = {x: Math.round(n.x), y: Math.round(n.y)};
+        const elx = document.querySelector(`.topo-node[data-node="${id}"]`);
+        if(elx){ elx.style.left = n.x+'px'; elx.style.top = n.y+'px'; }
+        topoMoveLinkEnds(id);
+      });
+      queueTopoPlanSave(plan);
+      return;
+    }
     const layout = loadTopoLayout();
     group.forEach(id=>{ const n = topoNodeById(id); if(n){ n.placed = true; layout[id] = {x: Math.round(n.x), y: Math.round(n.y)}; } });
     saveTopoLayout(layout);
@@ -3145,7 +3389,7 @@ function refreshTopology(){
   const bar = $('#topoImpactBar');
   if(bar){
     if(cur.failed.size){
-      const names = ids => ids.map(id => escapeHtml((topoNodeById(id)||{}).label || id));
+      const names = ids => ids.map(id => escapeHtml((topoGraphNode(id)||{}).label || id));
       const aff = [...cur.affected], t = topoPcTotals([...cur.failed, ...aff]);
       bar.innerHTML = `<b>응답 없음:</b> ${names([...cur.failed]).join(', ')}`
         + (aff.length ? ` → <b>함께 끊긴 것으로 보이는 장비 ${aff.length}대:</b> ${names(aff.slice(0, 5)).join(', ')}${aff.length > 5 ? ` 외 ${aff.length-5}대` : ''}` : ' → 다른 장비로 가는 길은 영향 없음')
@@ -3173,7 +3417,11 @@ function refreshTopologyView(){
   // 노드·연결이 바뀌었을 때만 다시 그린다(포트 이름·확인 여부·오래됨 표시도 포함).
   const nodeSig = TOPO_NODES.map(n=>`${n.id}@${Math.round(n.x)},${Math.round(n.y)}:${n.label}:${n.group}`).join(',');
   const linkSig = TOPO_LINKS.map(l=>`${l.a}>${l.b}:${l.source}:${l.aPort}:${l.bPort}:${l.confirmed?1:0}:${l.stale?1:0}`).join(',');
-  const sig = nodeSig + '|' + linkSig;
+  const plan = topoActivePlan();
+  const sig = nodeSig + '|' + linkSig + '|' + (plan ? `${plan.id}:${plan.imageAt}:${plan.name}` : '-') + '|' + TOPO_PLANS.map(p=>p.id+':'+p.name).join(',');
+  if(Date.now() - topoPlansAt > 60000){
+    loadTopoPlans().then(()=>{ if(document.querySelector('#view-topology.active') && !topoDragging){ rebuildTopology(); refreshTopologyView(); } });
+  }
   if(sig !== lastTopoSignature && !topoDragging){
     renderTopologySkeleton();
     lastTopoSignature = sig;
@@ -10352,6 +10600,7 @@ setInterval(tickClock, 1000);
   await ensureAuthed();
   await loadGlobalThresholds();
   await hydrateTopoLayoutFromServer();
+  await loadTopoPlans();
   await syncState();
   refreshBadges();
   // Kakao OAuth consent happens as a full-page redirect away to Kakao and

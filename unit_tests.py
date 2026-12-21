@@ -5988,6 +5988,86 @@ def test_topology_state_api():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_topology_plans_api():
+    """토플로지 도면(2026-12-21): 도면 그림 올리기·위치 저장·이름 바꾸기·삭제 -- 권한, 그림 형식 검사, 위치 범위."""
+    import io, struct, zlib
+    test_dir = tempfile.mkdtemp(prefix='infrasight_topo_plan_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'plan.db')
+
+    def png(w, h):
+        ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
+        raw = b''.join(b'\x00' + b'\xff' * (w * 3) for _ in range(h))
+        chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+        return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+
+    def up(c, data, name='3F', group='', fname='a.png'):
+        return c.post('/api/topology/plans', data={'file': (io.BytesIO(data), fname), 'name': name, 'group': group},
+                      headers={'X-CSRF-Token': 'unittest-csrf'}, content_type='multipart/form-data')
+    try:
+        storage.init_db()
+        storage.create_user('ut_plan_viewer', 'Unittest-Pass-123!', 'VIEWER')
+        storage.create_user('ut_plan_oper', 'Unittest-Pass-123!', 'OPERATOR')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        check('TP-P1 login required', server.app.test_client().get('/api/topology/plans').status_code == 401)
+        v = _zt_client('ut_plan_viewer', 'VIEWER', '192.168.30.36')
+        o = _zt_client('ut_plan_oper', 'OPERATOR', '192.168.30.36')
+        check('TP-P2 no plans yet', v.get('/api/topology/plans').get_json() == {'plans': []})
+        check('TP-P3 VIEWER cannot upload', up(v, png(40, 30)).status_code == 403)
+        r = up(o, png(40, 30), name='  본사   3층  ', group='본사 3층')
+        j = r.get_json() or {}
+        plan = j.get('plan') or {}
+        check('TP-P4 OPERATOR uploads a PNG; size read from the file, name tidied',
+              r.status_code == 200 and (plan.get('width'), plan.get('height'), plan.get('mime'), plan.get('name'), plan.get('group')) == (40, 30, 'image/png', '본사 3층', '본사 3층'), j)
+        pid = plan.get('id')
+        img = v.get(f'/api/topology/plans/{pid}/image')
+        check('TP-P5 VIEWER gets the image with the stored type and nosniff',
+              img.status_code == 200 and img.mimetype == 'image/png' and img.headers.get('X-Content-Type-Options') == 'nosniff' and img.data[:4] == b'\x89PNG',
+              (img.status_code, img.mimetype))
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' + b' ' * 40
+        bad = [up(o, svg, fname='x.png'), up(o, b'%PDF-1.7' + b'0' * 100, fname='x.pdf'), up(o, b'GIF89a' + b'0' * 100, fname='x.gif'), up(o, png(8, 8))]
+        check('TP-P6 SVG / PDF / GIF / tiny images refused (type checked from the bytes, not the name)',
+              [b.status_code for b in bad] == [400, 400, 400, 400], [b.status_code for b in bad])
+        check('TP-P7 file over 1.9MB refused', up(o, png(40, 30) + b'0' * 1_900_000).status_code in (400, 413))
+        jpeg = (b'\xff\xd8\xff\xe0' + struct.pack('>H', 16) + b'JFIF\x00' + b'\x00' * 9
+                + b'\xff\xc0' + struct.pack('>HBHHB', 11, 8, 600, 800, 1) + b'\x01\x11\x00' + b'\x00' * 20)
+        r = up(o, jpeg, name='2F', fname='b.jpg')
+        p2 = (r.get_json() or {}).get('plan') or {}
+        check('TP-P8 JPEG size read from the SOF header (800 x 600)', (p2.get('width'), p2.get('height'), p2.get('mime')) == (800, 600, 'image/jpeg'), r.get_json())
+        webp = b'RIFF' + struct.pack('<I', 30) + b'WEBPVP8X' + struct.pack('<I', 10) + b'\x00' * 4 + (1199).to_bytes(3, 'little') + (899).to_bytes(3, 'little') + b'\x00' * 8
+        r = up(o, webp, name='1F', fname='c.webp')
+        p3 = (r.get_json() or {}).get('plan') or {}
+        check('TP-P9 WebP size read (1200 x 900)', (p3.get('width'), p3.get('height'), p3.get('mime')) == (1200, 900, 'image/webp'), r.get_json())
+        body = {'positions': {'sw1': {'x': 10, 'y': 5}, 'sw2': {'x': 999, 'y': -4}, 'bad': {'x': 'a', 'y': 1}, '': {'x': 1, 'y': 1}, 'x' * 300: {'x': 1, 'y': 1}}}
+        check('TP-P10 VIEWER cannot move devices on a plan', v.put(f'/api/topology/plans/{pid}', json=body, headers=hdr).status_code == 403)
+        r = o.put(f'/api/topology/plans/{pid}', json=body, headers=hdr)
+        pos = ((r.get_json() or {}).get('plan') or {}).get('positions')
+        check('TP-P11 positions kept inside the image, broken ids dropped',
+              r.status_code == 200 and pos == {'sw1': {'x': 10, 'y': 5}, 'sw2': {'x': 40, 'y': 0}}, pos)
+        r = o.put(f'/api/topology/plans/{pid}', json={'positions': {f'n{i}': {'x': 0, 'y': 0} for i in range(2001)}}, headers=hdr)
+        check('TP-P12 too many positions rejected', r.status_code == 400)
+        check('TP-P13 empty name rejected', o.put(f'/api/topology/plans/{pid}', json={'name': '   '}, headers=hdr).status_code == 400)
+        r = o.put(f'/api/topology/plans/{pid}', json={'name': '본사 3층 (신관)'}, headers=hdr)
+        lst = v.get('/api/topology/plans').get_json()['plans']
+        check('TP-P14 rename keeps positions; list has no image bytes',
+              r.status_code == 200 and lst[0]['name'] == '본사 3층 (신관)' and lst[0]['positions'].get('sw1') == {'x': 10, 'y': 5}
+              and 'image' not in lst[0] and len(lst) == 3, lst)
+        acts = [a for (a,) in storage.get_db().execute("SELECT action FROM audit_log WHERE action LIKE 'TOPO_PLAN%' ORDER BY id").fetchall()]
+        check('TP-P15 upload and rename recorded in the audit log (moves are not)',
+              acts == ['TOPO_PLAN_ADD', 'TOPO_PLAN_ADD', 'TOPO_PLAN_ADD', 'TOPO_PLAN_RENAME'], acts)
+        check('TP-P16 VIEWER cannot delete', v.delete(f'/api/topology/plans/{pid}', headers=hdr).status_code == 403)
+        r = o.delete(f'/api/topology/plans/{pid}', headers=hdr)
+        check('TP-P17 OPERATOR deletes; image then 404',
+              r.status_code == 200 and v.get(f'/api/topology/plans/{pid}/image').status_code == 404
+              and o.delete(f'/api/topology/plans/{pid}', headers=hdr).status_code == 404)
+        for i in range(server.TOPO_PLAN_MAX - 2):
+            storage.topo_plan_add(f'p{i}', '', 'image/png', b'x', 20, 20)
+        check('TP-P18 plan count limited', up(o, png(40, 30)).status_code == 400)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def test_topology_switch_pcs():
     """토플로지 2단계(2026-12-21): 스위치마다 그 아래 단말 수와 PC 에이전트 보안 요약을 세는지(가짜 자료)."""
     from collector import topology
@@ -6046,7 +6126,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
-        test_topology_state_api, test_topology_switch_pcs,
+        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
