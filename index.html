@@ -6509,7 +6509,7 @@ function renderNetSecSkeleton(){
     <div class="card">
       <div class="card-head"><div><h3>요약</h3><span class="sub">스위치 MAC 표(5분마다 SNMP 수집)에 처음 보이는 기기를 기록합니다. 허용하지 않은 기기가 새로 연결되면 이벤트/장애("SECURITY")에 기록되고 알림이 나갑니다.</span></div>
         <button type="button" class="btn" id="netsec-refresh-btn" style="margin-left:auto">새로고침</button></div>
-      <div id="netsec-kpis" style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px"></div>
+      <div id="netsec-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
       <div id="netsec-learn" style="margin-top:10px;font-size:13px"></div>
     </div>
     <div class="card">
@@ -6559,8 +6559,9 @@ async function renderNetSec(force){
   NETSEC_SNMP = r3.ok ? await r3.json() : null;
   const c = NETSEC.counts || {}, sc = (NETSEC_SNMP && NETSEC_SNMP.counts) || {};
   netSecNavCount = (c.new||0) + (c.quarantined||0); refreshNetSecNav();
-  const kpi = (label, val, color) => `<div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2)">
-      <div style="font-size:13px;color:var(--text-dim)">${label}</div><div style="font-size:24px;font-weight:700;color:${color}">${val||0}</div></div>`;
+  // PC 보안 현황 요약과 같은 크기 (한 줄짜리 작은 칸)
+  const kpi = (label, val, color) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2)">
+      <span style="font-size:13px;color:var(--text-dim);white-space:nowrap">${label}</span><b style="font-size:16px;color:${color}">${val||0}</b></div>`;
   $('#netsec-kpis').innerHTML = kpi('미등록 기기', c.new, 'var(--warn)') + kpi('격리 중', c.quarantined, 'var(--crit)') +
     kpi('허용된 기기', c.approved, 'var(--good)') + kpi('SNMP 위험 장비', sc.crit, 'var(--crit)') + kpi('SNMP 주의 장비', sc.warn, 'var(--warn)');
   const st = NETSEC.settings || {};
