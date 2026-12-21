@@ -3482,6 +3482,17 @@ def test_agent_check_ui_rows():
     check('CU5 result text uses tabs and CRLF for the Windows text box',
           ui.rows_text(rows[:2]) == '[정보]\t이 PC\t10.0.0.5   (게이트웨이 10.0.0.1)\r\n[주의]\t연결\t무선 Office  신호 30%')
     check('CU6 empty result does not crash', ui.check_rows(None)[0][1] == '이 PC')
+    # 카드형 화면 (알약처럼 보기 좋게, 2026-12-21): 큰 상태 판 문구와 점검 단계 카드
+    (t1, t2, lv), _, _ = ui.hero_texts({'done': True, 'rows': ui.check_rows(good), 'sent': 'x'})
+    check('CU7 all normal -> "네트워크·PC 상태 정상" in green', (t1 + t2, lv) == ('네트워크·PC 상태 정상', 'ok'), (t1, t2, lv))
+    (t1, t2, lv), sub, _ = ui.hero_texts({'done': True, 'rows': rows, 'sent': 'x'})
+    check('CU8 problems win over checks: "문제가 있는 항목 3개" in red, checks mentioned',
+          (t1 + t2, lv) == ('문제가 있는 항목 3개', 'bad') and '5개' in sub, (t1, t2, lv, sub))
+    (t1, t2, lv), _, _ = ui.hero_texts({'done': True, 'rows': [], 'text': '오류: x'})
+    check('CU9 check crashed -> says it could not check', lv == 'bad' and '하지 못했' in t2, (t1, t2))
+    steps = ui.step_rows(50)
+    check('CU10 step cards: done / checking now / waiting follow progress',
+          [s_[0] for s_ in steps] == ['ok', 'ok', 'ok', 'info', 'wait', 'wait', 'wait'] and steps[3][1] == 'DNS(이름 찾기)', steps)
 
 
 def test_pc_install_code():

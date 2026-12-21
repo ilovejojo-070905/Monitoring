@@ -2473,7 +2473,7 @@ def main():
                 except Exception as e:
                     sent = f'점검을 마쳤지만 결과를 서버로 보내지 못했습니다: {e}'
                 return chk, sent
-            if agent_check_ui.run(_work):
+            if agent_check_ui.run(_work, AGENT_VERSION):
                 return
         if AGENT_MODE != 'pc' or not existing_cfg.get('token'):
             print('[agent] PC 에이전트가 설치·등록된 PC에서만 점검할 수 있습니다.')
