@@ -1,0 +1,186 @@
+"""토플로지 1단계(2026-12-21): 토플로지 맵에 그릴 "실제 연결"을 찾는다.
+
+예전 지도는 모든 장비를 InfraSight 아이콘 하나에 이은 별 모양이었다(감시 관계일
+뿐 케이블 연결이 아님). 여기서는 이미 모으고 있는 자료만으로 연결을 찾는다 --
+장비에 새로 묻거나 설정을 바꾸는 일은 없다.
+
+1. LLDP/CDP (collector/lldp.py가 5분마다 저장한 device_links): 장비가 직접
+   알려준 연결이라 가장 정확하다.
+2. MAC 표로 추정: 스위치는 자기 포트 MAC으로 이웃에게만 가는 제어 프레임(CDP,
+   LLDP, STP 등)을 보낸다. 그래서 스위치 A의 포트 p에 스위치 B의 MAC(B가 알려준
+   자기 MAC, 또는 ARP로 본 B 관리 IP의 MAC과 앞 5바이트가 같은 MAC)이 보이면
+   "A의 p 포트는 B 쪽으로 이어진다"고 본다. 같은 MAC이 여러 스위치에 보이면
+   그 MAC이 보인 포트에 MAC 수가 가장 적은 쪽(가장 가까운 쪽)을 고른다.
+   양쪽 다 서로를 봤으면 confirmed(양쪽 확인).
+3. 서버·DB·설비 장비: 장비 IP의 MAC(ARP)이 MAC 4개 이하인 스위치 포트(스위치끼리
+   잇는 포트가 아닌 곳)에 보이면 그 스위치에 연결된 것으로 본다. 여러 대가 물린
+   포트(미등록 스위치·허브 너머)면 확실하지 않아 잇지 않는다.
+
+결과는 60초 동안 재사용한다(/api/state가 몇 초마다 불리므로).
+"""
+import threading
+import time
+
+CACHE_SEC = 60
+STALE_MS = 24 * 3600 * 1000      # 하루 넘게 다시 확인되지 않은 연결은 흐리게
+ENDPOINT_MAX_MACS = 4            # 서버를 스위치에 바로 이을 때 그 포트에 보이는 MAC 수 상한
+
+_lock = threading.Lock()
+_cache = {'at': 0.0, 'links': []}
+
+
+def _norm_mac(m):
+    s = str(m or '').strip().lower().replace('-', ':')
+    return s if len(s) == 17 and s.count(':') == 5 else None
+
+
+def _block(mac):
+    """앞 5바이트(40비트). 한 장비의 포트 MAC들은 보통 이 범위 안에서 이어진 번호다."""
+    return mac[:14] if mac else None
+
+
+def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=None):
+    """자료만 받아 연결 목록을 만든다(시험하기 쉽게 DB를 직접 읽지 않음).
+
+    반환: [{a, b, aPort, bPort, source: 'lldp'|'mac', confirmed, endpoint, lastSeen, stale}]
+    a/b는 장비 id, aPort는 a 쪽 포트 이름(모르면 '')."""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    dev = {d['id']: d for d in devices}
+    net_ids = {d['id'] for d in devices if d.get('category') == 'net'}
+
+    # 장비 IP -> MAC (ARP, 가장 최근 것)
+    ip_mac = {}
+    for r in sorted(arp_rows, key=lambda r: r.get('last_seen') or 0):
+        m = _norm_mac(r.get('mac'))
+        if m and r.get('ip'):
+            ip_mac[r['ip']] = m
+
+    def own_macs(did):
+        out = set()
+        ident = identities.get(did) or {}
+        m = _norm_mac(ident.get('chassis_mac'))
+        if m:
+            out.add(m)
+        ip = (dev.get(did) or {}).get('ip')
+        if ip and ip in ip_mac:
+            out.add(ip_mac[ip])
+        return out
+
+    # 스위치 MAC 범위 -> 장비 (두 장비가 같은 범위를 가지면 헷갈리므로 둘 다 쓰지 않음)
+    block_owner = {}
+    for did in net_ids:
+        for m in own_macs(did):
+            b = _block(m)
+            if b in block_owner and block_owner[b] != did:
+                block_owner[b] = None
+            else:
+                block_owner.setdefault(b, did)
+
+    # 포트별 MAC 수
+    port_count = {}
+    rows = []
+    for r in mac_rows:
+        m = _norm_mac(r.get('mac'))
+        if not m or r.get('device_id') not in net_ids:
+            continue
+        key = (r['device_id'], str(r.get('if_name') or ''))
+        port_count[key] = port_count.get(key, 0) + 1
+        rows.append((r['device_id'], key[1], m, r.get('last_seen') or 0))
+
+    # 1) MAC 표로 스위치끼리 연결 추정
+    by_mac = {}
+    for a, port, m, seen in rows:
+        owner = block_owner.get(_block(m))
+        if owner and owner != a:
+            by_mac.setdefault(m, []).append((port_count[(a, port)], -seen, a, port, owner, seen))
+    seen_from = {}   # (a, b) -> {port: [가장 가까운 횟수], lastSeen}
+    for m, cands in by_mac.items():
+        cands.sort()
+        _, _, a, port, owner, seen = cands[0]
+        ev = seen_from.setdefault((a, owner), {'ports': {}, 'lastSeen': 0})
+        ev['ports'][port] = ev['ports'].get(port, 0) + 1
+        ev['lastSeen'] = max(ev['lastSeen'], seen)
+
+    def best_port(ev):
+        return max(ev['ports'].items(), key=lambda kv: (kv[1], -port_count.get(kv[0], 0)))[0] if ev else ''
+
+    links = {}
+    for (a, b), ev in seen_from.items():
+        pair = tuple(sorted((a, b)))
+        if pair in links:
+            continue
+        rev = seen_from.get((b, a))
+        x, y = pair
+        ex, ey = (ev, rev) if a == x else (rev, ev)
+        last = max(ev['lastSeen'], rev['lastSeen'] if rev else 0)
+        links[pair] = {'a': x, 'b': y, 'aPort': best_port(ex), 'bPort': best_port(ey), 'source': 'mac',
+                       'confirmed': rev is not None, 'endpoint': False, 'lastSeen': last}
+
+    # 2) LLDP/CDP -- 같은 두 장비면 MAC 추정보다 우선
+    lldp_seen = {}
+    for r in lldp_rows:
+        a, b = r.get('from_device_id'), r.get('to_device_id')
+        if a not in dev or b not in dev or a == b:
+            continue
+        lldp_seen[(a, b)] = r
+    for (a, b) in lldp_seen:
+        x, y = pair = tuple(sorted((a, b)))
+        if (links.get(pair) or {}).get('source') == 'lldp':
+            continue
+        xy, yx = lldp_seen.get((x, y)) or {}, lldp_seen.get((y, x)) or {}
+        # 각 장비 쪽 포트: 그 장비가 직접 알려준 값(local_port)이 먼저, 없으면 상대가 본 값(remote_port)
+        x_port = xy.get('local_port') or yx.get('remote_port') or ''
+        y_port = yx.get('local_port') or xy.get('remote_port') or ''
+        links[pair] = {'a': x, 'b': y, 'aPort': x_port, 'bPort': y_port, 'source': 'lldp',
+                       'confirmed': bool(xy) and bool(yx), 'endpoint': False,
+                       'lastSeen': max(xy.get('discovered_at') or 0, yx.get('discovered_at') or 0)}
+
+    # 스위치끼리 잇는 포트(여기 보이는 MAC은 그 너머 장비라 서버 연결 판단에서 뺀다)
+    trunk = set()
+    for l in links.values():
+        if l['aPort']:
+            trunk.add((l['a'], l['aPort']))
+        if l['bPort']:
+            trunk.add((l['b'], l['bPort']))
+
+    # 3) 서버·DB·설비 장비를 스위치에
+    for did, d in dev.items():
+        if did in net_ids:
+            continue
+        macs = own_macs(did)
+        if not macs:
+            continue
+        cands = [(port_count[(a, port)], -seen, a, port, seen) for a, port, m, seen in rows
+                 if m in macs and (a, port) not in trunk and port_count[(a, port)] <= ENDPOINT_MAX_MACS]
+        if not cands:
+            continue
+        cands.sort()
+        _, _, a, port, seen = cands[0]
+        pair = tuple(sorted((a, did)))
+        if pair in links:
+            continue
+        links[pair] = {'a': a, 'b': did, 'aPort': port, 'bPort': '', 'source': 'mac',
+                       'confirmed': False, 'endpoint': True, 'lastSeen': seen}
+
+    out = []
+    for l in links.values():
+        l['stale'] = bool(l['lastSeen']) and now_ms - l['lastSeen'] > STALE_MS
+        out.append(l)
+    out.sort(key=lambda l: (l['a'], l['b']))
+    return out
+
+
+def discovered_links(force=False):
+    now = time.time()
+    with _lock:
+        if not force and now - _cache['at'] < CACHE_SEC:
+            return _cache['links']
+    import storage
+    try:
+        devices, macs, arps, lldp_rows, identities = storage.load_topology_sources()
+        links = compute_links(devices, macs, arps, lldp_rows, identities)
+    except Exception:
+        return _cache['links']
+    with _lock:
+        _cache.update(at=now, links=links)
+    return links

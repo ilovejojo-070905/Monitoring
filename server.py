@@ -44,6 +44,7 @@ from collector.snmp_collector import SNMP_AVAILABLE
 from collector import snmp_collector
 from collector import snmp_profiles
 from collector import pc_locator
+from collector import topology
 from collector import pc_agents
 from collector import agent_tls
 from collector import pc_security
@@ -1554,6 +1555,8 @@ def api_state():
     # first thing that actually reads it back out, for the topology map to
     # draw those auto-discovered links alongside the manually-drawn ones.
     out['deviceLinks'] = storage.load_device_links()
+    # 토플로지 1단계(2026-12-21): 지도에 그릴 실제 연결(LLDP/CDP + MAC 표 추정).
+    out['topoLinks'] = topology.discovered_links()
     return jsonify(out)
 
 
@@ -3609,7 +3612,7 @@ def api_topology_links():
     # Phase 7 groundwork (directive section 31): LLDP-discovered links,
     # exposed for a future topology upgrade. The rendered map still uses the
     # existing hub-and-spoke layout untouched.
-    return jsonify({'links': storage.load_device_links()})
+    return jsonify({'links': storage.load_device_links(), 'discovered': topology.discovered_links()})
 
 
 @app.get('/api/topology/layout')
@@ -3641,6 +3644,66 @@ def api_set_topology_layout():
             continue
         cleaned[node_id] = {'x': x, 'y': y}
     storage.set_topology_layout(cleaned)
+    return jsonify({'ok': True})
+
+
+TOPO_ICONS = {'router', 'switch', 'server', 'db', 'firewall', 'cloud', 'monitor', 'ups', 'alert', 'question'}
+
+
+def _clean_topo_id(v, limit=200):
+    return v if isinstance(v, str) and 0 < len(v) <= limit else None
+
+
+@app.get('/api/topology/state')
+@require_role('VIEWER')
+def api_get_topology_state():
+    return jsonify(storage.get_topology_state())
+
+
+@app.put('/api/topology/state')
+@require_role('OPERATOR')
+def api_set_topology_state():
+    # 토플로지 1단계(2026-12-21): 위치뿐 아니라 아이콘 크기, 직접 추가한 아이콘,
+    # 직접 그린 연결선, 숨긴 연결선/장비도 서버에 저장 -- 어느 PC에서 열어도 같은 지도.
+    # 화면(index.html queueTopoStateSave)이 고칠 때마다 전체를 보낸다.
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': '형식이 잘못되었습니다'}), 400
+    layout = body.get('layout')
+    if isinstance(layout, dict):
+        if len(layout) > 2000:
+            return jsonify({'error': '노드가 너무 많습니다'}), 400
+        cleaned = {}
+        for node_id, pos in layout.items():
+            if not _clean_topo_id(node_id) or not isinstance(pos, dict):
+                continue
+            x = validation.clamp_float(pos.get('x'), -100000, 100000)
+            y = validation.clamp_float(pos.get('y'), -100000, 100000)
+            if x is not None and y is not None:
+                cleaned[node_id] = {'x': x, 'y': y}
+        storage.set_topology_layout(cleaned)
+    extras = {}
+    sizes = body.get('sizes')
+    extras['sizes'] = {k: validation.clamp_int(v, 28, 96, 52) for k, v in list(sizes.items())[:2000]
+                       if _clean_topo_id(k)} if isinstance(sizes, dict) else {}
+    nodes = []
+    for c in (body.get('customNodes') or [])[:200] if isinstance(body.get('customNodes'), list) else []:
+        if not isinstance(c, dict) or not _clean_topo_id(c.get('id'), 100):
+            continue
+        nodes.append({'id': c['id'], 'label': str(c.get('label') or '')[:60],
+                      'icon': c.get('icon') if c.get('icon') in TOPO_ICONS else 'question',
+                      'x': validation.clamp_float(c.get('x'), -100000, 100000, 0),
+                      'y': validation.clamp_float(c.get('y'), -100000, 100000, 0)})
+    extras['customNodes'] = nodes
+    links = []
+    for pair in (body.get('customLinks') or [])[:1000] if isinstance(body.get('customLinks'), list) else []:
+        if isinstance(pair, list) and len(pair) == 2 and all(_clean_topo_id(p) for p in pair):
+            links.append([pair[0], pair[1]])
+    extras['customLinks'] = links
+    for key in ('hiddenLinks', 'hiddenNodes'):
+        vals = body.get(key)
+        extras[key] = [v for v in vals[:2000] if _clean_topo_id(v, 401)] if isinstance(vals, list) else []
+    storage.set_topology_extras(extras)
     return jsonify({'ok': True})
 
 

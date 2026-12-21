@@ -814,6 +814,16 @@ def init_db():
         PRIMARY KEY (device_id, ip)
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_arp_table_mac ON arp_table(mac)')
+    # 토플로지 1단계(2026-12-21): 스위치가 스스로 알려준 자기 MAC(LLDP chassis ID)과
+    # 장비 이름(sysName). LLDP 이웃 이름이 등록 이름과 달라도 찾을 수 있게 하고,
+    # 다른 스위치 MAC 표에 이 장비의 MAC이 보이는 포트로 연결을 추정하는 데 쓴다
+    # (collector/topology.py). LLDP를 걷는 5분 주기에 갱신.
+    conn.execute('''CREATE TABLE IF NOT EXISTS device_identity(
+        device_id TEXT PRIMARY KEY,
+        chassis_mac TEXT,
+        sys_name TEXT,
+        updated_at INTEGER NOT NULL
+    )''')
     # PC 에이전트 (PC 찾기 2단계, 2026-12-10) -- 사용자 PC 상태(CPU/메모리/디스크/
     # 무선/게이트웨이·DNS·인터넷 응답)를 PC 찾기 판정에 합친다. 500대 규모라
     # 서버/DB 장비 표(devices)와 분리: 등록은 PC가 설치 시 공용 등록 키로 스스로
@@ -3767,6 +3777,87 @@ def load_device_links():
     return rows
 
 
+def _norm_sys_name(name):
+    """LLDP/CDP 이웃 이름 비교용: 소문자, 도메인(.corp.local 등)과 CDP 일련번호
+    괄호("SW1(FOC123)")를 떼어 낸다. IP 주소처럼 생긴 건 그대로 둔다."""
+    s = str(name or '').strip().lower()
+    if '(' in s:
+        s = s.split('(', 1)[0].strip()
+    if s and not s.replace('.', '').isdigit():
+        s = s.split('.', 1)[0]
+    return s
+
+
+def save_device_identity(device_id, chassis_mac=None, sys_name=None):
+    """장비가 스스로 알려준 자기 MAC/이름을 저장(값이 없으면 이전 값 유지)."""
+    if not chassis_mac and not sys_name:
+        return
+    conn = get_db()
+    try:
+        conn.execute(
+            'INSERT INTO device_identity(device_id, chassis_mac, sys_name, updated_at) VALUES (?,?,?,?) '
+            'ON CONFLICT(device_id) DO UPDATE SET chassis_mac=COALESCE(excluded.chassis_mac, chassis_mac), '
+            'sys_name=COALESCE(excluded.sys_name, sys_name), updated_at=excluded.updated_at',
+            (device_id, chassis_mac or None, (str(sys_name).strip() or None) if sys_name else None, int(time.time() * 1000)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_device_identities():
+    conn = get_db()
+    try:
+        return {r['device_id']: dict(r) for r in conn.execute('SELECT * FROM device_identity').fetchall()}
+    finally:
+        conn.close()
+
+
+def match_neighbor_device(name=None, ip=None, chassis_mac=None, exclude_id=None):
+    """LLDP/CDP 이웃을 이미 등록된 장비와 맞춘다(새 장비를 만들지는 않음).
+    순서: 관리 IP = 등록 IP -> 이웃 MAC = 그 장비가 알려준 자기 MAC(또는 ARP로 본
+    그 장비 IP의 MAC) -> 이름 = 장비가 알려준 sysName 또는 등록 이름(대소문자,
+    도메인 무시). 예전엔 이름이 등록 이름과 글자까지 같아야만 맞춰졌다."""
+    ex = exclude_id or ''
+    conn = get_db()
+    try:
+        if ip:
+            row = conn.execute('SELECT id FROM devices WHERE ip=? AND id!=?', (ip, ex)).fetchone()
+            if row:
+                return row['id']
+        mac = str(chassis_mac or '').lower()
+        if len(mac) == 17:
+            row = conn.execute('SELECT device_id FROM device_identity WHERE lower(chassis_mac)=? AND device_id!=?', (mac, ex)).fetchone()
+            if row:
+                return row['device_id']
+            row = conn.execute('SELECT d.id FROM devices d JOIN arp_table a ON a.ip=d.ip WHERE lower(a.mac)=? AND d.id!=? LIMIT 1', (mac, ex)).fetchone()
+            if row:
+                return row['id']
+        want = _norm_sys_name(name)
+        if want:
+            for r in conn.execute('SELECT device_id, sys_name FROM device_identity WHERE device_id!=?', (ex,)).fetchall():
+                if _norm_sys_name(r['sys_name']) == want:
+                    return r['device_id']
+            for r in conn.execute('SELECT id, name FROM devices WHERE id!=?', (ex,)).fetchall():
+                if _norm_sys_name(r['name']) == want:
+                    return r['id']
+        return None
+    finally:
+        conn.close()
+
+
+def load_topology_sources():
+    """collector/topology.py가 연결을 추정할 재료를 한 번에 읽는다."""
+    conn = get_db()
+    try:
+        devices = [dict(r) for r in conn.execute('SELECT id, category, name, ip FROM devices').fetchall()]
+        macs = [dict(r) for r in conn.execute('SELECT device_id, mac, if_name, last_seen FROM mac_table').fetchall()]
+        arps = [dict(r) for r in conn.execute('SELECT ip, mac, last_seen FROM arp_table').fetchall()]
+        links = [dict(r) for r in conn.execute("SELECT * FROM device_links WHERE link_type='lldp'").fetchall()]
+    finally:
+        conn.close()
+    return devices, macs, arps, links, load_device_identities()
+
+
 def replace_mac_table(device_id, entries):
     """Same whole-set-replace pattern as replace_lldp_links -- see mac_table's
     CREATE TABLE comment above for why no separate aging logic is needed."""
@@ -4310,6 +4401,32 @@ def get_topology_layout():
 
 def set_topology_layout(layout):
     set_setting(TOPOLOGY_LAYOUT_SETTING_KEY, json.dumps(layout))
+
+
+# 토플로지 1단계(2026-12-21): 아이콘 위치 말고도 아이콘 크기, 직접 추가한 아이콘,
+# 직접 그린 연결선, 숨긴 연결선/장비를 서버에 저장해 어느 PC에서 열어도 같은 지도가
+# 보이게 한다(예전엔 위치만 서버, 나머지는 브라우저마다 따로였음).
+TOPOLOGY_EXTRAS_SETTING_KEY = 'topology_extras'
+TOPOLOGY_EXTRA_FIELDS = ('sizes', 'customNodes', 'customLinks', 'hiddenLinks', 'hiddenNodes')
+
+
+def get_topology_state():
+    raw = get_setting(TOPOLOGY_EXTRAS_SETTING_KEY)
+    extras = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            extras = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            extras = {}
+    out = {'layout': get_topology_layout(), 'saved': bool(raw)}
+    for k in TOPOLOGY_EXTRA_FIELDS:
+        out[k] = extras.get(k) if isinstance(extras.get(k), (dict, list)) else ({} if k == 'sizes' else [])
+    return out
+
+
+def set_topology_extras(extras):
+    set_setting(TOPOLOGY_EXTRAS_SETTING_KEY, json.dumps({k: extras[k] for k in TOPOLOGY_EXTRA_FIELDS if k in extras}))
 
 
 def get_setting(key, default=None):

@@ -351,7 +351,7 @@
      the blur recomposited, at which point they'd suddenly look sharp and
      bright. The radial-gradient background alone gives the same look
      without that render path. */
-  .topo-wrap{flex:1;min-height:0;overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius);background:
+  .topo-wrap{flex:1 1 auto;min-height:440px;height:calc(100vh - 340px);overflow:hidden;position:relative;border:1px solid var(--border);border-radius:var(--radius);background:
     radial-gradient(circle at 20% 20%,rgba(124,92,255,.10),transparent 40%),
     radial-gradient(circle at 80% 70%,rgba(0,230,168,.08),transparent 45%),
     radial-gradient(circle at 50% 100%,rgba(255,62,201,.07),transparent 50%),
@@ -361,8 +361,18 @@
      at full sharpness) the moment something inside it -- a node's hover
      box-shadow -- first triggers compositing. Without it the connection
      lines render visibly softer until the mouse touches an icon. */
-  .topo-canvas{position:relative;width:100%;height:100%;min-height:320px;--topo-icon-size:52px;transform:translateZ(0)}
-  .topo-canvas svg.links{position:absolute;inset:0;width:100%;height:100%;overflow:visible;shape-rendering:geometricPrecision}
+  .topo-canvas{position:relative;width:100%;height:100%;--topo-icon-size:52px;overflow:hidden;cursor:grab;transform:translateZ(0)}
+  .topo-canvas.panning{cursor:grabbing}
+  /* 토플로지 1단계(2026-12-21): 확대/이동은 이 무대(stage) 하나에 translate+scale만 건다 -- 장비 좌표는 그대로 */
+  .topo-stage{position:absolute;left:0;top:0;transform-origin:0 0}
+  .topo-canvas svg.links{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;shape-rendering:geometricPrecision}
+  .topo-canvas svg.links line.dim{opacity:.15}
+  .topo-port{font-size:10px;font-family:var(--font-mono);fill:var(--chrome-text-dim);paint-order:stroke;stroke:#13213d;stroke-width:3px;pointer-events:none}
+  .topo-group{position:absolute;border:1.5px dashed rgba(148,163,205,.55);border-radius:14px;background:rgba(148,163,205,.06);pointer-events:none}
+  .topo-group span{position:absolute;top:-11px;left:12px;font-size:12px;font-weight:600;padding:1px 8px;border-radius:6px;background:#1b2c50;color:var(--chrome-text)}
+  .topo-unlinked-title{position:absolute;font-size:13px;color:var(--chrome-text-dim);white-space:nowrap;pointer-events:none}
+  .topo-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .topo-hint{font-size:13px;line-height:1.6;padding:8px 12px;margin-bottom:8px;border-radius:8px;border:1px solid rgba(230,150,15,.45);background:var(--warn-soft);color:var(--chrome-text)}
   .topo-canvas.link-mode .topo-node{cursor:crosshair}
   .topo-node{
     /* x/y (left/top) must land on the ICON's center, not the whole node's
@@ -382,7 +392,7 @@
   .topo-node .node-box svg{width:calc(var(--topo-icon-size,52px) * .46);height:calc(var(--topo-icon-size,52px) * .46);stroke:var(--text-dim)}
   .topo-node .node-status{position:absolute;bottom:-3px;right:-3px;width:13px;height:13px;border-radius:50%;border:2.5px solid var(--bg-elevated)}
   .topo-node .node-del{position:absolute;top:-7px;right:-7px;width:18px;height:18px;border-radius:50%;background:var(--crit);color:#fff;border:2px solid var(--bg-elevated);font-size:12px;line-height:1;display:none;align-items:center;justify-content:center;cursor:pointer;padding:0}
-  .topo-node:not([data-node="hub"]):hover .node-del{display:flex}
+  .topo-node:hover .node-del{display:flex}
   .topo-node .node-name{font-size:10.5px;font-weight:600;text-align:center;color:var(--chrome-text-dim);font-family:var(--font-mono);white-space:nowrap}
   .topo-node:hover .node-box{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft),var(--glow-accent)}
   .topo-node.sel .node-box{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft),var(--glow-accent)}
@@ -390,7 +400,7 @@
   .topo-node.dim{opacity:.32}
   .topo-select-rect{position:absolute;border:1.5px dashed var(--accent);background:var(--accent-soft);pointer-events:none;z-index:6}
   .topo-tip{
-    position:absolute;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+    position:fixed;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:var(--radius-sm);
     padding:9px 12px;font-size:13px;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,.5);z-index:30;min-width:170px;
     font-family:var(--font-mono);opacity:0;transition:opacity .1s;
   }
@@ -400,6 +410,7 @@
   .topo-legend{display:flex;gap:16px;flex-wrap:wrap;padding-top:2px}
   .topo-legend .l{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--chrome-text)}
   .topo-legend .sw{width:11px;height:11px;border-radius:50%}
+  .topo-legend .ln{width:24px;height:0;display:inline-block}
 
   /* ---------- port view ---------- */
   .port-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:6px}
@@ -1612,7 +1623,7 @@ async function syncState(){
     PENDING_ELEVATIONS = j.pendingElevations || 0;
     onMyRole(j.me);
     QUARANTINE_PROPOSALS = j.quarantineProposals || 0;
-    DEVICE_LLDP_LINKS = j.deviceLinks || [];
+    DEVICE_LLDP_LINKS = j.topoLinks || [];
     rebuildTopology();
     notifyNewIncidents(INCIDENTS);
     return true;
@@ -1667,58 +1678,84 @@ const ICONS = {
 };
 function iconSvg(name){ return `<svg viewBox="0 0 24 24" fill="none" stroke-width="1.7">${ICONS[name]||ICONS.server}</svg>`; }
 
-/* ================= topology: hub + every registered device, fully dynamic ================= */
+/* ================= topology: 실제 연결(LLDP/CDP/MAC 표) + 자동 배치 (토플로지 1단계, 2026-12-21) =================
+   예전엔 모든 장비를 "InfraSight" 아이콘 하나에 이은 별 모양(감시 관계)이었다. 이제 선은 실제 연결만:
+   서버가 찾아 준 연결(/api/state topoLinks: LLDP/CDP, MAC 표 추정 -- collector/topology.py)과 직접 그린 선.
+   위치를 직접 옮기지 않은 장비는 연결 관계대로 위(코어)에서 아래로 자동 배치한다. */
 let TOPO_NODES = [];
 let TOPO_LINKS = [];
+let TOPO_BOXES = [];         // 장비 그룹(층·건물) 점선 상자 [{label, x, y, w, h}]
+let TOPO_UNLINKED_Y = null;  // "연결을 찾지 못한 장비" 제목 위치
 let lastTopoSignature = null;
-let topoDefaultContentW = 0;
-let topoDefaultContentH = 0;
 let topoDragging = false;
 let topoLinkMode = false;
 let topoLinkFrom = null;
 let topoAddPanelOpen = false;
-// 드래그 선택(빈 공간을 드래그해 여러 아이콘을 한번에 선택 -> 그 중 하나
-// 위에서 마우스 휠로 선택된 전체 크기를 같이 조절) + "전체 아이콘 크기"
+// 드래그 선택(Shift+빈 곳 드래그로 여러 아이콘 선택 -> 휠로 같이 크기 조절) + "전체 아이콘 크기"
 // 일괄 버튼. 2026-10-18, "아이콘 사이즈를 한개씩 변동하는게 불편함" 요청.
 let topoSelectedNodes = new Set();
+let topoView = null;         // {s, tx, ty}: 확대/이동 상태. 다시 그려도 유지, null이면 다음에 화면 맞춤
+let topoSearch = '', topoSearchIdx = -1;
 const ICON_LABELS = {router:'라우터', switch:'스위치', server:'서버', db:'데이터베이스', firewall:'방화벽', cloud:'클라우드', monitor:'모니터', ups:'UPS', alert:'경고', question:'기타'};
 const TOPO_DEFAULT_ICON_SIZE = 52;
+const TOPO_GAP_X = 150, TOPO_GAP_Y = 140;
 const TOPO_LAYOUT_KEY = 'infrasight_topo_layout';
 const TOPO_NODE_SIZES_KEY = 'infrasight_topo_node_sizes';
 const TOPO_CUSTOM_NODES_KEY = 'infrasight_topo_custom_nodes';
 const TOPO_CUSTOM_LINKS_KEY = 'infrasight_topo_custom_links';
 const TOPO_HIDDEN_LINKS_KEY = 'infrasight_topo_hidden_links';
 const TOPO_HIDDEN_NODES_KEY = 'infrasight_topo_hidden_nodes';
-function loadTopoLayout(){
-  try{ return JSON.parse(localStorage.getItem(TOPO_LAYOUT_KEY) || '{}'); }catch(e){ return {}; }
+const topoLoad = (key, dflt) => { try{ const v = JSON.parse(localStorage.getItem(key) || 'null'); return v == null ? dflt : v; }catch(e){ return dflt; } };
+const topoStore = (key, v) => { try{ localStorage.setItem(key, JSON.stringify(v)); }catch(e){} queueTopoStateSave(); };
+function loadTopoLayout(){ return topoLoad(TOPO_LAYOUT_KEY, {}); }
+function saveTopoLayout(layout){ topoStore(TOPO_LAYOUT_KEY, layout); }
+function loadTopoNodeSizes(){ return topoLoad(TOPO_NODE_SIZES_KEY, {}); }
+function saveTopoNodeSizes(sizes){ topoStore(TOPO_NODE_SIZES_KEY, sizes); }
+function loadTopoCustomNodes(){ return topoLoad(TOPO_CUSTOM_NODES_KEY, []); }
+function saveTopoCustomNodes(list){ topoStore(TOPO_CUSTOM_NODES_KEY, list); }
+function loadTopoCustomLinks(){ return topoLoad(TOPO_CUSTOM_LINKS_KEY, []); }
+function saveTopoCustomLinks(list){ topoStore(TOPO_CUSTOM_LINKS_KEY, list); }
+function loadTopoHiddenLinks(){ return topoLoad(TOPO_HIDDEN_LINKS_KEY, []); }
+function saveTopoHiddenLinks(list){ topoStore(TOPO_HIDDEN_LINKS_KEY, list); }
+function loadTopoHiddenNodes(){ return topoLoad(TOPO_HIDDEN_NODES_KEY, []); }
+function saveTopoHiddenNodes(list){ topoStore(TOPO_HIDDEN_NODES_KEY, list); }
+function topoStateSnapshot(){
+  return {layout: loadTopoLayout(), sizes: loadTopoNodeSizes(), customNodes: loadTopoCustomNodes(), customLinks: loadTopoCustomLinks(),
+          hiddenLinks: loadTopoHiddenLinks(), hiddenNodes: loadTopoHiddenNodes()};
 }
-function saveTopoLayout(layout){
-  try{ localStorage.setItem(TOPO_LAYOUT_KEY, JSON.stringify(layout)); }catch(e){}
-  // 신규 기능(2026-10-16, "수동 토폴로지 배치 정보를 자동 갱신 중
-  // 보존"): 로컬 저장은 그대로 유지(즉시 반영, 오프라인에서도 동작)하고
-  // 서버에도 같이 올려서 다른 브라우저/PC에서도 같은 배치가 보이게 함 --
-  // fire-and-forget(실패해도 로컬 저장은 이미 끝났으니 화면엔 영향 없음,
-  // VIEWER 권한이면 서버 저장은 403으로 조용히 무시되고 로컬 저장만 적용).
-  try{ apiFetch('/api/topology/layout', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(layout)}).catch(()=>{}); }catch(e){}
+// 고칠 때마다 전체 지도 정보를 서버에도 저장(0.4초 모아서 한 번). 어느 PC에서 열어도 같은 지도가 보인다.
+// 조회자(VIEWER)는 서버에 쓸 수 없어 자기 브라우저에만 남는다.
+let topoSaveTimer = null;
+function queueTopoStateSave(){
+  if(typeof CURRENT_ROLE_RANK !== 'number' || CURRENT_ROLE_RANK < 1) return;
+  clearTimeout(topoSaveTimer);
+  topoSaveTimer = setTimeout(()=>{
+    try{ apiFetch('/api/topology/state', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(topoStateSnapshot())}).catch(()=>{}); }catch(e){}
+  }, 400);
 }
 async function hydrateTopoLayoutFromServer(){
-  // 앱 시작 시 한 번만 서버 배치를 받아 localStorage에 반영 -- 이후
-  // rebuildTopology() 등 기존 코드는 그대로 loadTopoLayout()을 동기적으로
-  // 읽기만 하면 되므로 다른 곳은 안 건드림. 매 polling tick마다 불러오지
-  // 않는 이유: 배치는 자주 안 바뀌는 데다, 틱마다 요청을 추가하는 건 이미
-  // 이 프로젝트가 SNMP 쪽에서 겪은 "매 틱 요청 증가 = 과부하" 패턴과 같다.
+  // 앱 시작 시 한 번 서버의 지도 정보를 받아 이 브라우저에 반영한다. 서버에 아직 위치 말고는
+  // 저장된 게 없고(saved=false) 이 브라우저에만 꾸민 내용이 있으면(예전 방식), 그걸 처음 한 번 서버로 올린다.
   try{
-    const r = await apiFetch('/api/topology/layout', {cache:'no-store'});
-    if(r.ok){
-      const serverLayout = await r.json();
-      if(serverLayout && typeof serverLayout === 'object' && Object.keys(serverLayout).length){
-        localStorage.setItem(TOPO_LAYOUT_KEY, JSON.stringify(serverLayout));
-      }
+    const r = await apiFetch('/api/topology/state', {cache:'no-store'});
+    if(!r.ok) return;
+    const s = await r.json();
+    const local = topoStateSnapshot();
+    const put = (k, v) => { try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} };
+    const serverLayout = (s.layout && typeof s.layout === 'object') ? s.layout : {};
+    if(Object.keys(serverLayout).length || s.saved) put(TOPO_LAYOUT_KEY, serverLayout);
+    if(s.saved){
+      put(TOPO_NODE_SIZES_KEY, s.sizes || {}); put(TOPO_CUSTOM_NODES_KEY, s.customNodes || []); put(TOPO_CUSTOM_LINKS_KEY, s.customLinks || []);
+      put(TOPO_HIDDEN_LINKS_KEY, s.hiddenLinks || []); put(TOPO_HIDDEN_NODES_KEY, s.hiddenNodes || []);
+      return;
+    }
+    const localExtras = Object.keys(local.sizes).length + local.customNodes.length + local.customLinks.length + local.hiddenLinks.length + local.hiddenNodes.length;
+    if(localExtras){
+      const body = Object.assign(local, {layout: Object.keys(serverLayout).length ? serverLayout : local.layout});
+      apiFetch('/api/topology/state', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}).catch(()=>{});
     }
   }catch(e){}
 }
-function loadTopoNodeSizes(){ try{ return JSON.parse(localStorage.getItem(TOPO_NODE_SIZES_KEY)||'{}'); }catch(e){ return {}; } }
-function saveTopoNodeSizes(sizes){ try{ localStorage.setItem(TOPO_NODE_SIZES_KEY, JSON.stringify(sizes)); }catch(e){} }
 function clampTopoNodeSize(v){ return Math.min(96, Math.max(28, v)); }
 // 공유 헬퍼: 지정한 노드 id들 전부에 같은 delta를 적용 -- 휠(단일 또는
 // 다중 선택), "전체 아이콘 ±" 버튼이 전부 이걸 재사용한다.
@@ -1735,78 +1772,120 @@ function applyTopoSizeDelta(ids, delta){
   });
   saveTopoNodeSizes(sizes);
 }
-function loadTopoCustomNodes(){ try{ return JSON.parse(localStorage.getItem(TOPO_CUSTOM_NODES_KEY)||'[]'); }catch(e){ return []; } }
-function saveTopoCustomNodes(list){ try{ localStorage.setItem(TOPO_CUSTOM_NODES_KEY, JSON.stringify(list)); }catch(e){} }
-function loadTopoCustomLinks(){ try{ return JSON.parse(localStorage.getItem(TOPO_CUSTOM_LINKS_KEY)||'[]'); }catch(e){ return []; } }
-function saveTopoCustomLinks(list){ try{ localStorage.setItem(TOPO_CUSTOM_LINKS_KEY, JSON.stringify(list)); }catch(e){} }
-function loadTopoHiddenLinks(){ try{ return JSON.parse(localStorage.getItem(TOPO_HIDDEN_LINKS_KEY)||'[]'); }catch(e){ return []; } }
-function saveTopoHiddenLinks(list){ try{ localStorage.setItem(TOPO_HIDDEN_LINKS_KEY, JSON.stringify(list)); }catch(e){} }
-function loadTopoHiddenNodes(){ try{ return JSON.parse(localStorage.getItem(TOPO_HIDDEN_NODES_KEY)||'[]'); }catch(e){ return []; } }
-function saveTopoHiddenNodes(list){ try{ localStorage.setItem(TOPO_HIDDEN_NODES_KEY, JSON.stringify(list)); }catch(e){} }
 function topoLinkKey(a,b){ return [a,b].sort().join('|'); }
+function topoIconFor(e, cat){
+  if(cat==='server') return 'server';
+  if(cat==='db') return 'db';
+  if(cat==='fac') return 'ups';
+  const t = String(e.type||'').toLowerCase();
+  if(/fire|utm|방화벽|fw/.test(t)) return 'firewall';
+  if(/router|라우터|l3 ?router/.test(t)) return 'router';
+  return 'switch';
+}
 function rebuildTopology(){
-  const nodes = [{id:'hub', label:'InfraSight', icon:'monitor', x:70, y:280, ref:null}];
-  const links = [];
-  const iconFor = cat => cat==='server'?'server':cat==='db'?'db':cat==='net'?'switch':'ups';
-  let i = 0;
+  const nodes = [];
   [['server',SERVERS],['db',DBS],['net',NETS],['fac',FACS]].forEach(([cat,list])=>{
-    list.forEach(e=>{
-      const col = Math.floor(i/7), row = i%7;
-      nodes.push({id:e.id, label:e.name, icon:iconFor(cat), x:290+col*160, y:40+row*90, ref:e.id});
-      links.push({a:'hub', b:e.id, custom:false});
-      i++;
-    });
+    list.forEach(e=> nodes.push({id:e.id, label:e.name, icon:topoIconFor(e,cat), cat, ref:e.id, ip:e.ip||'', group:String(e.group||'').trim()}));
   });
-  loadTopoCustomNodes().forEach(c=>{
-    nodes.push({id:c.id, label:c.label, icon:c.icon, x:c.x, y:c.y, ref:null, custom:true});
-  });
-  // A registered device's icon can be hidden from just the map (its own ×
-  // button, see renderTopologySkeleton) without touching the device itself
-  // -- it stays fully registered/monitored, this only drops it from `nodes`
-  // here so nothing below ever builds a link to/from it. The hub is exempt:
-  // hiding the one node everything else radiates from would orphan the
-  // whole diagram. A custom (hand-added) icon's × instead deletes it
-  // outright via loadTopoCustomNodes/saveTopoCustomNodes -- it was never
-  // added to this hidden set in the first place.
+  loadTopoCustomNodes().forEach(c=> nodes.push({id:c.id, label:c.label, icon:c.icon, cat:'custom', ref:null, custom:true, ip:'', group:''}));
+  // 장비 아이콘의 ×는 지도에서만 숨긴다(장비 등록·감시는 그대로). 직접 추가한 아이콘의 ×는 아예 지운다.
   const hiddenNodes = new Set(loadTopoHiddenNodes());
-  const visibleNodes = nodes.filter(n => n.id === 'hub' || !hiddenNodes.has(n.id));
+  const visible = nodes.filter(n => !hiddenNodes.has(n.id));
+  const ids = new Set(visible.map(n=>n.id));
   const hidden = new Set(loadTopoHiddenLinks());
-  let allLinks = links.filter(l => !hidden.has(topoLinkKey(l.a,l.b)));
-  const nodeIds = new Set(visibleNodes.map(n=>n.id));
-  // LLDP-discovered links (collector/lldp.py; SNMP 'net' devices only, every
-  // ~5 min) -- only ever between two devices InfraSight already has
-  // registered, so this never invents a node. Skipped if a link between the
-  // same two already exists (hub spoke or a hand-drawn one) or was
-  // explicitly hidden, and -- like a hand-drawn link -- hiding one through
-  // the usual "연결선 그리기" click-to-delete just adds it to hiddenLinks,
-  // no separate UI needed for that.
+  const links = [];
+  const has = (a,b) => links.some(l => (l.a===a&&l.b===b)||(l.a===b&&l.b===a));
   DEVICE_LLDP_LINKS.forEach(dl=>{
-    const a = dl.from_device_id, b = dl.to_device_id;
-    if(!nodeIds.has(a) || !nodeIds.has(b)) return;
-    if(hidden.has(topoLinkKey(a,b))) return;
-    if(allLinks.some(l => (l.a===a&&l.b===b)||(l.a===b&&l.b===a))) return;
-    allLinks.push({a, b, custom:false, lldp:true});
+    const a = dl.a, b = dl.b;
+    if(!ids.has(a) || !ids.has(b) || hidden.has(topoLinkKey(a,b)) || has(a,b)) return;
+    links.push({a, b, source: dl.source==='lldp' ? 'lldp' : 'mac', aPort: dl.aPort||'', bPort: dl.bPort||'',
+                confirmed: !!dl.confirmed, endpoint: !!dl.endpoint, stale: !!dl.stale, lastSeen: dl.lastSeen||0});
   });
   loadTopoCustomLinks().forEach(([a,b])=>{
-    if(nodeIds.has(a) && nodeIds.has(b)) allLinks.push({a, b, custom:true});
+    if(ids.has(a) && ids.has(b) && !has(a,b)) links.push({a, b, source:'custom', custom:true, aPort:'', bPort:''});
   });
-  // Captured from the DEFAULT (grid) positions, before any saved drag
-  // override is applied -- this is what legitimately drives the canvas
-  // bigger when there's actually more devices to show. A saved override is
-  // just someone's past drag and is clamped to fit afterwards (see
-  // renderTopologySkeleton) rather than allowed to grow the canvas itself --
-  // otherwise one stale saved position from an old layout change (this used
-  // to let nodes be dragged further than it does now) permanently breaks the
-  // "fits on one screen" sizing on every future load.
-  topoDefaultContentW = Math.max(0, ...visibleNodes.map(n=>n.x+90));
-  topoDefaultContentH = Math.max(0, ...visibleNodes.map(n=>n.y+60));
+  topoAutoLayout(visible, links);
   const layout = loadTopoLayout();
   const sizes = loadTopoNodeSizes();
-  visibleNodes.forEach(n=>{
-    const p = layout[n.id]; if(p){ n.x = p.x; n.y = p.y; }
+  visible.forEach(n=>{
+    const p = layout[n.id];
+    if(p && isFinite(p.x) && isFinite(p.y)){ n.x = p.x; n.y = p.y; n.placed = true; }
     n.size = sizes[n.id] || TOPO_DEFAULT_ICON_SIZE;
   });
-  TOPO_NODES = visibleNodes; TOPO_LINKS = allLinks;
+  TOPO_NODES = visible; TOPO_LINKS = links;
+  topoComputeBoxes();
+}
+// 연결된 장비: 가장 위쪽 장비(클라우드 > 방화벽 > 라우터 > 연결이 많은 스위치)를 뿌리로 위에서
+// 아래로 나무 모양 배치(자식이 많을수록 넓게). 같은 그룹(층·건물)끼리 옆에 모이도록 정렬한다.
+// 연결을 못 찾은 장비는 맨 아래 줄에 그룹별로 모아 둔다.
+function topoAutoLayout(nodes, links){
+  const byId = new Map(nodes.map(n=>[n.id, n]));
+  const adj = new Map(nodes.map(n=>[n.id, []]));
+  links.forEach(l=>{ adj.get(l.a).push(l.b); adj.get(l.b).push(l.a); });
+  const rank = n => n.icon==='cloud'?0 : n.icon==='firewall'?1 : n.icon==='router'?2 : n.cat==='net'?3 : 4;
+  const grp = n => n.group || '\uffff';
+  const byOrder = (x, y) => grp(x).localeCompare(grp(y)) || rank(x)-rank(y) || String(x.label).localeCompare(String(y.label));
+  const linked = nodes.filter(n=>adj.get(n.id).length);
+  const roots = linked.slice().sort((x,y)=> rank(x)-rank(y) || adj.get(y.id).length-adj.get(x.id).length || String(x.label).localeCompare(String(y.label)));
+  const seen = new Set();
+  let offset = 0, maxDepth = -1;
+  roots.forEach(r=>{
+    if(seen.has(r.id)) return;
+    seen.add(r.id);
+    const kids = new Map(), depth = new Map([[r.id, 0]]), q = [r.id];
+    while(q.length){
+      const id = q.shift(), ks = [];
+      adj.get(id).map(k=>byId.get(k)).sort(byOrder).forEach(k=>{
+        if(seen.has(k.id)) return;
+        seen.add(k.id); depth.set(k.id, depth.get(id)+1); ks.push(k.id); q.push(k.id);
+      });
+      kids.set(id, ks);
+    }
+    const width = new Map();
+    const measure = id => { const ks = kids.get(id); const w = ks.length ? ks.reduce((s,k)=>s+measure(k), 0) : 1; width.set(id, w); return w; };
+    measure(r.id);
+    const place = (id, left) => {
+      const n = byId.get(id);
+      n.x = 80 + (offset + left + width.get(id)/2 - 0.5) * TOPO_GAP_X;
+      n.y = 70 + depth.get(id) * TOPO_GAP_Y;
+      maxDepth = Math.max(maxDepth, depth.get(id));
+      let l = left;
+      kids.get(id).forEach(k=>{ place(k, l); l += width.get(k); });
+    };
+    place(r.id, 0);
+    offset += width.get(r.id) + 0.4;
+  });
+  const unlinked = nodes.filter(n=>!adj.get(n.id).length).sort(byOrder);
+  const perRow = Math.max(6, Math.round(offset));
+  const top = 70 + (maxDepth + 1) * TOPO_GAP_Y + (maxDepth >= 0 ? 30 : 0);
+  TOPO_UNLINKED_Y = unlinked.length ? top - 56 : null;
+  unlinked.forEach((n, i)=>{ n.x = 80 + (i % perRow) * TOPO_GAP_X; n.y = top + Math.floor(i / perRow) * TOPO_GAP_Y; n.unlinked = true; });
+}
+// 그룹(층·건물) 상자: 같은 줄에서 옆으로 이어진 같은 그룹 장비끼리 하나의 점선 상자로 묶는다
+// (그룹 전체를 한 상자로 묶으면 다른 층 장비를 덮어 버려 줄 단위로 나눔).
+function topoComputeBoxes(){
+  const rows = [];
+  TOPO_NODES.filter(n=>n.group).slice().sort((a,b)=>a.y-b.y || a.x-b.x).forEach(n=>{
+    let row = rows.find(r => Math.abs(r.y - n.y) < 40);
+    if(!row){ row = {y:n.y, nodes:[]}; rows.push(row); }
+    row.nodes.push(n);
+  });
+  const boxes = [];
+  rows.forEach(row=>{
+    const all = TOPO_NODES.filter(n => Math.abs(n.y - row.y) < 40).sort((a,b)=>a.x-b.x);
+    let run = null;
+    all.forEach(n=>{
+      if(run && n.group && n.group === run.label && n.x - run.last.x < TOPO_GAP_X * 1.6){ run.nodes.push(n); run.last = n; return; }
+      if(run) boxes.push(run);
+      run = n.group ? {label:n.group, nodes:[n], last:n} : null;
+    });
+    if(run) boxes.push(run);
+  });
+  TOPO_BOXES = boxes.map(b=>{
+    const xs = b.nodes.map(n=>n.x), ys = b.nodes.map(n=>n.y), s = Math.max(...b.nodes.map(n=>n.size||TOPO_DEFAULT_ICON_SIZE));
+    const x = Math.min(...xs) - 64, y = Math.min(...ys) - s/2 - 26;
+    return {label:b.label, x, y, w: Math.max(...xs) + 64 - x, h: Math.max(...ys) + s/2 + 30 - y};
+  });
 }
 function findEntity(ref){
   return SERVERS.find(s=>s.id===ref) || DBS.find(s=>s.id===ref) || NETS.find(s=>s.id===ref) || FACS.find(s=>s.id===ref);
@@ -2192,35 +2271,136 @@ function timeAgo(d){
 }
 
 /* ================= TOPOLOGY ================= */
+const TOPO_SOURCE_LABEL = {lldp:'장비가 알려준 연결 (LLDP/CDP)', mac:'MAC 표로 추정한 연결', custom:'직접 그린 연결'};
+function topoNodeById(id){ return TOPO_NODES.find(n=>n.id===id); }
+function topoLinkBase(l){
+  return l.source==='lldp' ? {color:'#22d3ee', dash:''} : l.source==='mac' ? {color:'#7c8db5', dash:'6,4'} : {color:'#c7cede', dash:''};
+}
+// 포트 이름은 그 장비 쪽 끝, 아이콘과 장비 이름(아이콘 아래)을 벗어난 곳에 둔다.
+// 세로에 가까운 선은 선 오른쪽 옆, 가로에 가까운 선은 선 위.
+function topoPortLabelPos(na, nb, end){
+  const from = end==='a' ? na : nb, to = end==='a' ? nb : na;
+  const dx = to.x - from.x, dy = to.y - from.y, len = Math.hypot(dx, dy) || 1, vy = Math.abs(dy) / len;
+  const h = (from.size || TOPO_DEFAULT_ICON_SIZE) / 2;
+  const d = Math.min(len * 0.42, vy > 0.25 ? (dy > 0 ? h + 30 : h + 10) / vy : h + 18);
+  const x = from.x + dx / len * d, y = from.y + dy / len * d;
+  return Math.abs(dx) < Math.abs(dy) ? {x: x + 7, y: y + 4, anchor:'start'} : {x, y: y - 7, anchor:'middle'};
+}
+// 화면에 쓰는 짧은 포트 이름(마우스를 올리면 나오는 설명에는 원래 이름)
+function topoShortPort(p){
+  return String(p||'').replace(/^TenGigabitEthernet/i,'Te').replace(/^GigabitEthernet/i,'Gi').replace(/^FastEthernet/i,'Fa')
+    .replace(/^Port-channel/i,'Po').replace(/^Ethernet/i,'Eth').replace(/^Bridge-Aggregation/i,'BAGG');
+}
+function topoLinkTitle(l){
+  const na = topoNodeById(l.a), nb = topoNodeById(l.b);
+  const side = (n, p) => `${n ? n.label : '?'}${p ? ' ' + p : ''}`;
+  let t = `${side(na, l.aPort)} ↔ ${side(nb, l.bPort)}\n${TOPO_SOURCE_LABEL[l.source] || ''}`;
+  if(l.source !== 'custom' && !l.endpoint) t += l.confirmed ? ' · 양쪽 장비에서 확인' : ' · 한쪽 장비에서만 확인';
+  if(l.endpoint) t += ' · 서버 IP의 MAC이 보인 스위치 포트';
+  if(l.lastSeen) t += `\n마지막 확인: ${fmtWhen(l.lastSeen)}${l.stale ? ' (하루 넘게 확인 안 됨)' : ''}`;
+  return t;
+}
+function topoLinkSvg(l, i){
+  const na = topoNodeById(l.a), nb = topoNodeById(l.b);
+  if(!na || !nb) return '';
+  const base = topoLinkBase(l);
+  const dash = base.dash ? ` stroke-dasharray="${base.dash}"` : '';
+  const op = l.stale ? ' opacity=".45"' : '';
+  const lbl = (p, end) => { if(!p) return ''; const q = topoPortLabelPos(na, nb, end); return `<text class="topo-port" data-port-label="${i}" data-end="${end}" x="${q.x}" y="${q.y}" text-anchor="${q.anchor}">${escapeHtml(topoShortPort(p))}</text>`; };
+  return `<line data-link="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="${base.color}" stroke-width="2"${dash}${op}/>`
+    + lbl(l.aPort, 'a') + lbl(l.bPort, 'b')
+    + `<line data-link-hit="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="transparent" stroke-width="16" style="cursor:${topoLinkMode?'pointer':'default'}"><title>${escapeHtml(topoLinkTitle(l))}</title></line>`;
+}
+function topoMoveLinkEnds(nodeId){
+  TOPO_LINKS.forEach((l,i)=>{
+    if(l.a!==nodeId && l.b!==nodeId) return;
+    const na = topoNodeById(l.a), nb = topoNodeById(l.b);
+    if(!na || !nb) return;
+    document.querySelectorAll(`line[data-link="${i}"], line[data-link-hit="${i}"]`).forEach(line=>{
+      line.setAttribute('x1', na.x); line.setAttribute('y1', na.y); line.setAttribute('x2', nb.x); line.setAttribute('y2', nb.y);
+    });
+    document.querySelectorAll(`text[data-port-label="${i}"]`).forEach(t=>{
+      const q = topoPortLabelPos(na, nb, t.dataset.end);
+      t.setAttribute('x', q.x); t.setAttribute('y', q.y); t.setAttribute('text-anchor', q.anchor);
+    });
+  });
+}
+function topoApplyView(){
+  const stage = document.querySelector('#view-topology .topo-stage');
+  if(!stage || !topoView) return;
+  stage.style.transform = `translate(${topoView.tx}px, ${topoView.ty}px) scale(${topoView.s})`;
+  const pct = document.getElementById('topoZoomPct');
+  if(pct) pct.textContent = Math.round(topoView.s * 100) + '%';
+}
+function topoFit(){
+  const wrap = document.querySelector('#view-topology .topo-wrap');
+  if(!wrap) return;
+  const W = wrap.clientWidth, H = wrap.clientHeight;
+  if(!W || !H) return;   // 화면이 아직 안 보임(크기 0) -- 보일 때 refreshTopologyView가 다시 맞춘다
+  if(!TOPO_NODES.length){ topoView = {s:1, tx:0, ty:0}; topoApplyView(); return; }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+30); });
+  if(TOPO_UNLINKED_Y != null) y0 = Math.min(y0, TOPO_UNLINKED_Y - 10);
+  const s = Math.max(0.2, Math.min(1.2, (W-40)/(x1-x0), (H-40)/(y1-y0)));
+  topoView = {s, tx: (W - (x1-x0)*s)/2 - x0*s, ty: (H - (y1-y0)*s)/2 - y0*s};
+  topoApplyView();
+}
+function topoZoomAt(factor, cx, cy){
+  if(!topoView) return;
+  const s = Math.max(0.2, Math.min(3, topoView.s * factor));
+  topoView = {s, tx: cx - (cx - topoView.tx) * s / topoView.s, ty: cy - (cy - topoView.ty) * s / topoView.s};
+  topoApplyView();
+}
+function topoSearchMatches(){
+  const q = topoSearch.trim().toLowerCase();
+  if(!q) return [];
+  return TOPO_NODES.filter(n => String(n.label).toLowerCase().includes(q) || String(n.ip).toLowerCase().includes(q) || String(n.group).toLowerCase().includes(q));
+}
+function topoApplySearch(center){
+  const q = topoSearch.trim();
+  const hits = topoSearchMatches(), ids = new Set(hits.map(n=>n.id));
+  $$('#view-topology .topo-node').forEach(el=> el.classList.toggle('dim', !!q && !ids.has(el.dataset.node)));
+  $$('#view-topology line[data-link]').forEach(line=>{
+    const l = TOPO_LINKS[+line.dataset.link];
+    line.classList.toggle('dim', !!q && !(l && (ids.has(l.a) || ids.has(l.b))));
+  });
+  const cnt = document.getElementById('topoSearchCount');
+  if(cnt) cnt.textContent = q ? (hits.length ? `${hits.length}개 찾음${hits.length>1?' (Enter: 다음)':''}` : '찾은 장비 없음') : '';
+  if(center && hits.length){
+    topoSearchIdx = (topoSearchIdx + 1) % hits.length;
+    const n = hits[topoSearchIdx], wrap = document.querySelector('#view-topology .topo-wrap');
+    if(wrap && topoView){
+      const s = Math.max(topoView.s, 0.9);
+      topoView = {s, tx: wrap.clientWidth/2 - n.x*s, ty: wrap.clientHeight/2 - n.y*s};
+      topoApplyView();
+    }
+  }
+}
 function renderTopologySkeleton(){
   const el = $('#view-topology');
-  const linksSvg = TOPO_LINKS.map((l,i)=>{
-    const na=TOPO_NODES.find(n=>n.id===l.a), nb=TOPO_NODES.find(n=>n.id===l.b);
-    if(!na||!nb) return '';
-    const dash = l.lldp ? ' stroke-dasharray="5,4"' : '';
-    return `<line data-link="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="${l.lldp?'#22d3ee':'#c7cede'}" stroke-width="2"${dash}/>`
-      + `<line data-link-hit="${i}" x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="transparent" stroke-width="16" style="cursor:${topoLinkMode?'pointer':'default'}"/>`;
-  }).join('');
-  const nodesHtml = TOPO_NODES.map(n=>`
-    <div class="topo-node${n.custom?' custom':''}${topoSelectedNodes.has(n.id)?' multi-sel':''}" data-node="${n.id}" draggable="false" style="left:${n.x}px;top:${n.y}px;--topo-icon-size:${n.size||TOPO_DEFAULT_ICON_SIZE}px">
-      <div class="node-box">${iconSvg(n.icon)}<span class="node-status" style="background:var(--good)"></span>${n.id!=='hub'&&CURRENT_ROLE_RANK>=1?`<button type="button" class="node-del" data-del-node="${n.id}" title="${n.custom?'삭제':'지도에서 숨기기 (장비 등록은 그대로 유지)'}">×</button>`:''}</div>
+  const searchFocused = document.activeElement && document.activeElement.id === 'topoSearch';
+  const linksSvg = TOPO_LINKS.map(topoLinkSvg).join('');
+  const nodesHtml = TOPO_NODES.map(n=>{
+    const ent = n.ref ? findEntity(n.ref) : null;
+    const dot = n.custom ? '' : `<span class="node-status" style="background:${ent ? levelColor(ent.status) : 'var(--text-faint)'}"></span>`;
+    return `
+    <div class="topo-node${n.custom?' custom':''}${topoSelectedNodes.has(n.id)?' multi-sel':''}" data-node="${escapeHtml(n.id)}" draggable="false" style="left:${n.x}px;top:${n.y}px;--topo-icon-size:${n.size||TOPO_DEFAULT_ICON_SIZE}px">
+      <div class="node-box">${iconSvg(n.icon)}${dot}${CURRENT_ROLE_RANK>=1?`<button type="button" class="node-del" data-del-node="${escapeHtml(n.id)}" title="${n.custom?'삭제':'지도에서 숨기기 (장비 등록은 그대로 유지)'}">×</button>`:''}</div>
       <span class="node-name">${escapeHtml(n.label)}</span>
-    </div>`).join('');
-  // Sized off the DEFAULT grid positions (topoDefaultContentW/H, from
-  // rebuildTopology), not off TOPO_NODES' current x/y -- those can include a
-  // saved drag override, and basing the canvas's own size on that let one
-  // stale saved position (from a drag made before positions were clamped to
-  // the canvas) permanently force a bigger-than-one-screen canvas on every
-  // later load. Resolved further (below) against whatever width/height the
-  // view actually has available, rather than forced to some fixed number.
-  const contentW = topoDefaultContentW;
-  const contentH = Math.max(320, topoDefaultContentH);
+    </div>`;
+  }).join('');
+  const boxesHtml = TOPO_BOXES.map(b=>`<div class="topo-group" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><span>${escapeHtml(b.label)}</span></div>`).join('')
+    + (TOPO_UNLINKED_Y != null ? `<div class="topo-unlinked-title" style="left:20px;top:${TOPO_UNLINKED_Y}px">연결을 찾지 못한 장비${CURRENT_ROLE_RANK>=1?' — "연결선 그리기"로 직접 이을 수 있습니다':''}</div>` : '');
+  const nLldp = TOPO_LINKS.filter(l=>l.source==='lldp').length, nMac = TOPO_LINKS.filter(l=>l.source==='mac').length;
+  const hint = (NETS.length >= 2 && !nLldp)
+    ? `<div class="topo-hint">${nMac ? '장비가 직접 알려준 연결(LLDP/CDP)이 없어 <b>MAC 표로 추정한 연결(점선)</b>만 보입니다.' : '스위치 사이의 연결을 아직 찾지 못했습니다.'} 스위치에서 LLDP를 켜면 5분 안에 정확한 연결(실선)로 바뀝니다. 예: Cisco는 설정 모드에서 <span class="mono">lldp run</span>.</div>` : '';
+  const editHelp = '빈 곳을 끌면 지도가 움직이고, 휠로 확대/축소합니다. 아이콘은 끌어서 옮기고, Shift를 누른 채 빈 곳을 끌면 여러 개를 고릅니다. 아이콘 위에서 휠을 돌리면 그 아이콘 크기가 바뀝니다.';
   el.innerHTML = `
     <div class="card" style="background:var(--bg);display:flex;flex-direction:column;flex:1;min-height:0">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div>
-          <h3 style="color:var(--chrome-text);font-size:16px;position:relative;top:-9px">인프라 토플로지</h3>
-          <span class="sub" style="color:var(--chrome-text-faint)">${CURRENT_ROLE_RANK < 1 ? '조회 전용 — 배치 편집은 운영자 이상 권한이 필요합니다' : topoLinkMode ? '연결선 그리기 모드: 노드 두 개를 순서대로 클릭해 연결하고, 선을 클릭하면 삭제됩니다' : topoSelectedNodes.size > 1 ? `${topoSelectedNodes.size}개 선택됨 — 캔버스 안 아무 곳에서나 마우스 휠로 전부 같이 크기 조절됩니다` : '노드를 드래그해 배치를 바꾸고, 빈 공간을 드래그하면 여러 아이콘을 한번에 선택할 수 있습니다. 노드 위에서 마우스 휠로 그 아이콘만(선택된 여러 개면 캔버스 안 아무 곳에서나) 크기를 조절할 수 있습니다'}</span>
+          <h3 style="color:var(--chrome-text);font-size:16px">인프라 토플로지</h3>
+          <span class="sub" style="color:var(--chrome-text-faint)">${CURRENT_ROLE_RANK < 1 ? '조회 전용 — 배치 편집은 운영자 이상 권한이 필요합니다. 빈 곳을 끌어 이동하고 휠로 확대/축소합니다.' : topoLinkMode ? '연결선 그리기 모드: 노드 두 개를 순서대로 클릭해 연결하고, 선을 클릭하면 삭제(자동으로 찾은 선은 숨김)됩니다' : topoSelectedNodes.size > 1 ? `${topoSelectedNodes.size}개 선택됨 — 캔버스 안 아무 곳에서나 마우스 휠로 전부 같이 크기 조절됩니다` : editHelp}</span>
         </div>
         ${CURRENT_ROLE_RANK >= 1 ? `
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:none">
@@ -2231,10 +2411,21 @@ function renderTopologySkeleton(){
             <button type="button" class="btn" id="topoSizeAllUpBtn" style="white-space:nowrap;padding:6px 10px" title="전체 아이콘 확대">전체 +</button>
           </span>
           ${topoSelectedNodes.size > 0 ? `<button type="button" class="btn" id="topoSelClearBtn" style="white-space:nowrap">선택 해제 (${topoSelectedNodes.size})</button>` : ''}
-          <button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap">배치 초기화</button>
+          <button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap" title="직접 옮긴 위치를 지우고 연결 관계대로 다시 배치">자동 배치</button>
           ${loadTopoHiddenNodes().length ? `<button type="button" class="btn" id="topoShowHiddenBtn" style="white-space:nowrap">숨긴 장비 ${loadTopoHiddenNodes().length}개 표시</button>` : ''}
         </div>` : ''}
       </div>
+      <div class="topo-bar">
+        <input type="text" id="topoSearch" placeholder="장비 이름 / IP / 그룹 찾기" value="${escapeHtml(topoSearch)}" style="width:240px">
+        <span id="topoSearchCount" style="font-size:13px;color:var(--chrome-text-dim)"></span>
+        <span style="margin-left:auto;display:flex;gap:4px;align-items:center">
+          <button type="button" class="btn" id="topoZoomOutBtn" title="축소" style="padding:6px 12px">−</button>
+          <span id="topoZoomPct" style="min-width:48px;text-align:center;font-size:13px;color:var(--chrome-text)">100%</span>
+          <button type="button" class="btn" id="topoZoomInBtn" title="확대" style="padding:6px 12px">+</button>
+          <button type="button" class="btn" id="topoFitBtn" title="모든 장비가 보이게">화면 맞춤</button>
+        </span>
+      </div>
+      ${hint}
       ${topoAddPanelOpen ? `
       <div class="card" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px;padding:12px 14px">
         <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-faint)">아이콘 종류
@@ -2243,72 +2434,51 @@ function renderTopologySkeleton(){
           </select>
         </label>
         <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-faint)">이름
-          <input id="topoAddIconLabel" placeholder="예: 공유기" style="width:auto">
+          <input id="topoAddIconLabel" placeholder="예: 인터넷 회선" style="width:auto">
         </label>
         <button type="button" class="btn primary" id="topoAddIconConfirm">추가</button>
         <button type="button" class="btn" id="topoAddIconCancel">취소</button>
       </div>` : ''}
       <div class="topo-wrap">
-        <div class="topo-canvas${topoLinkMode?' link-mode':''}" style="--topo-icon-size:${TOPO_DEFAULT_ICON_SIZE}px">
-          <svg class="links">${linksSvg}</svg>
-          ${nodesHtml}
+        <div class="topo-canvas${topoLinkMode?' link-mode':''}">
+          <div class="topo-stage">
+            ${boxesHtml}
+            <svg class="links">${linksSvg}</svg>
+            ${nodesHtml}
+          </div>
         </div>
       </div>
       <div class="topo-legend" style="margin-top:12px">
-        <div class="l"><span class="sw" style="background:var(--good)"></span>정상 회선</div>
-        <div class="l"><span class="sw" style="background:var(--warn)"></span>혼잡 (70%+)</div>
-        <div class="l"><span class="sw" style="background:var(--crit)"></span>과부하 / 장애</div>
-        <div class="l"><span class="sw" style="background:#22d3ee"></span>LLDP 자동 발견 연결 (점선)</div>
+        <div class="l"><span class="ln" style="border-top:2px solid #22d3ee"></span>장비가 알려준 연결 (LLDP/CDP)</div>
+        <div class="l"><span class="ln" style="border-top:2px dashed #7c8db5"></span>MAC 표로 추정한 연결</div>
+        <div class="l"><span class="ln" style="border-top:2px solid #c7cede"></span>직접 그린 연결</div>
+        <div class="l"><span class="sw" style="background:var(--crit)"></span>연결된 장비 장애</div>
+        <div class="l"><span class="sw" style="background:var(--warn)"></span>연결된 장비 주의</div>
+        <div class="l"><span class="ln" style="border-top:2px solid #7c8db5;opacity:.45"></span>하루 넘게 확인 안 된 연결</div>
       </div>
     </div>
     <div class="grid grid-3" id="topo-detail-cards"></div>
   `;
-  // Only widen the canvas past the screen (forcing the horizontal scrollbar)
-  // when the devices actually laid out on it need more room than the view
-  // has -- otherwise it just fills the available width, so the topology
-  // fits on one screen instead of always reserving space for 1180px' worth
-  // of devices whether or not that many exist yet.
   const canvasEl = $('.topo-canvas', el);
   const wrapEl = $('.topo-wrap', el);
-  if(canvasEl && wrapEl){
-    // CSS height:100% on the canvas doesn't reliably resolve against
-    // .topo-wrap's flex-grown height, so its wrapper's actual rendered
-    // height is measured directly and set in px instead of trusted to
-    // resolve on its own.
-    const finalW = Math.max(contentW, wrapEl.clientWidth);
-    const finalH = Math.max(contentH, wrapEl.clientHeight);
-    canvasEl.style.width = finalW+'px';
-    canvasEl.style.height = finalH+'px';
-    // Self-heal: a saved drag position from before positions were clamped to
-    // the canvas (or from a since-shrunk canvas) can still sit outside these
-    // final bounds even though the canvas itself no longer grows to chase
-    // it. Pull any such node back inside once here and persist the
-    // correction, instead of leaving it to float off the visible card until
-    // someone happens to hit "배치 초기화".
-    const layoutNow = loadTopoLayout();
-    let corrected = false;
-    TOPO_NODES.forEach(n=>{
-      const nodeEl = el.querySelector(`.topo-node[data-node="${n.id}"]`);
-      if(!nodeEl) return;
-      const nodeW = nodeEl.offsetWidth, nodeH = nodeEl.offsetHeight;
-      const iconHalf = (n.size || TOPO_DEFAULT_ICON_SIZE) / 2;
-      const cx = Math.max(nodeW/2, Math.min(finalW - nodeW/2, n.x));
-      const cy = Math.max(iconHalf, Math.min(finalH - (nodeH - iconHalf), n.y));
-      if(cx !== n.x || cy !== n.y){
-        n.x = cx; n.y = cy;
-        if(layoutNow[n.id]){ layoutNow[n.id] = {x:cx, y:cy}; corrected = true; }
-      }
-    });
-    if(corrected){ saveTopoLayout(layoutNow); renderTopologySkeleton(); return; }
-  }
+  if(topoView) topoApplyView(); else topoFit();
+  topoApplySearch(false);
+  const search = $('#topoSearch');
+  search.addEventListener('input', ()=>{ topoSearch = search.value; topoSearchIdx = -1; topoApplySearch(false); });
+  search.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); topoApplySearch(true); } });
+  if(searchFocused){ search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
+  const zoomCenter = f => topoZoomAt(f, wrapEl.clientWidth/2, wrapEl.clientHeight/2);
+  $('#topoZoomInBtn').addEventListener('click', ()=> zoomCenter(1.25));
+  $('#topoZoomOutBtn').addEventListener('click', ()=> zoomCenter(0.8));
+  $('#topoFitBtn').addEventListener('click', topoFit);
   $$('.topo-node', el).forEach(node=>{
     node.addEventListener('mouseenter', e=>{ if(!topoDragging) showTopoTip(node); });
     node.addEventListener('mousemove', e=>{ if(!topoDragging) positionTip(e); });
     node.addEventListener('mouseleave', ()=> $('#topoTip').classList.remove('show'));
     node.addEventListener('dragstart', e=> e.preventDefault());
-    node.addEventListener('mousedown', e=> startTopoDrag(e, node));
+    node.addEventListener('mousedown', e=>{ e.stopPropagation(); startTopoDrag(e, node); });
     node.addEventListener('wheel', e=>{
-      e.preventDefault();
+      e.preventDefault(); e.stopPropagation();
       const id = node.dataset.node;
       const delta = e.deltaY < 0 ? 4 : -4;
       // 이 노드가 드래그로 선택된 여러 개 중 하나라면 선택된 전체에 같은
@@ -2320,108 +2490,87 @@ function renderTopologySkeleton(){
     node.addEventListener('click', ()=>{
       if(node.dataset.dragged === '1'){ node.dataset.dragged = ''; return; }
       if(topoLinkMode){ handleTopoLinkClick(node.dataset.node); return; }
-      const n = TOPO_NODES.find(x=>x.id===node.dataset.node);
-      if(n.ref) openDrawerFor(n.ref);
+      const n = topoNodeById(node.dataset.node);
+      if(n && n.ref) openDrawerFor(n.ref);
     });
     if(topoLinkMode && node.dataset.node === topoLinkFrom) node.classList.add('sel');
   });
-  // 빈 공간 드래그 선택(2026-10-18, "마우스 드레그 해서 원하는 아이콘들만
-  // 변경 가능 하게"): .topo-node 자체의 mousedown(startTopoDrag, 위치
-  // 이동용)과 겹치지 않게, 클릭이 노드 위가 아니라 캔버스 빈 공간/연결선
-  // 위일 때만 시작한다. 드래그 없이 그냥 클릭만 하면(= moved 그대로
-  // false) 기존 선택을 해제 -- 빈 곳 클릭으로 선택 해제하는 흔한 관례.
-  if(canvasEl && CURRENT_ROLE_RANK >= 1){
-    canvasEl.addEventListener('mousedown', e=>{
-      if(e.button !== 0) return;
-      if(topoLinkMode) return;
-      if(e.target.closest('.topo-node')) return;
-      e.preventDefault();
-      const canvasBox = canvasEl.getBoundingClientRect();
-      const startX = e.clientX - canvasBox.left, startY = e.clientY - canvasBox.top;
-      let moved = false;
-      const rectEl = document.createElement('div');
-      rectEl.className = 'topo-select-rect';
-      canvasEl.appendChild(rectEl);
-      function computeRect(curX, curY){
-        return {
-          x: Math.min(startX, curX), y: Math.min(startY, curY),
-          w: Math.abs(curX - startX), h: Math.abs(curY - startY),
-        };
+  // 빈 곳: 그냥 끌면 지도 이동(누구나), Shift+끌기는 여러 아이콘 고르기(운영자 이상),
+  // 움직이지 않고 클릭만 하면 선택 해제.
+  canvasEl.addEventListener('mousedown', e=>{
+    if(e.button !== 0 || e.target.closest('.topo-node')) return;
+    if(topoLinkMode && e.target.closest('[data-link-hit]')) return;
+    e.preventDefault();
+    const box = canvasEl.getBoundingClientRect();
+    const sx = e.clientX, sy = e.clientY;
+    const selecting = e.shiftKey && CURRENT_ROLE_RANK >= 1 && !topoLinkMode;
+    const v0 = Object.assign({}, topoView);
+    const toStage = (cx, cy) => ({x: (cx - box.left - topoView.tx) / topoView.s, y: (cy - box.top - topoView.ty) / topoView.s});
+    const p0 = toStage(sx, sy);
+    let moved = false, rectEl = null;
+    const rectOf = p => ({x: Math.min(p0.x, p.x), y: Math.min(p0.y, p.y), w: Math.abs(p.x - p0.x), h: Math.abs(p.y - p0.y)});
+    const inRect = r => new Set(TOPO_NODES.filter(n => n.x >= r.x && n.x <= r.x + r.w && n.y >= r.y && n.y <= r.y + r.h).map(n=>n.id));
+    function onMove(ev){
+      if(!moved && Math.abs(ev.clientX - sx) < 4 && Math.abs(ev.clientY - sy) < 4) return;
+      moved = true;
+      if(!selecting){
+        canvasEl.classList.add('panning');
+        topoView = {s: v0.s, tx: v0.tx + ev.clientX - sx, ty: v0.ty + ev.clientY - sy};
+        topoApplyView();
+        return;
       }
-      function nodesInRect(rect){
-        const ids = new Set();
-        TOPO_NODES.forEach(n=>{
-          if(n.x >= rect.x && n.x <= rect.x + rect.w && n.y >= rect.y && n.y <= rect.y + rect.h) ids.add(n.id);
-        });
-        return ids;
-      }
-      function onMove(ev){
-        const curX = ev.clientX - canvasBox.left, curY = ev.clientY - canvasBox.top;
-        if(!moved && (Math.abs(curX-startX) > 4 || Math.abs(curY-startY) > 4)) moved = true;
-        if(!moved) return;
-        const rect = computeRect(curX, curY);
-        rectEl.style.left = rect.x+'px'; rectEl.style.top = rect.y+'px';
-        rectEl.style.width = rect.w+'px'; rectEl.style.height = rect.h+'px';
-        const inRect = nodesInRect(rect);
-        $$('.topo-node', canvasEl).forEach(nodeEl=>{
-          nodeEl.classList.toggle('multi-sel', inRect.has(nodeEl.dataset.node));
-        });
-      }
-      function onUp(ev){
-        document.removeEventListener('mousemove', onMove);
-        document.removeEventListener('mouseup', onUp);
-        rectEl.remove();
-        if(moved){
-          const curX = ev.clientX - canvasBox.left, curY = ev.clientY - canvasBox.top;
-          topoSelectedNodes = nodesInRect(computeRect(curX, curY));
-        } else {
-          topoSelectedNodes.clear();
-        }
-        renderTopologySkeleton();
-        refreshTopology();
-      }
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup', onUp);
-    });
-    // 선택된 아이콘이 있으면, 굳이 아이콘 하나 위에 정확히 커서를 올리지
-    // 않아도 캔버스 빈 공간 아무 데서나 휠로 선택 전체 크기 조절(요청:
-    // "마우스 포인트가 드레그 위에 없어도 아이콘을 변경하게 해줘"). 노드
-    // 위에서의 휠은 이미 node 자신의 wheel 리스너가 처리하므로, 그 이벤트가
-    // 버블링돼 여기서 또 처리되면 delta가 두 번 적용된다 -- target이
-    // .topo-node 안이면 건너뛴다.
-    canvasEl.addEventListener('wheel', e=>{
-      if(topoSelectedNodes.size === 0) return;
-      if(e.target.closest('.topo-node')) return;
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 4 : -4;
-      applyTopoSizeDelta([...topoSelectedNodes], delta);
+      if(!rectEl){ rectEl = document.createElement('div'); rectEl.className = 'topo-select-rect'; $('.topo-stage', canvasEl).appendChild(rectEl); }
+      const r = rectOf(toStage(ev.clientX, ev.clientY));
+      Object.assign(rectEl.style, {left: r.x+'px', top: r.y+'px', width: r.w+'px', height: r.h+'px'});
+      const ids = inRect(r);
+      $$('.topo-node', canvasEl).forEach(n=> n.classList.toggle('multi-sel', ids.has(n.dataset.node)));
+    }
+    function onUp(ev){
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      canvasEl.classList.remove('panning');
+      if(rectEl) rectEl.remove();
+      if(selecting && moved){
+        topoSelectedNodes = inRect(rectOf(toStage(ev.clientX, ev.clientY)));
+      } else if(!moved && topoSelectedNodes.size){
+        topoSelectedNodes.clear();
+      } else return;
+      renderTopologySkeleton();
+      refreshTopology();
+    }
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+  // 휠: 아이콘 위면 그 아이콘 크기(위 node 리스너), 고른 아이콘이 있으면 고른 것 전체 크기,
+  // 아니면 마우스 위치를 중심으로 확대/축소.
+  canvasEl.addEventListener('wheel', e=>{
+    e.preventDefault();
+    if(topoSelectedNodes.size > 0 && CURRENT_ROLE_RANK >= 1){
+      applyTopoSizeDelta([...topoSelectedNodes], e.deltaY < 0 ? 4 : -4);
       $('#topoTip').classList.remove('show');
-    }, {passive:false});
-  }
+      return;
+    }
+    const box = canvasEl.getBoundingClientRect();
+    topoZoomAt(e.deltaY < 0 ? 1.12 : 1/1.12, e.clientX - box.left, e.clientY - box.top);
+  }, {passive:false});
   $$('.node-del', el).forEach(btn=>{
     // mousedown is deliberately NOT stopped here (used to be): the button
     // sits right on the icon's corner, which is exactly where a drag
-    // naturally starts for anyone grabbing near the edge -- stopping it
-    // there made a drag that happened to begin on the button silently do
-    // nothing. Letting it bubble lets the parent .topo-node's own mousedown
-    // (startTopoDrag) run as normal; a real drag still completes normally,
-    // and the click guard below is what keeps a plain click from both
-    // deleting AND registering as a drag-click.
+    // naturally starts for anyone grabbing near the edge. The click guard
+    // below is what keeps a plain click from both deleting AND registering
+    // as a drag-click.
     btn.addEventListener('click', ev=>{
       ev.stopPropagation();
       const node = btn.closest('.topo-node');
       if(node && node.dataset.dragged === '1'){ node.dataset.dragged = ''; return; }
       const id = btn.dataset.delNode;
-      const n = TOPO_NODES.find(x=>x.id===id);
+      const n = topoNodeById(id);
       if(n && n.custom){
-        // Hand-added icon: it only ever existed on the map, so × removes it
-        // outright (and anything that referenced it).
+        // 직접 추가한 아이콘: 지도에만 있던 것이라 ×는 아예 지운다(이 아이콘에 그린 선도 같이).
         saveTopoCustomNodes(loadTopoCustomNodes().filter(c=>c.id!==id));
         saveTopoCustomLinks(loadTopoCustomLinks().filter(([a,b])=>a!==id&&b!==id));
       } else {
-        // Registered device: × only hides its icon from this map. The
-        // device itself, and its monitoring, are untouched -- unregistering
-        // it is still a separate, deliberate action on the 장비 등록 screen.
+        // 등록된 장비: ×는 이 지도에서만 숨긴다. 장비 등록·감시는 그대로.
         const hiddenNodes = loadTopoHiddenNodes();
         if(!hiddenNodes.includes(id)) hiddenNodes.push(id);
         saveTopoHiddenNodes(hiddenNodes);
@@ -2436,8 +2585,7 @@ function renderTopologySkeleton(){
     hit.addEventListener('click', ev=>{
       if(!topoLinkMode) return;
       ev.stopPropagation();
-      const idx = parseInt(hit.dataset.linkHit, 10);
-      const link = TOPO_LINKS[idx];
+      const link = TOPO_LINKS[parseInt(hit.dataset.linkHit, 10)];
       if(!link) return;
       if(link.custom){
         saveTopoCustomLinks(loadTopoCustomLinks().filter(([a,b]) => !((a===link.a&&b===link.b)||(a===link.b&&b===link.a))));
@@ -2450,61 +2598,25 @@ function renderTopologySkeleton(){
       rebuildTopology(); renderTopologySkeleton(); refreshTopology();
     });
   });
-  const resetBtn = $('#topoResetLayoutBtn');
-  if(resetBtn) resetBtn.addEventListener('click', ()=>{
-    saveTopoLayout({});
-    rebuildTopology();
-    renderTopologySkeleton();
-    refreshTopology();
-  });
-  const showHiddenBtn = $('#topoShowHiddenBtn');
-  if(showHiddenBtn) showHiddenBtn.addEventListener('click', ()=>{
-    saveTopoHiddenNodes([]);
-    rebuildTopology();
-    renderTopologySkeleton();
-    refreshTopology();
-  });
-  const linkModeBtn = $('#topoLinkModeBtn');
-  if(linkModeBtn) linkModeBtn.addEventListener('click', ()=>{
-    topoLinkMode = !topoLinkMode;
-    topoLinkFrom = null;
-    renderTopologySkeleton();
-    refreshTopology();
-  });
-  const addBtn = $('#topoAddIconBtn');
-  if(addBtn) addBtn.addEventListener('click', ()=>{
-    topoAddPanelOpen = !topoAddPanelOpen;
-    renderTopologySkeleton();
-    refreshTopology();
-  });
-  const addCancel = $('#topoAddIconCancel');
-  if(addCancel) addCancel.addEventListener('click', ()=>{
-    topoAddPanelOpen = false;
-    renderTopologySkeleton();
-    refreshTopology();
-  });
-  const addConfirm = $('#topoAddIconConfirm');
-  if(addConfirm) addConfirm.addEventListener('click', ()=>{
+  const on = (id, fn) => { const b = $('#'+id); if(b) b.addEventListener('click', fn); };
+  const redraw = () => { rebuildTopology(); renderTopologySkeleton(); refreshTopology(); };
+  on('topoResetLayoutBtn', ()=>{ saveTopoLayout({}); topoView = null; redraw(); });
+  on('topoShowHiddenBtn', ()=>{ saveTopoHiddenNodes([]); redraw(); });
+  on('topoLinkModeBtn', ()=>{ topoLinkMode = !topoLinkMode; topoLinkFrom = null; renderTopologySkeleton(); refreshTopology(); });
+  on('topoAddIconBtn', ()=>{ topoAddPanelOpen = !topoAddPanelOpen; renderTopologySkeleton(); refreshTopology(); });
+  on('topoAddIconCancel', ()=>{ topoAddPanelOpen = false; renderTopologySkeleton(); refreshTopology(); });
+  on('topoAddIconConfirm', ()=>{
     const icon = $('#topoAddIconType').value;
     const label = ($('#topoAddIconLabel').value||'').trim() || ICON_LABELS[icon] || '아이콘';
     const list = loadTopoCustomNodes();
-    list.push({id:'custom-'+Date.now(), label, icon, x:150+Math.round(Math.random()*60), y:560+Math.round(Math.random()*40)});
+    list.push({id:'custom-'+Date.now(), label, icon, x:0, y:0});
     saveTopoCustomNodes(list);
     topoAddPanelOpen = false;
-    rebuildTopology();
-    renderTopologySkeleton();
-    refreshTopology();
+    redraw();
   });
-  const sizeAllDownBtn = $('#topoSizeAllDownBtn');
-  if(sizeAllDownBtn) sizeAllDownBtn.addEventListener('click', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), -4));
-  const sizeAllUpBtn = $('#topoSizeAllUpBtn');
-  if(sizeAllUpBtn) sizeAllUpBtn.addEventListener('click', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), 4));
-  const selClearBtn = $('#topoSelClearBtn');
-  if(selClearBtn) selClearBtn.addEventListener('click', ()=>{
-    topoSelectedNodes.clear();
-    renderTopologySkeleton();
-    refreshTopology();
-  });
+  on('topoSizeAllDownBtn', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), -4));
+  on('topoSizeAllUpBtn', ()=> applyTopoSizeDelta(TOPO_NODES.map(n=>n.id), 4));
+  on('topoSelClearBtn', ()=>{ topoSelectedNodes.clear(); renderTopologySkeleton(); refreshTopology(); });
 }
 function handleTopoLinkClick(nodeId){
   if(!topoLinkFrom){
@@ -2523,11 +2635,16 @@ function handleTopoLinkClick(nodeId){
   const prevEl = document.querySelector(`.topo-node[data-node="${a}"]`);
   if(prevEl) prevEl.classList.remove('sel');
   topoLinkFrom = null;
-  const exists = TOPO_LINKS.some(l => (l.a===a&&l.b===b)||(l.a===b&&l.b===a));
-  if(exists) return;
-  const custom = loadTopoCustomLinks();
-  custom.push([a,b]);
-  saveTopoCustomLinks(custom);
+  if(TOPO_LINKS.some(l => (l.a===a&&l.b===b)||(l.a===b&&l.b===a))) return;
+  // 예전에 숨긴 자동 연결을 다시 그리면 숨김을 풀어 자동 연결로 되살린다.
+  const key = topoLinkKey(a, b), hidden = loadTopoHiddenLinks();
+  if(hidden.includes(key) && DEVICE_LLDP_LINKS.some(l => topoLinkKey(l.a, l.b) === key)){
+    saveTopoHiddenLinks(hidden.filter(k => k !== key));
+  } else {
+    const custom = loadTopoCustomLinks();
+    custom.push([a,b]);
+    saveTopoCustomLinks(custom);
+  }
   rebuildTopology();
   renderTopologySkeleton();
   refreshTopology();
@@ -2538,106 +2655,60 @@ function startTopoDrag(e, node){
   if(CURRENT_ROLE_RANK < 1) return;  // 1-4: 조회자는 배치를 바꿀 수 없음 (보기 전용)
   e.preventDefault();
   const nodeId = node.dataset.node;
-  const n0 = TOPO_NODES.find(x=>x.id===nodeId);
-  if(!n0) return;
-  const canvas = node.closest('.topo-canvas');
-  const canvasStartW = canvas ? canvas.getBoundingClientRect().width : 0;
-  const canvasStartH = canvas ? canvas.getBoundingClientRect().height : 0;
-  // node's top/left is the ICON's center (see .topo-node's transform), but
-  // the node's own box also includes the label underneath it, which is
-  // taller than the icon alone. Clamping only to the icon's half-size let
-  // the label spill past the canvas's bottom edge once a node was dragged
-  // all the way down -- invisible-but-real overflow that was nudging the
-  // card's scrollable area (and so the page) by a few pixels.
-  const nodeW = node.offsetWidth, nodeH = node.offsetHeight;
-  const iconHalf = (n0.size || TOPO_DEFAULT_ICON_SIZE) / 2;
-  const minX = nodeW/2, maxX = canvasStartW - nodeW/2;
-  const minY = iconHalf, maxY = canvasStartH - (nodeH - iconHalf);
-  const startX = e.clientX, startY = e.clientY;
-  const origX = n0.x, origY = n0.y;
+  const n0 = topoNodeById(nodeId);
+  if(!n0 || !topoView) return;
+  const startX = e.clientX, startY = e.clientY, scale = topoView.s;
+  // 여러 개를 골라 둔 상태에서 그중 하나를 끌면 고른 것 전체를 같이 옮긴다.
+  const group = (topoSelectedNodes.size > 1 && topoSelectedNodes.has(nodeId)) ? [...topoSelectedNodes] : [nodeId];
+  const orig = new Map(group.map(id=>{ const n = topoNodeById(id); return [id, {x:n.x, y:n.y}]; }));
   let moved = false;
   $('#topoTip').classList.remove('show');
-  // Dragging a node down used to scroll the whole page along with it. The
-  // actual cause was the canvas resizing on every single mousemove (fixed
-  // below -- the canvas is now a fixed size for the whole drag, and the node
-  // is clamped to stay inside it), which was real layout thrashing on an
-  // ancestor box. Forcing overflow:hidden on html/body was tried as a blunter
-  // backstop on top of that, but it has its own side effect: removing the
-  // scrollbar mid-drag shifts the page width, which read as the canvas's
-  // right edge growing/shrinking as you click and release. With the resize
-  // itself gone, pinning the scroll position below is enough on its own.
   const prevUserSelect = document.body.style.userSelect;
   document.body.style.userSelect = 'none';
-  const lockedScrollX = window.scrollX, lockedScrollY = window.scrollY;
-  function lockScroll(){
-    if(window.scrollX !== lockedScrollX || window.scrollY !== lockedScrollY){
-      window.scrollTo(lockedScrollX, lockedScrollY);
-    }
-  }
-  window.addEventListener('scroll', lockScroll, {passive:true});
-  let curX = origX, curY = origY;
   function onMove(ev){
     ev.preventDefault();
-    lockScroll();
-    const dx = ev.clientX - startX, dy = ev.clientY - startY;
-    if(!moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) moved = true;
-    if(!moved) return;
+    const dx = (ev.clientX - startX) / scale, dy = (ev.clientY - startY) / scale;
+    if(!moved && Math.abs(ev.clientX - startX) < 4 && Math.abs(ev.clientY - startY) < 4) return;
+    moved = true;
     topoDragging = true;
-    // Clamped to the canvas's own (fixed, unchanging) bounds -- a node can be
-    // moved anywhere inside the topology card, but never past its edge, so
-    // dragging can never grow the card itself or push the legend below it
-    // down the page. The card's size is set once at render and stays put.
-    curX = Math.max(minX, Math.min(maxX, origX + dx));
-    curY = Math.max(minY, Math.min(maxY, origY + dy));
-    node.style.left = curX+'px';
-    node.style.top = curY+'px';
-    // Re-resolve the node by id (not the object captured at drag-start): a
-    // background poll can swap TOPO_NODES for fresh objects mid-drag
-    // (rebuildTopology runs on every state sync), which used to leave the
-    // old, now-detached node object still being dragged while every line
-    // endpoint looked the node back up in the NEW array and found it still
-    // sitting at its pre-drag position -- the icon moved but its lines
-    // didn't follow. Writing curX/curY into whatever object currently lives
-    // in TOPO_NODES keeps that array authoritative no matter how many times
-    // it gets replaced underneath the drag.
-    const liveN = TOPO_NODES.find(x=>x.id===nodeId);
-    if(liveN){ liveN.x = curX; liveN.y = curY; }
-    TOPO_LINKS.forEach((l,i)=>{
-      if(l.a!==nodeId && l.b!==nodeId) return;
-      const na = l.a===nodeId ? {x:curX,y:curY} : TOPO_NODES.find(x=>x.id===l.a);
-      const nb = l.b===nodeId ? {x:curX,y:curY} : TOPO_NODES.find(x=>x.id===l.b);
-      if(!na||!nb) return;
-      [`line[data-link="${i}"]`, `line[data-link-hit="${i}"]`].forEach(sel=>{
-        const line = document.querySelector(sel);
-        if(line){ line.setAttribute('x1', na.x); line.setAttribute('y1', na.y); line.setAttribute('x2', nb.x); line.setAttribute('y2', nb.y); }
-      });
+    // 끄는 도중 배경 갱신(rebuildTopology)이 TOPO_NODES를 새 객체로 바꿀 수 있어 매번 id로 다시 찾는다.
+    group.forEach(id=>{
+      const n = topoNodeById(id), o = orig.get(id);
+      if(!n) return;
+      n.x = o.x + dx; n.y = o.y + dy;
+      const elx = document.querySelector(`.topo-node[data-node="${id}"]`);
+      if(elx){ elx.style.left = n.x+'px'; elx.style.top = n.y+'px'; }
+      topoMoveLinkEnds(id);
     });
   }
   function onUp(){
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
-    window.removeEventListener('scroll', lockScroll);
     document.body.style.userSelect = prevUserSelect;
-    if(moved){
-      node.dataset.dragged = '1';
-      const liveN = TOPO_NODES.find(x=>x.id===nodeId);
-      if(liveN){ liveN.x = curX; liveN.y = curY; }
-      const layout = loadTopoLayout();
-      layout[nodeId] = {x:curX, y:curY};
-      saveTopoLayout(layout);
-    }
     topoDragging = false;
+    if(!moved) return;
+    node.dataset.dragged = '1';
+    const layout = loadTopoLayout();
+    group.forEach(id=>{ const n = topoNodeById(id); if(n){ n.placed = true; layout[id] = {x: Math.round(n.x), y: Math.round(n.y)}; } });
+    saveTopoLayout(layout);
+    topoComputeBoxes();
+    const groupsEl = document.querySelectorAll('#view-topology .topo-group');
+    if(groupsEl.length !== TOPO_BOXES.length){ renderTopologySkeleton(); refreshTopology(); return; }
+    TOPO_BOXES.forEach((b, i)=> Object.assign(groupsEl[i].style, {left:b.x+'px', top:b.y+'px', width:b.w+'px', height:b.h+'px'}));
   }
   document.addEventListener('mousemove', onMove, {passive:false});
   document.addEventListener('mouseup', onUp);
 }
 function showTopoTip(node){
-  const n = TOPO_NODES.find(x=>x.id===node.dataset.node);
+  const n = topoNodeById(node.dataset.node);
+  if(!n) return;
   const tip = $('#topoTip');
   let html = `<div class="t-title">${escapeHtml(n.label)}</div>`;
   const ent = n.ref ? findEntity(n.ref) : null;
   if(ent){
     const rows = [];
+    if(ent.ip) rows.push(`<div class="t-row"><span>IP</span><span>${escapeHtml(ent.ip)}</span></div>`);
+    if(n.group) rows.push(`<div class="t-row"><span>그룹</span><span>${escapeHtml(n.group)}</span></div>`);
     if(ent.mode==='ping' || ent.mode==='snmp'){
       rows.push(`<div class="t-row"><span>응답</span><span style="color:${ent.reachable?'var(--good)':'var(--crit)'}">${ent.reachable? fmt0(ent.latencyMs||0)+' ms' : '응답없음'}</span></div>`);
     }
@@ -2649,18 +2720,29 @@ function showTopoTip(node){
     else rows.push(`<div class="t-row"><span>상태</span><span style="color:${levelColor(ent.status)}">${statusLabel(ent.status)}</span></div>`);
     html += rows.join('');
   } else {
-    html += `<div class="t-row"><span>구간</span><span>관제 네트워크</span></div>`;
+    html += `<div class="t-row"><span>종류</span><span>직접 추가한 아이콘</span></div>`;
+  }
+  const mine = TOPO_LINKS.filter(l => l.a===n.id || l.b===n.id);
+  if(mine.length){
+    html += `<div class="t-row" style="margin-top:4px"><span>연결</span><span></span></div>` + mine.slice(0, 8).map(l=>{
+      const me = l.a===n.id, other = topoNodeById(me ? l.b : l.a), port = me ? l.aPort : l.bPort;
+      return `<div class="t-row"><span>${escapeHtml(topoShortPort(port) || '포트 모름')}</span><span>→ ${escapeHtml(other ? other.label : '?')}</span></div>`;
+    }).join('') + (mine.length > 8 ? `<div class="t-row"><span></span><span>외 ${mine.length-8}개</span></div>` : '');
+  } else if(!n.custom){
+    html += `<div class="t-row"><span>연결</span><span>찾지 못함</span></div>`;
   }
   tip.innerHTML = html;
   tip.classList.add('show');
 }
 function positionTip(e){
+  // 설명 상자는 화면 기준(fixed)으로 마우스 옆에 둔다(예전엔 지도 칸 기준 좌표를 써서 엉뚱한 곳에 떴음).
+  // 화면 오른쪽/아래 끝에 닿으면 마우스 반대쪽으로.
   const tip = $('#topoTip');
-  const wrap = $('.topo-wrap');
-  const rect = wrap.getBoundingClientRect();
-  let x = e.clientX - rect.left + wrap.scrollLeft + 16;
-  let y = e.clientY - rect.top + wrap.scrollTop + 12;
-  tip.style.left = x+'px'; tip.style.top = y+'px';
+  const w = tip.offsetWidth || 200, h = tip.offsetHeight || 120;
+  let x = e.clientX + 16, y = e.clientY + 12;
+  if(x + w > window.innerWidth - 8) x = e.clientX - w - 16;
+  if(y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - 12);
+  tip.style.left = x+'px'; tip.style.top = y+'px';   // position:fixed -- 화면 좌표 그대로
 }
 function statusLabel(lv){ return lv==='crit'?'위험':lv==='warn'?'주의':'정상'; }
 function servicePortStatusColor(lv){ return lv==='crit'?'var(--crit)':lv==='warn'?'var(--warn)':'var(--good)'; }
@@ -2894,29 +2976,27 @@ function refreshTopology(){
     const box = document.querySelector(`.topo-node[data-node="${n.id}"] .node-status`);
     if(box) box.style.background = levelColor(ent.status);
   });
+  // 선 색: 양 끝 장비 중 하나라도 장애면 빨강, 주의면 주황, 아니면 연결 종류 색
   TOPO_LINKS.forEach((l,i)=>{
-    const na = TOPO_NODES.find(n=>n.id===l.a);
-    const entA = na && na.ref ? findEntity(na.ref) : null;
     const line = document.querySelector(`line[data-link="${i}"]`);
     if(!line) return;
-    let color = l.lldp ? '#22d3ee' : '#c7cede', width=2;
-    if(entA && entA.status){ color = entA.status==='crit'?'#ef3b5c':entA.status==='warn'?'#e6960f':(l.lldp?'#22d3ee':'#9fb0d8'); width = entA.status==='good'?2:2.6; }
-    line.setAttribute('stroke', color); line.setAttribute('stroke-width', width);
+    const st = [l.a, l.b].map(id=>{ const n = topoNodeById(id); const ent = n && n.ref ? findEntity(n.ref) : null; return ent ? ent.status : null; });
+    const base = topoLinkBase(l);
+    const color = st.includes('crit') ? '#ef3b5c' : st.includes('warn') ? '#e6960f' : base.color;
+    line.setAttribute('stroke', color);
+    line.setAttribute('stroke-width', color === base.color ? 2 : 2.6);
   });
 }
 function refreshTopologyView(){
-  // Node set alone used to gate the full re-render, on the assumption that
-  // links only ever change when nodes do -- not true once links can also
-  // come from LLDP discovery running in the background: a newly-found link
-  // between two already-rendered devices changed TOPO_LINKS without adding
-  // or removing a node, so it silently never made it into the DOM.
-  const nodeSig = TOPO_NODES.map(n=>n.id).join(',');
-  const linkSig = TOPO_LINKS.map(l=>`${l.a}>${l.b}${l.lldp?'~lldp':''}`).join(',');
+  // 노드·연결이 바뀌었을 때만 다시 그린다(포트 이름·확인 여부·오래됨 표시도 포함).
+  const nodeSig = TOPO_NODES.map(n=>`${n.id}@${Math.round(n.x)},${Math.round(n.y)}:${n.label}:${n.group}`).join(',');
+  const linkSig = TOPO_LINKS.map(l=>`${l.a}>${l.b}:${l.source}:${l.aPort}:${l.bPort}:${l.confirmed?1:0}:${l.stale?1:0}`).join(',');
   const sig = nodeSig + '|' + linkSig;
-  if(sig !== lastTopoSignature){
+  if(sig !== lastTopoSignature && !topoDragging){
     renderTopologySkeleton();
     lastTopoSignature = sig;
   }
+  if(!topoView) topoFit();
   refreshTopology();
 }
 

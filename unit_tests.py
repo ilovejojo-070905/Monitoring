@@ -285,12 +285,12 @@ def test_lldp_walk_distinguishes_failure_from_confirmed_empty():
         sc._snmp_walk = fake_walk_confirmed_empty
         result = asyncio.run(lldp_mod.walk_lldp_neighbors(None, '0.0.0.0', None, 161))
         check('B8 confirmed-empty walk -> neighbors=[] AND confirmed=True (real "no neighbors" signal)',
-              result == {'neighbors': [], 'confirmed': True}, result)
+              (result['neighbors'], result['confirmed']) == ([], True), result)
 
         sc._snmp_walk = fake_walk_failed
         result = asyncio.run(lldp_mod.walk_lldp_neighbors(None, '0.0.0.0', None, 161))
         check('B9 failed walk -> neighbors=[] AND confirmed=False (collection failure, not a real disconnect)',
-              result == {'neighbors': [], 'confirmed': False}, result)
+              (result['neighbors'], result['confirmed']) == ([], False), result)
     finally:
         sc._snmp_walk = orig
 
@@ -5806,6 +5806,188 @@ def test_zero_trust_status():
         undo()
 
 
+def test_topology_compute_links():
+    """토플로지 1단계(2026-12-21): 이미 모은 MAC 표/ARP/LLDP만으로 실제 연결을 찾는지.
+    가짜 자료(장비 IP·MAC은 예시값)로만 확인 -- 실제 장비에 묻지 않음."""
+    from collector import topology
+    now = 1_800_000_000_000
+    old = now - 2 * 24 * 3600 * 1000
+    devices = [
+        {'id': 'core', 'category': 'net', 'name': 'core', 'ip': '10.0.0.1'},
+        {'id': 'sw2', 'category': 'net', 'name': 'sw2', 'ip': '10.0.0.2'},
+        {'id': 'sw3', 'category': 'net', 'name': 'sw3', 'ip': '10.0.0.3'},
+        {'id': 'fw', 'category': 'net', 'name': 'fw', 'ip': '10.0.0.9'},
+        {'id': 'srv', 'category': 'server', 'name': 'srv', 'ip': '10.0.0.50'},
+        {'id': 'hubsrv', 'category': 'server', 'name': 'hubsrv', 'ip': '10.0.0.60'},
+    ]
+    identities = {'core': {'chassis_mac': '00:1a:2b:01:00:00'}, 'sw2': {'chassis_mac': '00:1A:2B:02:00:00'}}
+    arps = [{'ip': '10.0.0.3', 'mac': '00:1a:2b:03:00:05', 'last_seen': now},
+            {'ip': '10.0.0.50', 'mac': 'aa:bb:cc:00:00:50', 'last_seen': now},
+            {'ip': '10.0.0.60', 'mac': 'aa:bb:cc:00:00:60', 'last_seen': now}]
+
+    def m(dev, port, mac, seen=now):
+        return {'device_id': dev, 'if_name': port, 'mac': mac, 'last_seen': seen}
+    macs = [
+        # core <-> sw2: 서로의 MAC을 봄(양쪽 확인), 하루 넘게 다시 안 보임
+        m('core', 'Gi1/0/2', '00:1a:2b:02:00:01', old), m('sw2', 'Gi1/0/48', '00:1a:2b:01:00:02', old),
+        # sw3 MAC이 core Gi1/0/3(MAC 1개)과 sw2 Gi1/0/48(MAC 여러 개) 둘 다에 보임 -> 가까운 core 쪽만
+        m('core', 'Gi1/0/3', '00:1a:2b:03:00:07'), m('sw2', 'Gi1/0/48', '00:1a:2b:03:00:07'),
+        m('sw2', 'Gi1/0/48', 'aa:00:00:00:00:01'), m('sw2', 'Gi1/0/48', 'aa:00:00:00:00:02'),
+        # 서버: sw2 Gi1/0/10에 혼자 -> 연결 / hubsrv: sw3 포트에 MAC 6개 -> 미등록 허브 너머라 잇지 않음
+        m('sw2', 'Gi1/0/10', 'aa:bb:cc:00:00:50'),
+        m('sw3', 'Gi0/5', 'aa:bb:cc:00:00:60'),
+    ] + [m('sw3', 'Gi0/5', f'bb:00:00:00:00:0{i}') for i in range(5)]
+    lldp = [
+        {'from_device_id': 'core', 'to_device_id': 'fw', 'local_port': 'Gi1/0/1', 'remote_port': 'port1', 'discovered_at': now},
+        # sw3이 LLDP로 core를 봄 -> 같은 쌍의 MAC 추정보다 우선
+        {'from_device_id': 'sw3', 'to_device_id': 'core', 'local_port': '49', 'remote_port': 'Gi1/0/3', 'discovered_at': now},
+        {'from_device_id': 'core', 'to_device_id': 'ghost', 'local_port': '1', 'remote_port': '1', 'discovered_at': now},
+    ]
+    links = topology.compute_links(devices, macs, arps, lldp, identities, now_ms=now)
+    by = {frozenset((l['a'], l['b'])): l for l in links}
+
+    l = by.get(frozenset(('core', 'sw2')))
+    check('TP1 MAC table: both switches saw each other -> confirmed link with both ports, stale after a day',
+          l and l['source'] == 'mac' and l['confirmed'] and l['aPort'] == 'Gi1/0/2' and l['bPort'] == 'Gi1/0/48'
+          and l['stale'] is True, l)
+    check('TP2 same MAC on two switches -> only the closest (fewest MACs on the port) is linked',
+          frozenset(('sw2', 'sw3')) not in by, sorted(map(sorted, by)))
+    l = by.get(frozenset(('core', 'sw3')))
+    check('TP3 LLDP beats the MAC guess for the same pair; each side keeps its own port name',
+          l and l['source'] == 'lldp' and l['aPort'] == 'Gi1/0/3' and l['bPort'] == '49' and not l['confirmed']
+          and l['stale'] is False, l)
+    l = by.get(frozenset(('core', 'fw')))
+    check('TP4 one-sided LLDP link is drawn but not "confirmed"',
+          l and l['source'] == 'lldp' and l['aPort'] == 'Gi1/0/1' and l['bPort'] == 'port1' and not l['confirmed'], l)
+    l = by.get(frozenset(('srv', 'sw2')))
+    check('TP5 server alone on a switch port is attached to that switch (endpoint)',
+          l and l['endpoint'] and l['a'] == 'sw2' and l['aPort'] == 'Gi1/0/10', l)
+    check('TP6 server behind a port with many MACs (unregistered switch/hub) is NOT attached',
+          not any('hubsrv' in k for k in by), sorted(map(sorted, by)))
+    check('TP7 LLDP neighbor that is not a registered device is ignored', not any('ghost' in k for k in by))
+    check('TP8 no links from empty data', topology.compute_links([], [], [], [], {}, now_ms=now) == [])
+
+
+def test_topology_neighbor_matching():
+    """토플로지 1단계: LLDP/CDP 이웃을 등록 장비와 IP -> MAC -> 이름(도메인·대소문자 무시) 순으로 맞추는지."""
+    from collector import lldp as lldp_mod
+    test_dir = tempfile.mkdtemp(prefix='infrasight_topo_match_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'topo.db')
+    try:
+        storage.init_db()
+        now_ms = int(time.time() * 1000)
+        conn = storage.get_db()
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,fields,created_at) VALUES ('core','net','cisco','snmp','10.0.0.1','{}',?)", (now_ms,))
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,fields,created_at) VALUES ('sw2','net','HPE','snmp','10.0.0.2','{}',?)", (now_ms,))
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,fields,created_at) VALUES ('sw3','net','4층','snmp','10.0.0.3','{}',?)", (now_ms,))
+        conn.commit()
+        conn.close()
+        storage.save_device_identity('sw2', chassis_mac='44:31:92:6d:03:9f', sys_name='HPE-5500.corp.local')
+        storage.save_device_identity('sw2', sys_name='HPE-5500.corp.local')   # MAC 없이 다시 저장해도 MAC 유지
+        storage.save_device_identity('sw3', sys_name=None)                    # 값이 없으면 아무것도 안 만듦
+        ids = storage.load_device_identities()
+        check('TM1 device identity keeps the earlier MAC when only the name is saved again',
+              ids.get('sw2', {}).get('chassis_mac') == '44:31:92:6d:03:9f' and 'sw3' not in ids, ids)
+        f = storage.match_neighbor_device
+        check('TM2 match by management IP', f(ip='10.0.0.2', exclude_id='core') == 'sw2')
+        check('TM3 match by chassis MAC (case-insensitive)', f(chassis_mac='44:31:92:6D:03:9F', exclude_id='core') == 'sw2')
+        check('TM4 match by the name the device reports, domain/case ignored', f(name='hpe-5500', exclude_id='core') == 'sw2')
+        check('TM5 match by registered name, CDP serial in parentheses ignored', f(name='CISCO(FOC1234X)', exclude_id='sw2') == 'core')
+        check('TM6 never matches the reporting device itself', f(ip='10.0.0.2', exclude_id='sw2') is None)
+        check('TM7 unknown neighbor -> no match (no new device invented)', f(name='unknown-sw', ip='10.9.9.9') is None)
+        lldp_mod.apply_discovered_links('core', [{'sysName': 'HPE-5500', 'portId': 'Gi1/0/1', 'localPort': 'Gi1/0/23'},
+                                                 {'sysName': 'nobody', 'portId': '1', 'localPort': 'Gi1/0/24'}])
+        rows = [(r['from_device_id'], r['to_device_id'], r['local_port'], r['remote_port'])
+                for r in storage.load_device_links() if r['link_type'] == 'lldp']
+        check('TM8 discovered neighbor saved with port names, unknown one skipped',
+              rows == [('core', 'sw2', 'Gi1/0/23', 'Gi1/0/1')], rows)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def test_lldp_walk_reads_ports_ips_and_cdp():
+    """토플로지 1단계: LLDP 이웃의 관리 IP·MAC·포트 이름과 Cisco CDP 이웃까지 읽는지(가짜 SNMP 응답)."""
+    from collector import lldp as L
+    tables = {
+        L.OID_LLDP_REM_SYS_NAME: {'0.23.1': 'HPE'},
+        L.OID_LLDP_REM_PORT_ID: {'0.23.1': b'\x44\x31\x92\x6d\x03\xa0'},   # 포트 ID가 MAC인 장비 -> 포트 설명을 쓴다
+        L.OID_LLDP_REM_PORT_DESC: {'0.23.1': 'GigabitEthernet1/0/1'},
+        L.OID_LLDP_LOC_CHASSIS_ID: {'0': b'\x34\xbd\xc8\xcc\x8c\x00'},
+        L.OID_LLDP_REM_CHASSIS_ID: {'0.23.1': b'\x44\x31\x92\x6d\x03\x9f'},
+        L.OID_LLDP_LOC_PORT_DESC: {'23': 'Gi1/0/23'},
+        L.OID_LLDP_REM_MAN_ADDR_IF_SUBTYPE: {'0.23.1.1.4.10.0.0.2': 2},
+        L.OID_CDP_CACHE_DEVICE_ID: {'10101.1': 'SW-X.corp(FOC1)'},
+        L.OID_CDP_CACHE_DEVICE_PORT: {'10101.1': 'GigabitEthernet0/1'},
+        L.OID_CDP_CACHE_ADDRESS: {'10101.1': b'\x0a\x00\x00\x07'},
+    }
+
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout, return_status=False):
+        t = dict(tables.get(oid, {}))
+        return (t, True) if return_status else t
+
+    orig = sc._snmp_walk
+    try:
+        sc._snmp_walk = fake_walk
+        r = asyncio.run(L.walk_lldp_neighbors(None, '0.0.0.0', None, 161, if_descr={'10101': 'Gi1/0/48'}))
+    finally:
+        sc._snmp_walk = orig
+    n = sorted(r['neighbors'], key=lambda x: x['sysName'])
+    check('TW1 own chassis MAC read (used to recognise this switch in other switches\' MAC tables)',
+          r['localChassisMac'] == '34:bd:c8:cc:8c:00' and r['confirmed'] is True, r)
+    check('TW2 LLDP neighbor: name, MAC, management IP, local port NAME, remote port desc when port ID is a MAC',
+          len(n) == 2 and n[0] == {'sysName': 'HPE', 'portId': 'GigabitEthernet1/0/1', 'localPort': 'Gi1/0/23',
+                                   'chassisMac': '44:31:92:6d:03:9f', 'mgmtIp': '10.0.0.2'}, n)
+    check('TW3 CDP neighbor read with its IP and our port name from ifDescr',
+          len(n) == 2 and n[1].get('cdp') and n[1]['mgmtIp'] == '10.0.0.7' and n[1]['localPort'] == 'Gi1/0/48'
+          and n[1]['portId'] == 'GigabitEthernet0/1', n)
+
+
+def test_topology_state_api():
+    """토플로지 1단계: 지도 편집(위치·크기·추가 아이콘·직접 그린 선·숨김)을 서버에 저장 -- 권한과 값 검사."""
+    test_dir = tempfile.mkdtemp(prefix='infrasight_topo_api_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'topo.db')
+    try:
+        storage.init_db()
+        storage.create_user('ut_topo_viewer', 'Unittest-Pass-123!', 'VIEWER')
+        storage.create_user('ut_topo_oper', 'Unittest-Pass-123!', 'OPERATOR')
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        check('TS1 login required', server.app.test_client().get('/api/topology/state').status_code == 401)
+        v = _zt_client('ut_topo_viewer', 'VIEWER', '192.168.30.36')
+        j = v.get('/api/topology/state').get_json()
+        check('TS2 nothing saved yet -> saved=False with empty fields (screen then uploads its local copy once)',
+              j == {'layout': {}, 'saved': False, 'sizes': {}, 'customNodes': [], 'customLinks': [],
+                    'hiddenLinks': [], 'hiddenNodes': []}, j)
+        body = {'layout': {'core': {'x': 10, 'y': 20.5}, 'bad': {'x': 'abc', 'y': 1}, '': {'x': 1, 'y': 1}},
+                'sizes': {'core': 500, 'sw2': 5, 'srv': 60},
+                'customNodes': [{'id': 'custom-1', 'label': 'X' * 100, 'icon': 'cloud', 'x': 1, 'y': 2},
+                                {'id': 'custom-2', 'label': 'evil', 'icon': '<script>', 'x': 0, 'y': 0}, 'junk'],
+                'customLinks': [['custom-1', 'core'], ['only-one'], ['a', 5], 'junk'],
+                'hiddenLinks': ['core::sw2', 7], 'hiddenNodes': ['srv']}
+        check('TS3 VIEWER cannot change the map', v.put('/api/topology/state', json=body, headers=hdr).status_code == 403)
+        o = _zt_client('ut_topo_oper', 'OPERATOR', '192.168.30.36')
+        r = o.put('/api/topology/state', json=body, headers=hdr)
+        check('TS4 OPERATOR saves the map', r.status_code == 200, r.get_data(as_text=True)[:200])
+        j = v.get('/api/topology/state').get_json()
+        check('TS5 positions saved, broken ones dropped', j['saved'] is True and j['layout'] == {'core': {'x': 10, 'y': 20.5}}, j['layout'])
+        check('TS6 icon sizes kept within 28-96', j['sizes'] == {'core': 96, 'sw2': 28, 'srv': 60}, j['sizes'])
+        check('TS7 added icons: label cut to 60, unknown icon -> question, junk dropped',
+              [(c['id'], len(c['label']), c['icon']) for c in j['customNodes']] == [('custom-1', 60, 'cloud'), ('custom-2', 4, 'question')],
+              j['customNodes'])
+        check('TS8 drawn links / hidden lists keep only well-formed entries',
+              j['customLinks'] == [['custom-1', 'core']] and j['hiddenLinks'] == ['core::sw2'] and j['hiddenNodes'] == ['srv'], j)
+        check('TS9 non-object body rejected', o.put('/api/topology/state', json=[1, 2], headers=hdr).status_code == 400)
+        r = o.put('/api/topology/state', json={'layout': {f'n{i}': {'x': 0, 'y': 0} for i in range(2001)}}, headers=hdr)
+        check('TS10 too many positions rejected', r.status_code == 400)
+        r = v.get('/api/topology/links').get_json()
+        check('TS11 /api/topology/links also returns the discovered links', isinstance(r.get('discovered'), list), r)
+    finally:
+        storage.DB_PATH = orig_path
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
@@ -5814,6 +5996,8 @@ def main():
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
+        test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
+        test_topology_state_api,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,

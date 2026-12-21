@@ -572,7 +572,8 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
             except Exception:
                 pass
         if lldp_due:
-            result['lldp'] = await lldp.walk_lldp_neighbors(engine, ip, auth_data, port, timeout=timeout)
+            result['lldp'] = await lldp.walk_lldp_neighbors(engine, ip, auth_data, port, timeout=timeout,
+                                                            if_descr=result.get('ifDescr') or {})
             # MAC/VLAN도 LLDP와 같은 느린 주기로 -- 둘 다 "초 단위로 신선할
             # 필요 없는" 정보고, 바쁜 스위치의 MAC 테이블은 수백~수천 행일
             # 수 있어 매 2초 틱마다 걷는 건 이 파일 위쪽의 EXTENDED_POLL_
@@ -1190,6 +1191,14 @@ def sample_snmp(entity, device_row):
     # 상관없이 똑같이 건너뛰어서, 장비가 "이웃 0개"라고 확실히 응답한
     # 경우조차 끊어진 링크가 영원히 안 지워졌음).
     lldp_result = result.get('lldp')
+    if lldp_result is not None:
+        # 토플로지 1단계: 장비가 알려준 자기 MAC/이름 -- 다른 장비의 LLDP 이웃·MAC 표와
+        # 맞춰 연결을 찾는 데 쓴다(collector/topology.py).
+        try:
+            storage.save_device_identity(device_id, chassis_mac=lldp_result.get('localChassisMac'),
+                                         sys_name=result.get('sysName'))
+        except Exception:
+            pass
     if lldp_result is not None and lldp_result.get('confirmed'):
         try:
             lldp.apply_discovered_links(device_id, lldp_result.get('neighbors') or [])
