@@ -181,7 +181,8 @@
   .main{grid-area:main;padding:22px 26px 24px;overflow-x:hidden;background:#e6f6fc;min-height:calc(100vh - var(--topbar-h));box-sizing:border-box}
   .view{display:none;flex-direction:column;gap:10px;animation:fadein .25s ease}
   .view.active{display:flex}
-  #view-topology.active{background:var(--bg);border-radius:var(--radius);padding:16px;min-height:100%}
+  /* 토플로지는 한 화면에 다 보이게(페이지 스크롤 없음): 화면 높이를 창에 맞추고 지도 칸이 남는 공간을 채운다 */
+  #view-topology.active{background:var(--bg);border-radius:var(--radius);padding:12px 16px;height:calc(100vh - var(--topbar-h) - 46px);min-height:520px;box-sizing:border-box;overflow:hidden}
   @keyframes fadein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
 
   /* ---------- reusable ---------- */
@@ -351,7 +352,7 @@
      the blur recomposited, at which point they'd suddenly look sharp and
      bright. The radial-gradient background alone gives the same look
      without that render path. */
-  .topo-wrap{flex:1 1 auto;min-height:440px;height:calc(100vh - 340px);overflow:hidden;position:relative;border:1px solid var(--border);border-radius:var(--radius);background:
+  .topo-wrap{flex:1 1 auto;min-height:240px;height:auto;overflow:hidden;position:relative;border:1px solid var(--border);border-radius:var(--radius);background:
     radial-gradient(circle at 20% 20%,rgba(124,92,255,.10),transparent 40%),
     radial-gradient(circle at 80% 70%,rgba(0,230,168,.08),transparent 45%),
     radial-gradient(circle at 50% 100%,rgba(255,62,201,.07),transparent 50%),
@@ -372,6 +373,8 @@
   .topo-group span{position:absolute;top:-11px;left:12px;font-size:12px;font-weight:600;padding:1px 8px;border-radius:6px;background:#1b2c50;color:var(--chrome-text)}
   .topo-unlinked-title{position:absolute;font-size:13px;color:var(--chrome-text-dim);white-space:nowrap;pointer-events:none}
   .topo-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .topo-zoom{position:absolute;top:8px;right:8px;z-index:5;display:flex;gap:4px;align-items:center;padding:4px;border-radius:8px;background:rgba(15,23,42,.72)}
+  .topo-help{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;border:1px solid var(--chrome-text-faint);color:var(--chrome-text-dim);font-size:12px;cursor:help;flex:none}
   .topo-hint{font-size:13px;line-height:1.6;padding:8px 12px;margin-bottom:8px;border-radius:8px;border:1px solid rgba(230,150,15,.45);background:var(--warn-soft);color:var(--chrome-text)}
   .topo-canvas.link-mode .topo-node{cursor:crosshair}
   .topo-node{
@@ -414,8 +417,8 @@
   .topo-tip.show{opacity:1}
   .topo-tip .t-title{font-family:var(--font-ui);font-weight:600;color:var(--chrome-text);margin-bottom:5px;font-size:13px}
   .topo-tip .t-row{display:flex;justify-content:space-between;gap:14px;color:var(--chrome-text-dim)}
-  .topo-legend{display:flex;gap:16px;flex-wrap:wrap;padding-top:2px}
-  .topo-legend .l{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--chrome-text)}
+  .topo-legend{display:flex;gap:4px 14px;flex-wrap:wrap;padding-top:2px;flex:none}
+  .topo-legend .l{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--chrome-text)}
   .topo-legend .sw{width:11px;height:11px;border-radius:50%}
   .topo-legend .ln{width:24px;height:0;display:inline-block}
 
@@ -1704,6 +1707,7 @@ let topoAddPanelOpen = false;
 // 일괄 버튼. 2026-10-18, "아이콘 사이즈를 한개씩 변동하는게 불편함" 요청.
 let topoSelectedNodes = new Set();
 let topoView = null;         // {s, tx, ty}: 확대/이동 상태. 다시 그려도 유지, null이면 다음에 화면 맞춤
+let topoAutoFit = true;      // 사용자가 직접 확대/이동하기 전까지는 지도 칸 크기가 바뀔 때마다 한 화면에 다시 맞춘다
 let topoSearch = '', topoSearchIdx = -1;
 const ICON_LABELS = {router:'라우터', switch:'스위치', server:'서버', db:'데이터베이스', firewall:'방화벽', cloud:'클라우드', monitor:'모니터', ups:'UPS', alert:'경고', question:'기타'};
 const TOPO_DEFAULT_ICON_SIZE = 52;
@@ -2423,14 +2427,23 @@ function topoFit(){
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   TOPO_NODES.forEach(n=>{ const h = (n.size||TOPO_DEFAULT_ICON_SIZE)/2; x0 = Math.min(x0, n.x-64); x1 = Math.max(x1, n.x+64); y0 = Math.min(y0, n.y-h-34); y1 = Math.max(y1, n.y+h+(n.cat==='net'?46:30)); });
   if(TOPO_UNLINKED_Y != null) y0 = Math.min(y0, TOPO_UNLINKED_Y - 10);
-  const s = Math.max(0.2, Math.min(1.2, (W-40)/(x1-x0), (H-40)/(y1-y0)));
-  topoView = {s, tx: (W - (x1-x0)*s)/2 - x0*s, ty: (H - (y1-y0)*s)/2 - y0*s};
+  // 위쪽 44px은 오른쪽 위 확대/축소 버튼 자리로 비워 둔다.
+  const TOP = 44, BOTTOM = 16, availH = Math.max(40, H - TOP - BOTTOM);
+  const s = Math.max(0.2, Math.min(1.2, (W-40)/(x1-x0), availH/(y1-y0)));
+  topoView = {s, tx: (W - (x1-x0)*s)/2 - x0*s, ty: TOP + (availH - (y1-y0)*s)/2 - y0*s};
+  topoAutoFit = true;
   topoApplyView();
 }
+// 지도 칸 크기가 바뀌면(창 크기, 장애 알림·안내 문구가 나타나거나 사라짐) 한 화면에 다시 맞춘다.
+// 사용자가 직접 확대/이동했으면 그대로 둔다("화면 맞춤"을 누르면 다시 자동).
+const topoResizeObs = typeof ResizeObserver === 'function' ? new ResizeObserver(()=>{
+  if(topoAutoFit && document.querySelector('#view-topology.active')) topoFit();
+}) : null;
 function topoZoomAt(factor, cx, cy){
   if(!topoView) return;
   const s = Math.max(0.2, Math.min(3, topoView.s * factor));
   topoView = {s, tx: cx - (cx - topoView.tx) * s / topoView.s, ty: cy - (cy - topoView.ty) * s / topoView.s};
+  topoAutoFit = false;
   topoApplyView();
 }
 function topoSearchMatches(){
@@ -2454,6 +2467,7 @@ function topoApplySearch(center){
     if(wrap && topoView){
       const s = Math.max(topoView.s, 0.9);
       topoView = {s, tx: wrap.clientWidth/2 - n.x*s, ty: wrap.clientHeight/2 - n.y*s};
+      topoAutoFit = false;
       topoApplyView();
     }
   }
@@ -2477,14 +2491,18 @@ function renderTopologySkeleton(){
   const nLldp = TOPO_LINKS.filter(l=>l.source==='lldp').length, nMac = TOPO_LINKS.filter(l=>l.source==='mac').length;
   const hint = (NETS.length >= 2 && !nLldp)
     ? `<div class="topo-hint">${nMac ? '장비가 직접 알려준 연결(LLDP/CDP)이 없어 <b>MAC 표로 추정한 연결(점선)</b>만 보입니다.' : '스위치 사이의 연결을 아직 찾지 못했습니다.'} 스위치에서 LLDP를 켜면 5분 안에 정확한 연결(실선)로 바뀝니다. 예: Cisco는 설정 모드에서 <span class="mono">lldp run</span>.</div>` : '';
-  const editHelp = '빈 곳을 끌면 지도가 움직이고, 휠로 확대/축소합니다. 아이콘은 끌어서 옮기고, Shift를 누른 채 빈 곳을 끌면 여러 개를 고릅니다. 아이콘 위에서 휠을 돌리면 그 아이콘 크기가 바뀝니다.';
+  const topoModeMsg = CURRENT_ROLE_RANK < 1 ? '' : topoLinkMode ? '연결선 그리기 모드: 노드 두 개를 순서대로 클릭해 연결하고, 선을 클릭하면 삭제(자동으로 찾은 선은 숨김)됩니다' : topoSelectedNodes.size > 1 ? `${topoSelectedNodes.size}개 선택됨 — 지도 안에서 Shift+휠을 돌리면 고른 아이콘 크기가 같이 바뀝니다` : '';
+  const editHelp = '빈 곳을 끌면 지도가 움직이고, Ctrl+휠(또는 −/+ 버튼)로 확대/축소합니다. 아이콘은 끌어서 옮기고, Shift를 누른 채 빈 곳을 끌면 여러 개를 고릅니다. 아이콘 위에서 Shift+휠을 돌리면 그 아이콘 크기가 바뀝니다.';
   el.innerHTML = `
     <div class="card" style="background:var(--bg);display:flex;flex-direction:column;flex:1;min-height:0">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
-        <div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
           <h3 style="color:var(--chrome-text);font-size:16px">인프라 토플로지</h3>
-          <span class="sub" style="color:var(--chrome-text-faint)">${CURRENT_ROLE_RANK < 1 ? '조회 전용 — 배치 편집은 운영자 이상 권한이 필요합니다. 빈 곳을 끌어 이동하고 휠로 확대/축소합니다.' : topoLinkMode ? '연결선 그리기 모드: 노드 두 개를 순서대로 클릭해 연결하고, 선을 클릭하면 삭제(자동으로 찾은 선은 숨김)됩니다' : topoSelectedNodes.size > 1 ? `${topoSelectedNodes.size}개 선택됨 — 캔버스 안 아무 곳에서나 마우스 휠로 전부 같이 크기 조절됩니다` : editHelp}</span>
+          <span class="topo-help" title="${escapeHtml(CURRENT_ROLE_RANK < 1 ? '조회 전용 — 배치 편집은 운영자 이상 권한이 필요합니다. 빈 곳을 끌어 이동하고 Ctrl+휠(또는 −/+ 버튼)로 확대/축소합니다.' : editHelp)}">?</span>
+          <input type="text" id="topoSearch" placeholder="장비 이름 / IP / 그룹 찾기" value="${escapeHtml(topoSearch)}" style="width:220px">
+          <span id="topoSearchCount" style="font-size:13px;color:var(--chrome-text-dim)"></span>
         </div>
+        ${topoModeMsg ? `<div class="sub" style="flex-basis:100%;color:var(--chrome-text-faint);order:3">${topoModeMsg}</div>` : ''}
         ${CURRENT_ROLE_RANK >= 1 ? `
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:none">
           <button type="button" class="btn${topoLinkMode?' primary':''}" id="topoLinkModeBtn" style="white-space:nowrap">${topoLinkMode?'연결선 그리기 종료':'연결선 그리기'}</button>
@@ -2497,16 +2515,6 @@ function renderTopologySkeleton(){
           <button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap" title="직접 옮긴 위치를 지우고 연결 관계대로 다시 배치">자동 배치</button>
           ${loadTopoHiddenNodes().length ? `<button type="button" class="btn" id="topoShowHiddenBtn" style="white-space:nowrap">숨긴 장비 ${loadTopoHiddenNodes().length}개 표시</button>` : ''}
         </div>` : ''}
-      </div>
-      <div class="topo-bar">
-        <input type="text" id="topoSearch" placeholder="장비 이름 / IP / 그룹 찾기" value="${escapeHtml(topoSearch)}" style="width:240px">
-        <span id="topoSearchCount" style="font-size:13px;color:var(--chrome-text-dim)"></span>
-        <span style="margin-left:auto;display:flex;gap:4px;align-items:center">
-          <button type="button" class="btn" id="topoZoomOutBtn" title="축소" style="padding:6px 12px">−</button>
-          <span id="topoZoomPct" style="min-width:48px;text-align:center;font-size:13px;color:var(--chrome-text)">100%</span>
-          <button type="button" class="btn" id="topoZoomInBtn" title="확대" style="padding:6px 12px">+</button>
-          <button type="button" class="btn" id="topoFitBtn" title="모든 장비가 보이게">화면 맞춤</button>
-        </span>
       </div>
       ${hint}
       ${topoAddPanelOpen ? `
@@ -2524,6 +2532,12 @@ function renderTopologySkeleton(){
       </div>` : ''}
       <div class="topo-impact-bar" id="topoImpactBar" style="display:none"></div>
       <div class="topo-wrap">
+        <div class="topo-zoom">
+          <button type="button" class="btn" id="topoZoomOutBtn" title="축소 (Ctrl+휠)" style="padding:5px 11px">−</button>
+          <span id="topoZoomPct" style="min-width:44px;text-align:center;font-size:13px;color:var(--chrome-text)">100%</span>
+          <button type="button" class="btn" id="topoZoomInBtn" title="확대 (Ctrl+휠)" style="padding:5px 11px">+</button>
+          <button type="button" class="btn" id="topoFitBtn" title="모든 장비가 한 화면에 보이게" style="padding:5px 10px">화면 맞춤</button>
+        </div>
         <div class="topo-canvas${topoLinkMode?' link-mode':''}">
           <div class="topo-stage">
             ${boxesHtml}
@@ -2532,7 +2546,7 @@ function renderTopologySkeleton(){
           </div>
         </div>
       </div>
-      <div class="topo-legend" style="margin-top:12px">
+      <div class="topo-legend" style="margin-top:8px">
         <div class="l"><span class="ln" style="border-top:2px solid #22d3ee"></span>장비가 알려준 연결 (LLDP/CDP)</div>
         <div class="l"><span class="ln" style="border-top:2px dashed #7c8db5"></span>MAC 표로 추정한 연결</div>
         <div class="l"><span class="ln" style="border-top:2px solid #c7cede"></span>직접 그린 연결</div>
@@ -2543,10 +2557,10 @@ function renderTopologySkeleton(){
         <div class="l"><span class="ln" style="border-top:2px solid #7c8db5;opacity:.45"></span>하루 넘게 확인 안 된 연결</div>
       </div>
     </div>
-    <div class="grid grid-3" id="topo-detail-cards"></div>
   `;
   const canvasEl = $('.topo-canvas', el);
   const wrapEl = $('.topo-wrap', el);
+  if(topoResizeObs){ topoResizeObs.disconnect(); topoResizeObs.observe(wrapEl); }
   if(topoView) topoApplyView(); else topoFit();
   topoApplySearch(false);
   const search = $('#topoSearch');
@@ -2563,10 +2577,13 @@ function renderTopologySkeleton(){
     node.addEventListener('mouseleave', ()=>{ $('#topoTip').classList.remove('show'); topoShowWhatIf(null); });
     node.addEventListener('dragstart', e=> e.preventDefault());
     node.addEventListener('mousedown', e=>{ e.stopPropagation(); startTopoDrag(e, node); });
+    // 아이콘 크기는 Shift+휠일 때만(그냥 휠을 돌리다 아이콘이 커지고 작아지는 일이 없게, 2026-12-21).
+    // Shift를 누르면 브라우저가 세로 휠을 가로(deltaX)로 바꿔 보내기도 해서 둘 다 본다.
     node.addEventListener('wheel', e=>{
+      if(!e.shiftKey || e.ctrlKey || CURRENT_ROLE_RANK < 1) return;
       e.preventDefault(); e.stopPropagation();
       const id = node.dataset.node;
-      const delta = e.deltaY < 0 ? 4 : -4;
+      const delta = (e.deltaY || e.deltaX) < 0 ? 4 : -4;
       // 이 노드가 드래그로 선택된 여러 개 중 하나라면 선택된 전체에 같은
       // delta를 적용 -- 아니면 기존처럼 이 노드 하나만.
       const ids = (topoSelectedNodes.size > 1 && topoSelectedNodes.has(id)) ? [...topoSelectedNodes] : [id];
@@ -2602,6 +2619,7 @@ function renderTopologySkeleton(){
       if(!selecting){
         canvasEl.classList.add('panning');
         topoView = {s: v0.s, tx: v0.tx + ev.clientX - sx, ty: v0.ty + ev.clientY - sy};
+        topoAutoFit = false;
         topoApplyView();
         return;
       }
@@ -2627,12 +2645,14 @@ function renderTopologySkeleton(){
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   });
-  // 휠: 아이콘 위면 그 아이콘 크기(위 node 리스너), 고른 아이콘이 있으면 고른 것 전체 크기,
-  // 아니면 마우스 위치를 중심으로 확대/축소.
+  // 휠(2026-12-21 변경): 그냥 돌리면 지도도 아이콘도 바뀌지 않는다(사용자 요청 -- 스크롤하다 전체가
+  // 늘었다 줄었다 했음). Ctrl+휠 = 마우스 위치를 중심으로 확대/축소, Shift+휠 = 고른 아이콘 크기.
   canvasEl.addEventListener('wheel', e=>{
+    if(!e.ctrlKey && !e.shiftKey) return;
     e.preventDefault();
-    if(topoSelectedNodes.size > 0 && CURRENT_ROLE_RANK >= 1){
-      applyTopoSizeDelta([...topoSelectedNodes], e.deltaY < 0 ? 4 : -4);
+    if(e.shiftKey && !e.ctrlKey){
+      if(topoSelectedNodes.size === 0 || CURRENT_ROLE_RANK < 1) return;
+      applyTopoSizeDelta([...topoSelectedNodes], (e.deltaY || e.deltaX) < 0 ? 4 : -4);
       $('#topoTip').classList.remove('show');
       return;
     }
