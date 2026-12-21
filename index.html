@@ -374,13 +374,16 @@
   .topo-stage.plan .topo-util{font-size:calc(11px * var(--inv,1));stroke-width:calc(3.5px * var(--inv,1))}
   .topo-stage.plan .topo-node .node-name{background:rgba(15,23,42,.78);padding:1px 6px;border-radius:4px;color:#e2e8f0}
   .topo-stage.plan .topo-node .node-pcs{background:rgba(15,23,42,.78);padding:0 6px;border-radius:4px}
-  .topo-tabs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
-  .topo-tab{padding:5px 12px;border-radius:999px;border:1px solid var(--border-strong);background:transparent;color:var(--chrome-text-dim);font-size:13px;cursor:pointer;white-space:nowrap}
+  .topo-toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:-6px 0 10px}
+  .topo-toolbar .btn{padding:3px 9px;font-size:12px;line-height:1.5}
+  .topo-toolbar select,.topo-toolbar input{width:auto;padding:3px 6px;font-size:12px}
+  .topo-tb-sep{width:1px;height:18px;background:var(--border-strong);margin:0 4px}
+  .topo-tabs{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+  .topo-tab{padding:3px 10px;border-radius:999px;border:1px solid var(--border-strong);background:transparent;color:var(--chrome-text-dim);font-size:12px;line-height:1.5;cursor:pointer;white-space:nowrap}
   .topo-tab:hover{color:var(--chrome-text);border-color:var(--accent)}
   .topo-tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
   .topo-tab.add{border-style:dashed}
   .topo-plan-tools{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .topo-plan-tools select,.topo-plan-tools input{width:auto;padding:5px 8px;font-size:13px}
   .topo-plan-empty{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:5;padding:7px 14px;border-radius:8px;background:rgba(15,23,42,.88);color:var(--chrome-text);font-size:13px;pointer-events:none;white-space:nowrap}
   .topo-canvas svg.links{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;shape-rendering:geometricPrecision}
   .topo-canvas svg.links line.dim{opacity:.15}
@@ -2612,8 +2615,7 @@ function topoApplySearch(center){
     }
   }
 }
-function topoPlanTabsHtml(plan){
-  if(!TOPO_PLANS.length && CURRENT_ROLE_RANK < 1) return '';
+function topoPlanToolsHtml(plan){
   const edit = CURRENT_ROLE_RANK >= 1;
   let tools = '';
   if(plan && edit && topoPlanRenaming){
@@ -2639,12 +2641,16 @@ function topoPlanTabsHtml(plan){
       <button type="button" class="btn" id="topoPlanDeleteBtn">도면 삭제</button>
     </span>`;
   }
-  return `<div class="topo-tabs">
+  return tools;
+}
+function topoPlanTabsHtml(plan){
+  if(!TOPO_PLANS.length && CURRENT_ROLE_RANK < 1) return '';
+  const edit = CURRENT_ROLE_RANK >= 1;
+  return `<span class="topo-tabs">
     <button type="button" class="topo-tab${plan ? '' : ' on'}" data-plan="" title="장비끼리 실제 연결을 자동으로 그린 그림">연결도</button>
     ${TOPO_PLANS.map(p => `<button type="button" class="topo-tab${plan && plan.id === p.id ? ' on' : ''}" data-plan="${p.id}" title="${escapeHtml(p.group ? '그룹: ' + p.group : '도면')}">${escapeHtml(p.name)}</button>`).join('')}
     ${edit ? `<button type="button" class="topo-tab add" id="topoPlanAddBtn" title="층·건물 도면 그림을 올려 그 위에 장비를 놓습니다">+ 도면 올리기</button>` : ''}
-    ${tools}
-  </div>`;
+  </span>`;
 }
 function topoPlanPanelHtml(){
   const lab = 'display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-faint)';
@@ -2690,18 +2696,21 @@ function renderTopologySkeleton(){
           <span id="topoSearchCount" style="font-size:13px;color:var(--chrome-text-dim)"></span>
         </div>
         ${topoModeMsg ? `<div class="sub" style="flex-basis:100%;color:var(--chrome-text-faint);order:3">${topoModeMsg}</div>` : ''}
+      </div>
+      <div class="topo-toolbar">
         ${CURRENT_ROLE_RANK >= 1 ? `
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:none">
           <button type="button" class="btn${topoLinkMode?' primary':''}" id="topoLinkModeBtn" style="white-space:nowrap">${topoLinkMode?'연결선 그리기 종료':'연결선 그리기'}</button>
           <button type="button" class="btn" id="topoAddIconBtn" style="white-space:nowrap">아이콘 추가</button>
           <span style="display:flex;align-items:center;gap:2px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:2px" title="전체 아이콘 크기">
-            <button type="button" class="btn" id="topoSizeAllDownBtn" style="white-space:nowrap;padding:6px 10px" title="전체 아이콘 축소">전체 −</button>
-            <button type="button" class="btn" id="topoSizeAllUpBtn" style="white-space:nowrap;padding:6px 10px" title="전체 아이콘 확대">전체 +</button>
+            <button type="button" class="btn" id="topoSizeAllDownBtn" style="white-space:nowrap" title="전체 아이콘 축소">전체 −</button>
+            <button type="button" class="btn" id="topoSizeAllUpBtn" style="white-space:nowrap" title="전체 아이콘 확대">전체 +</button>
           </span>
           ${topoSelectedNodes.size > 0 ? `<button type="button" class="btn" id="topoSelClearBtn" style="white-space:nowrap">선택 해제 (${topoSelectedNodes.size})</button>` : ''}
           ${plan ? '' : `<button type="button" class="btn" id="topoResetLayoutBtn" style="white-space:nowrap" title="직접 옮긴 위치를 지우고 연결 관계대로 다시 배치">자동 배치</button>`}
           ${!plan && loadTopoHiddenNodes().length ? `<button type="button" class="btn" id="topoShowHiddenBtn" style="white-space:nowrap">숨긴 장비 ${loadTopoHiddenNodes().length}개 표시</button>` : ''}
-        </div>` : ''}
+        ` : ''}
+        ${TOPO_PLANS.length || CURRENT_ROLE_RANK >= 1 ? `${CURRENT_ROLE_RANK >= 1 ? '<span class="topo-tb-sep"></span>' : ''}${topoPlanTabsHtml(plan)}` : ''}
+        ${topoPlanToolsHtml(plan)}
       </div>
       ${hint}
       ${topoAddPanelOpen ? `
@@ -2717,7 +2726,6 @@ function renderTopologySkeleton(){
         <button type="button" class="btn primary" id="topoAddIconConfirm">추가</button>
         <button type="button" class="btn" id="topoAddIconCancel">취소</button>
       </div>` : ''}
-      ${topoPlanTabsHtml(plan)}
       ${topoPlanPanelOpen && CURRENT_ROLE_RANK >= 1 ? topoPlanPanelHtml() : ''}
       <div class="topo-impact-bar" id="topoImpactBar" style="display:none"></div>
       <div class="topo-wrap">
