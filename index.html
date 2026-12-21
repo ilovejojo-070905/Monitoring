@@ -7004,7 +7004,7 @@ function pcGroupForm(g){
     <div style="font-weight:600;margin-bottom:8px">${g.id?`"${escapeHtml(g.name)}" 그룹 수정`:'새 그룹'}</div>
     <div style="display:flex;gap:12px;flex-wrap:wrap">
       <div class="field" style="width:220px"><label>그룹 이름 (예: 영업팀, 본관 3층)</label><input type="text" id="pcgrp-name" maxlength="40" value="${escapeHtml(g.name)}"></div>
-      <div class="field" style="width:110px"><label>순서 (작을수록 먼저)</label><input type="number" id="pcgrp-sort" value="${g.sort||0}"></div>
+      <div class="field"><label style="white-space:nowrap">순서 (작을수록 먼저)</label><input type="number" id="pcgrp-sort" style="width:90px" value="${g.sort||0}"></div>
       <div class="field" style="width:200px"><label>PC 상태 아이콘</label><select id="pcgrp-tray-sel"><option value="inherit" ${g.tray===null||g.tray===undefined?'selected':''}>기본값 따름 (${PCGROUPS&&PCGROUPS.trayDefault?'켬':'끔'})</option><option value="1" ${g.tray===true?'selected':''}>켬</option><option value="0" ${g.tray===false?'selected':''}>끔</option></select></div>
       <div class="field" style="flex:1;min-width:200px"><label>메모</label><input type="text" id="pcgrp-note" maxlength="200" value="${escapeHtml(g.note||'')}"></div>
     </div>
