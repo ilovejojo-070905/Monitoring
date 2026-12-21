@@ -3458,6 +3458,32 @@ def test_pc_security_scale_alert_grouping():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_agent_check_ui_rows():
+    """PC 에이전트 1.9.1 점검 창(2026-12-21): 점검 결과를 [정상]/[주의]/[문제]로 나누는 규칙."""
+    import agent_check_ui as ui
+    good = {'ip': '10.0.0.5', 'gateway': '10.0.0.1', 'nic': {'linkMbps': 1000}, 'gwPing': {'ms': 2, 'loss': 0},
+            'internetTcpMs': 9, 'serverTcpMs': 3, 'dns': {'ok': True, 'ms': 20, 'servers': ['10.0.0.2']},
+            'cpu': 20, 'mem': 40, 'disks': [{'mount': 'C:\\', 'freePct': 50, 'freeGB': 100}],
+            'processes': {'topCpu': [{'name': 'chrome.exe', 'cpu': 12}]}, 'systemErrors': {'count': 3}}
+    rows = ui.check_rows(good)
+    check('CU1 healthy PC -> no warn/bad, summary says no problem',
+          not [r for r in rows if r[0] in ('warn', 'bad')] and ui.summary_text(rows).startswith('문제 없음'), rows)
+    check('CU2 drive shown as C: (Korean font draws backslash as won sign), .exe trimmed',
+          ('ok', '디스크 C:', '남은 공간 50%  (100GB)') in rows and ('info', 'CPU 많이 쓰는 프로그램', 'chrome(12%)') in rows, rows)
+    bad = dict(good, gwPing={'ms': None, 'loss': 100}, dns={'ok': False, 'servers': []}, serverTcpMs=None,
+               internetTcpMs=None, mem=95, wifi={'ssid': 'Office', 'signalPct': 30},
+               disks=[{'mount': 'D:\\', 'freePct': 5, 'freeGB': 3}], systemErrors={'count': 40})
+    lv = {label: level for level, label, _ in ui.check_rows(bad)}
+    check('CU3 no gateway / DNS fail / no server = problem; weak wifi, full disk, high memory, many errors, no internet = check',
+          [lv['게이트웨이 응답'], lv['DNS(이름 찾기)'], lv['InfraSight 서버']] == ['bad'] * 3
+          and [lv['연결'], lv['디스크 D:'], lv['메모리'], lv['Windows 오류 기록'], lv['인터넷']] == ['warn'] * 5, lv)
+    rows = ui.check_rows(bad)
+    check('CU4 summary counts problems and checks', ui.summary_text(rows).startswith('문제 3개, 확인 필요 5개'), ui.summary_text(rows))
+    check('CU5 result text uses tabs and CRLF for the Windows text box',
+          ui.rows_text(rows[:2]) == '[정보]\t이 PC\t10.0.0.5   (게이트웨이 10.0.0.1)\r\n[주의]\t연결\t무선 Office  신호 30%')
+    check('CU6 empty result does not crash', ui.check_rows(None)[0][1] == '이 PC')
+
+
 def test_pc_install_code():
     """짧은 설치 주소(2026-12-21): /agent 에서 6자리 설치 번호로 PC 에이전트 설치 파일 받기 -- 기간, 틀린 번호 막기, 권한."""
     test_dir = tempfile.mkdtemp(prefix='infrasight_pccode_')
@@ -6196,7 +6222,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
-        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code,
+        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,

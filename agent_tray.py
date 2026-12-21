@@ -340,7 +340,8 @@ class AgentTray:
             if exe and os.path.exists(exe):
                 try:
                     import subprocess
-                    subprocess.Popen([exe, '--check'], creationflags=0x00000010)   # CREATE_NEW_CONSOLE: 점검 결과 창
+                    # 1.9.1부터 점검 결과는 창(agent_check_ui)으로 보여 주므로 명령 창 없이 실행 (CREATE_NO_WINDOW)
+                    subprocess.Popen([exe, '--check'], creationflags=0x08000000)
                 except Exception:
                     pass
             return

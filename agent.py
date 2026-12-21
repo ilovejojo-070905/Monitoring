@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.9.0'
+AGENT_VERSION = '1.9.1'
 
 _START_TIME = time.time()
 SILENT = False
@@ -1964,15 +1964,26 @@ class PcMonitor:
         return _http_post_json(self.server, '/api/pc-agent/report', rep, timeout=15)
 
 
-def run_full_check(server):
-    """전체 점검 -- 1분 보고 항목 + DNS, ping 4회, 프록시, 최근 Windows 오류, 상위 프로세스."""
+def run_full_check(server, progress=None):
+    """전체 점검 -- 1분 보고 항목 + DNS, ping 4회, 프록시, 최근 Windows 오류, 상위 프로세스.
+    progress(퍼센트, 지금 하는 일)를 주면 단계마다 알려 준다 (1.9.1 점검 창의 진행 막대)."""
     import random
     import re
     import socket
+
+    def step(pct, text):
+        if progress:
+            try:
+                progress(pct, text)
+            except Exception:
+                pass
     t_start = time.time()
+    step(5, '네트워크 연결 정보를 읽는 중...')
     gw, local_ip = default_route()
     res = {'ts': int(t_start * 1000), 'gateway': gw, 'ip': local_ip, 'nic': active_nic(local_ip), 'wifi': wifi_info()}
+    step(15, '게이트웨이(공유기·스위치) 응답을 확인하는 중...')
     res['gwPing'] = dict(zip(('ms', 'loss'), ping_stats(gw, count=4)))
+    step(35, '인터넷과 InfraSight 서버 연결을 확인하는 중...')
     res['internetPing'] = dict(zip(('ms', 'loss'), ping_stats('8.8.8.8', count=2)))
     try:
         host = urllib.parse.urlparse(server).hostname
@@ -1980,6 +1991,7 @@ def run_full_check(server):
     except Exception:
         res['serverTcpMs'] = None
     res['internetTcpMs'] = tcp_ms(*INTERNET_TEST)
+    step(50, 'DNS(이름 찾기)를 확인하는 중...')
     servers = []
     if IS_WINDOWS:
         out = _run_text(['powershell', '-NoProfile', '-Command',
@@ -2005,6 +2017,7 @@ def run_full_check(server):
         pass
     dns['ms'] = round((time.time() - t0) * 1000)
     res['dns'] = dns
+    step(65, '프록시 설정과 최근 Windows 오류 기록을 확인하는 중...')
     if IS_WINDOWS:
         try:
             import winreg
@@ -2024,6 +2037,7 @@ def run_full_check(server):
         for s in srcs:
             by[s] = by.get(s, 0) + 1
         res['systemErrors'] = {'count': len(srcs), 'bySource': dict(sorted(by.items(), key=lambda kv: -kv[1])[:8])}
+    step(80, '프로그램·디스크·CPU·메모리를 확인하는 중...')
     try:
         res['processes'] = top_processes(8)
     except Exception:
@@ -2336,7 +2350,8 @@ def create_check_shortcut():
         return
     exe = installed_exe_path()
     ps = ("$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'InfraSight 네트워크 점검.lnk')); "
-          f"$s.TargetPath='{exe}'; $s.Arguments='--check'; $s.WorkingDirectory='{os.path.dirname(exe)}'; $s.Description='느릴 때 눌러서 점검'; $s.Save()")
+          f"$s.TargetPath='{exe}'; $s.Arguments='--check'; $s.WorkingDirectory='{os.path.dirname(exe)}'; $s.Description='느릴 때 눌러서 점검'; "
+          "$s.WindowStyle=7; $s.Save()")   # 7 = 최소화 -- 1.9.1부터 점검은 창으로 보여 주므로 명령 창은 숨긴다
     _run_text(['powershell', '-NoProfile', '-Command', ps], timeout=20)
 
 
@@ -2440,6 +2455,26 @@ def main():
             embedded_cfg = dict(embedded_cfg, token=existing_cfg.get('token'))
 
     if args.check:
+        # 1.9.1(2026-12-21, 사용자 요청 "cmd 창이 뜨는데 설치마법사처럼 그런 화면으로"): Windows에서는
+        # 명령 창 대신 점검 창(agent_check_ui.py: 진행 막대 + 항목별 결과)을 띄운다.
+        if IS_WINDOWS and AGENT_MODE == 'pc' and existing_cfg.get('token'):
+            import agent_check_ui
+            agent_check_ui.hide_own_console()
+
+            def _work(progress):
+                chk = run_full_check(existing_cfg['server'], progress)
+                progress(92, '결과를 관리자에게 보내는 중...')
+                try:
+                    mon = PcMonitor(existing_cfg['server'], existing_cfg['token'])
+                    rep = mon.build_report()
+                    rep['check'] = chk
+                    mon.send(rep)
+                    sent = '점검을 마쳤고, 결과를 관리자에게 보냈습니다.'
+                except Exception as e:
+                    sent = f'점검을 마쳤지만 결과를 서버로 보내지 못했습니다: {e}'
+                return chk, sent
+            if agent_check_ui.run(_work):
+                return
         if AGENT_MODE != 'pc' or not existing_cfg.get('token'):
             print('[agent] PC 에이전트가 설치·등록된 PC에서만 점검할 수 있습니다.')
         else:
