@@ -482,6 +482,14 @@ Invoke-Native { & $pythonExe -m pip install --quiet --disable-pip-version-check 
 # 넘어갔음 -- 나중에 서버가 아예 안 뜨는 원인 불명의 실패로만 나타남.
 if ($LASTEXITCODE -ne 0) { throw "pip install 실패 (종료 코드 $LASTEXITCODE). 네트워크 연결이나 디스크 공간을 확인해주세요." }
 Write-Ok '설치 완료'
+# 운영 전용 Python(<설치 폴더>\python): 방금 맞춘 패키지 버전 그대로 설치 폴더 안에 복사해 둔다 --
+# 이후 서버/패치는 이것만 쓰므로 같은 PC의 다른 Python 프로그램과 서로 영향이 없다. 실패해도 설치는
+# 계속된다(그때는 예전처럼 공용 Python으로 돌고, 다음 패치 때 다시 만든다).
+if (-not (Test-Path (Join-Path $InstallDir 'python'))) {
+    Write-Ok '운영 전용 Python을 만드는 중입니다 (1~2분)...'
+    Invoke-Native { & $pythonExe (Join-Path $InstallDir 'ops\private_python.py') build --install-dir $InstallDir }
+    if ($LASTEXITCODE -eq 0) { Write-Ok '운영 전용 Python 준비 완료' } else { Write-Warn2 '운영 전용 Python을 만들지 못해 공용 Python으로 실행합니다' }
+}
 
 # ------------------------------------------------------------- [5] 인증서 --
 Write-Step '[5/10] HTTPS 인증서 발급 (이 PC의 LAN IP 기준)'

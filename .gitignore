@@ -59,3 +59,8 @@ ops/run-supervisor-hidden.vbs
 
 # 서버 상태 아이콘 빌드 전용 가상환경 (서버 Python과 분리 -- ops/build-tray.ps1)
 .venv-tray/
+
+# 운영 전용 Python (ops/private_python.py가 설치 폴더 안에 만든다)
+python/
+python.new/
+python.old-*/

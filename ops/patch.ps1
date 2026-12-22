@@ -226,6 +226,26 @@ function Resolve-ExeAndAddToPath([string]$cmd, [string[]]$searchGlobs) {
 
 $gitExe    = Resolve-ExeAndAddToPath 'git'    @("$env:ProgramFiles\Git\cmd\git.exe")
 $pythonExe = Resolve-ExeAndAddToPath 'python' @("$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe")
+# supervisor.ps1의 Get-PrivatePython과 같다(그쪽 주석 참고): 운영 전용 Python(<설치 폴더>\python)이
+# 있고 필요한 패키지가 import되면 그 경로, 아니면 $null.
+function Get-PrivatePython([string]$root) {
+    $exe = Join-Path $root 'python\python.exe'
+    if (-not (Test-Path $exe)) { return $null }
+    $env:PYTHONNOUSERSITE = '1'
+    try {
+        $p = Start-Process -FilePath $exe -ArgumentList '-c "import flask, waitress, pysnmp, cryptography, apscheduler"' -WindowStyle Hidden -PassThru
+        $null = $p.Handle
+        if ($p.WaitForExit(60000) -and $p.ExitCode -eq 0) { return $exe }
+        if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+    } catch {}
+    Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue
+    return $null
+}
+# 운영 전용 Python이 있으면 백업/패키지 설치/복원 모두 그쪽으로만 한다 -- 공용 Python(개발/ERP와
+# 함께 쓰는 것)에는 더 이상 아무것도 설치하지 않는다.
+$basePythonExe = $pythonExe
+$privatePy = Get-PrivatePython $InstallDir
+if ($privatePy) { $pythonExe = $privatePy }
 
 # 기존 설치의 자동 시작 작업이 "로그인했을 때만 실행"(Interactive)이면
 # "로그인하지 않아도 실행"(S4U)으로 바꾼다 -- 재부팅 후 아무도 로그인하지
@@ -379,6 +399,20 @@ if ((Test-Path (Split-Path $caDst)) -and -not (Test-Path $caDst) -and (Test-Path
 }
 
 Write-Step '[3/5] 파이썬 패키지 확인 (requirements.txt)'
+if ($privatePy) {
+    Write-Ok "운영 전용 Python 사용: $privatePy"
+} elseif (Test-Path (Join-Path $InstallDir 'python')) {
+    Write-Warn2 '운영 전용 Python(python 폴더)이 검사에 실패해 공용 Python을 그대로 씁니다 (python 폴더를 지우고 다시 패치하면 새로 만듭니다)'
+} else {
+    # 처음 한 번: 공용 Python에 지금 필요한 패키지를 맞춘 뒤(예전과 같은 동작), 그 버전 그대로
+    # 설치 폴더 안에 복사해 운영 전용 Python을 만든다(인터넷에서 받지 않음, 1~2분).
+    Invoke-Native { & $basePythonExe -m pip install --quiet --disable-pip-version-check -r (Join-Path $InstallDir 'requirements.txt') }
+    Write-Ok '운영 전용 Python을 만드는 중입니다 (처음 한 번, 1~2분)...'
+    Invoke-Native { & $basePythonExe (Join-Path $InstallDir 'ops\private_python.py') build --install-dir $InstallDir }
+    $privatePy = Get-PrivatePython $InstallDir
+    if ($privatePy) { $pythonExe = $privatePy; Write-Ok "운영 전용 Python 준비 완료: $privatePy" }
+    else { Write-Warn2 '운영 전용 Python을 만들지 못해 공용 Python을 그대로 씁니다 (다음 패치 때 다시 시도)' }
+}
 Invoke-Native { & $pythonExe -m pip install --quiet --disable-pip-version-check -r (Join-Path $InstallDir 'requirements.txt') }
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir 'backups') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir 'config-backups') | Out-Null

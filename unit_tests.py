@@ -3458,6 +3458,40 @@ def test_pc_security_scale_alert_grouping():
         shutil.rmtree(test_dir, ignore_errors=True)
 
 
+def test_private_python():
+    """운영 전용 Python(2026-12-22): requirements에서 의존성을 따라가는 규칙과, site-packages 밖 파일은 복사하지 않는 규칙."""
+    import importlib.util, tempfile, pathlib
+    from importlib import metadata
+    spec = importlib.util.spec_from_file_location('private_python', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ops', 'private_python.py'))
+    pp = importlib.util.module_from_spec(spec); spec.loader.exec_module(pp)
+    names = list(pp.req_names(['flask==3.1.3', '# 주석', '', 'pyasn1==0.6.5  # 고정', '-r other.txt', 'foo; extra == "x"', 'Py_Yaml>=6']))
+    check('PP1 requirements lines -> names (comments/options/extras skipped)', names == ['flask', 'pyasn1', 'Py_Yaml'], names)
+
+    class D:
+        def __init__(self, name, requires): self.metadata, self.requires = {'Name': name}, requires
+    fake = {'a': D('A', ['B>=1', 'C; extra == "dev"', 'win-only; sys_platform == "win32"']), 'b': D('B', ['A']), 'win-only': D('win-only', None)}
+    def find(n):
+        k = pp.canon(n)
+        if k not in fake: raise metadata.PackageNotFoundError(n)
+        return fake[k]
+    found, missing = pp.closure(['A', 'zzz'], find)
+    check('PP2 closure follows deps once, skips extras, reports missing', sorted(found) == ['a', 'b', 'win-only'] and missing == ['zzz'], (sorted(found), missing))
+
+    with tempfile.TemporaryDirectory() as td:
+        site = os.path.join(td, 'Lib', 'site-packages'); os.makedirs(os.path.join(site, 'pkg')); os.makedirs(os.path.join(td, 'Scripts'))
+        for f in ('pkg/__init__.py', '../../Scripts/tool.exe'):
+            pathlib.Path(site, f).write_text('x')
+        class F(str):
+            def locate(self): return pathlib.Path(site, self)
+        class Dist: files = [F('pkg/__init__.py'), F('../../Scripts/tool.exe'), F('pkg/gone.py')]
+        out = [rel.replace('\\', '/') for _, rel in pp.site_files(Dist, site)]
+        check('PP3 only files inside site-packages that exist are copied (no Scripts/*.exe)', out == ['pkg/__init__.py'], out)
+        class NoRecord: files = None; metadata = {'Name': 'x'}
+        try: pp.site_files(NoRecord, site); raised = False
+        except RuntimeError: raised = True
+        check('PP4 a package without RECORD stops the build instead of copying half', raised)
+
+
 def test_agent_check_ui_rows():
     """PC 에이전트 1.9.1 점검 창(2026-12-21): 점검 결과를 [정상]/[주의]/[문제]로 나누는 규칙."""
     import agent_check_ui as ui
@@ -6233,7 +6267,7 @@ def main():
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
-        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows,
+        test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows, test_private_python,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,

@@ -37,7 +37,26 @@ function Resolve-ToolExe([string]$cmd, [string[]]$globs) {
     }
     return $null
 }
+# 운영 전용 Python(<설치 폴더>\python, ops\private_python.py가 만든다)이 있고 필요한 패키지가
+# import되면 그걸 쓴다 -- 개발/ERP와 같은 Python을 함께 쓰지 않게(패치/패키지 변경이 서로 영향 없음).
+# 없거나 깨졌으면 $null -> 예전처럼 PATH의 Python을 쓴다(되돌리기 = python 폴더 이름만 바꾸면 됨).
+function Get-PrivatePython([string]$root) {
+    $exe = Join-Path $root 'python\python.exe'
+    if (-not (Test-Path $exe)) { return $null }
+    $env:PYTHONNOUSERSITE = '1'     # 사용자 폴더(%APPDATA%\Python)의 패키지도 섞이지 않게
+    try {
+        $p = Start-Process -FilePath $exe -ArgumentList '-c "import flask, waitress, pysnmp, cryptography, apscheduler"' -WindowStyle Hidden -PassThru
+        $null = $p.Handle
+        if ($p.WaitForExit(60000) -and $p.ExitCode -eq 0) { return $exe }
+        if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+    } catch {}
+    Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue
+    return $null
+}
 $PythonExe = Resolve-ToolExe 'python' @("$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe", "$env:ProgramFiles\Python3*\python.exe")
+$PrivatePython = Get-PrivatePython $ProjectRoot
+$PrivatePythonBroken = (-not $PrivatePython) -and (Test-Path (Join-Path $ProjectRoot 'python\python.exe'))
+if ($PrivatePython) { $PythonExe = $PrivatePython }
 $CaddyExe  = Resolve-ToolExe 'caddy'  @("$env:LOCALAPPDATA\Microsoft\WinGet\Links\caddy.exe", "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\CaddyServer.Caddy_*\caddy.exe", "$env:ProgramFiles\Caddy\caddy.exe")
 $MkcertExe = Resolve-ToolExe 'mkcert' @("$env:LOCALAPPDATA\Microsoft\WinGet\Links\mkcert.exe", "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\FiloSottile.mkcert_*\mkcert*.exe")
 if (-not $PythonExe) { throw "python.exe를 PATH에서 찾을 수 없습니다. Python 설치 후 PATH에 추가되어 있는지 확인하세요." }
@@ -174,6 +193,9 @@ if (-not (Try-AcquireLock)) {
 Remove-Item $StopMarker -ErrorAction SilentlyContinue
 
 Write-Log 'INFO' "===== supervisor 시작 (PID $PID) ====="
+if ($PrivatePython) { Write-Log 'INFO' "운영 전용 Python 사용: $PythonExe" }
+elseif ($PrivatePythonBroken) { Write-Log 'WARN' "운영 전용 Python(python 폴더)이 검사에 실패해 공용 Python으로 시작합니다: $PythonExe" }
+else { Write-Log 'INFO' "공용 Python 사용: $PythonExe" }
 
 # ---------- process management ----------
 $backend = $null

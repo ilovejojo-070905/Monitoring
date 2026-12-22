@@ -39,8 +39,13 @@ if (Test-Path $LockFile) {
 # 파일만 보고 "실행 중 아님"으로 판단해 조용히 건너뛰었던 것). InfraSight는
 # 머신당 하나만 돌아가게 설계되어 있으므로(포트가 고정) 이름/커맨드라인으로
 # 걸리는 건 이 설치 소유든 아니든 전부 정리하는 게 맞다.
+# 단, 다른 프로그램의 server.py(예: 같은 PC의 D:\ERP\server.py처럼 경로를 붙여 실행된 것)는
+# 건드리지 않는다 -- InfraSight는 항상 설치 폴더에서 상대경로 'server.py'로 띄우거나(supervisor),
+# 이 설치의 운영 전용 Python(<설치 폴더>\python\python.exe)으로 띄운다.
+$privatePy = Join-Path $ProjectRoot 'python\python.exe'
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*server.py*' } |
+    Where-Object { ($_.ExecutablePath -and $_.ExecutablePath -ieq $privatePy) -or
+                   ($_.CommandLine -match '(^|[\s"])server\.py("|\s|$)') } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Get-Process caddy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 

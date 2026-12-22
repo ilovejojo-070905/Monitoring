@@ -27,6 +27,8 @@ if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { Write-Host "파일을 
 
 $python = (Get-Command python -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*WindowsApps*' } | Select-Object -First 1).Source
 if (-not $python) { $python = (Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1).FullName }
+$privatePython = Join-Path $InstallDir 'python\python.exe'     # 운영 전용 Python이 있으면 그것(서버와 같은 패키지)
+if (Test-Path $privatePython) { $python = $privatePython; $env:PYTHONNOUSERSITE = '1' }
 if (-not $python) { Write-Host 'Python을 찾을 수 없습니다. InfraSight를 먼저 설치해주세요.' -ForegroundColor Red; exit 1 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
