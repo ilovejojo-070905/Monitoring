@@ -33,6 +33,9 @@ qrcode==8.0
 # are hard to catch without opening the file in real Acrobat/Excel).
 reportlab==5.0.1
 openpyxl==3.1.5
+# reportlab이 함께 설치하는 이미지 부품. 12.3.0의 취약점 44건(CVE-2026-112393 등, 조작된 이미지를 열 때)이
+# 13.0.0에서 해결되어 버전을 고정한다 (2026-12-22, 운영 전용 Python에만 설치됨).
+pillow==13.0.0
 # Windows 이벤트 로그 에러 조회: psutil has no Event Log support at all (it's a
 # Windows-specific API, same reason win_service_iter() for the services card
 # needed no extra dependency -- psutil calls the Service Control Manager
