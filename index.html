@@ -3951,7 +3951,7 @@ let PCF_LAST = null, PCF_INFLIGHT = false, PCF_GEN = 0;
 // PCF_GEN을 올려서 진행 중이던 진단 응답이나 "지금 점검" 대기가 비운 화면을 다시 채우지 않게 한다.
 function pcfResetView(){
   closePcfDetail();
-  PCF_LAST = null; PCF_FILTER = 'all'; PCF_PAGE = 0;
+  PCF_LAST = null; PCF_FILTER = 'all'; PCF_PAGE = 0; PCF_GROUP = '';
   ['#pcf-q', '#pcf-at', '#pcf-list-q'].forEach(id=>{ const el = $(id); if(el) el.value = ''; });
   $$('#pcf-list-filter .chip-btn').forEach(x=>x.classList.toggle('active', x.dataset.f==='all'));
   renderPcfList();
@@ -3995,13 +3995,14 @@ function renderPcFinderSkeleton(){
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>PC 에이전트 설치된 PC</h3><span class="sub" id="pcf-list-sub">불러오는 중...</span></div>
         <div class="search-box" style="margin-left:auto"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="pcf-list-q" placeholder="PC 이름 / 사용자 / IP"></div>
+          <input id="pcf-list-q" placeholder="PC 이름 / 사용자 / IP / 그룹"></div>
       </div>
       <div class="chip-row" id="pcf-list-filter" style="margin-bottom:10px">
         <button type="button" class="chip-btn active" data-f="all">전체</button>
         <button type="button" class="chip-btn" data-f="online">온라인</button>
         <button type="button" class="chip-btn" data-f="offline">오프라인</button>
         <button type="button" class="chip-btn" data-f="issue">이상 있음</button>
+        <select id="pcf-list-group" title="부서·위치 그룹으로 거르기 (PC 그룹 메뉴에서 만든 그룹)" style="max-width:240px;display:none"><option value="">전체 그룹</option></select>
       </div>
       <div id="pcf-list" style="overflow-x:auto"></div>
       <div class="pcf-pager" id="pcf-list-pager"></div>
@@ -4021,6 +4022,7 @@ function renderPcFinderSkeleton(){
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
   $('#pcf-now-btn').addEventListener('click', ()=>{ $('#pcf-at').value = ''; if($('#pcf-q').value.trim()) pcFinderSearch($('#pcf-q').value); });
   $('#pcf-list-q').addEventListener('input', ()=>{ PCF_PAGE = 0; renderPcfList(); });
+  $('#pcf-list-group').addEventListener('change', e=>{ PCF_GROUP = e.target.value; PCF_PAGE = 0; renderPcfList(); });
   $$('#pcf-list-filter .chip-btn').forEach(b=>b.addEventListener('click', ()=>{
     PCF_FILTER = b.dataset.f; PCF_PAGE = 0;
     $$('#pcf-list-filter .chip-btn').forEach(x=>x.classList.toggle('active', x===b));
@@ -4031,6 +4033,24 @@ function renderPcFinderSkeleton(){
 let PCF_LIST = null, PCF_LIST_AT = 0, PCF_SETUP_LOADED = false;
 // 목록 필터/페이지 -- PC 수백 대를 한 번에 그리지 않는다.
 let PCF_FILTER = 'all', PCF_PAGE = 0;
+// 그룹 거르기 (사용자 요청 2026-12-22, PC 보안 현황과 같은 방식): '' 전체, 'none' 그룹 없음, 그 외 그룹 id
+let PCF_GROUP = '';
+function renderPcfGroupSelect(all){
+  const sel = $('#pcf-list-group'); if(!sel) return;
+  const st = new Map();       // 그룹 id -> {name, n, issue} (목록에 실제로 있는 그룹만)
+  all.forEach(x=>{ const k = x.groupId ? String(x.groupId) : 'none'; const s = st.get(k) || {name: x.group || '그룹 없음', n: 0, issue: 0}; s.n++; if(pcfHasIssue(x)) s.issue++; st.set(k, s); });
+  const hasGroups = [...st.keys()].some(k=>k !== 'none');
+  sel.style.display = hasGroups ? '' : 'none';
+  if(!hasGroups){ PCF_GROUP = ''; sel.innerHTML = '<option value="">전체 그룹</option>'; return; }
+  // 순서: PC 그룹 메뉴의 순서(불러와져 있으면), 아니면 이름 순. '그룹 없음'은 맨 끝.
+  const order = new Map(((PCGROUPS && PCGROUPS.groups) || []).map((g, i)=>[String(g.id), i]));
+  const keys = [...st.keys()].filter(k=>k !== 'none').sort((a, b)=> ((order.has(a)?order.get(a):1e9) - (order.has(b)?order.get(b):1e9)) || st.get(a).name.localeCompare(st.get(b).name, 'ko'));
+  if(st.has('none')) keys.push('none');
+  if(PCF_GROUP && !st.has(PCF_GROUP)) PCF_GROUP = '';
+  const label = s => `${s.name} (${s.n}대${s.issue ? ` · 이상 ${s.issue}` : ''})`;
+  sel.innerHTML = '<option value="">전체 그룹</option>' + keys.map(k=>`<option value="${escapeHtml(k)}">${escapeHtml(label(st.get(k)))}</option>`).join('');
+  sel.value = PCF_GROUP;
+}
 const PCF_PAGE_SIZE = 50;
 // "이상 있음": 지금 보고 기준으로 판정 기준을 넘는 값이 하나라도 있는 온라인 PC (pc_agents.py 기준과 같음)
 function pcfHasIssue(x){
@@ -4047,20 +4067,24 @@ async function loadPcfList(){
   try{
     const r = await apiFetch('/api/pc-agents'); if(!r.ok) throw new Error();
     PCF_LIST = await r.json();
+    // 그룹 선택 칸을 PC 그룹 메뉴의 순서대로 보여주려고 그룹 목록도 한 번 받아 둔다
+    if(!PCGROUPS && PCF_LIST.items.some(x=>x.groupId)){ const g = await apiFetch('/api/pc-groups').catch(()=>null); if(g && g.ok) PCGROUPS = await g.json(); }
   }catch(e){ PCF_LIST = PCF_LIST || {items:[], online:0, total:0}; }
   renderPcfList();
 }
 function renderPcfList(){
   const box = $('#pcf-list'); if(!box || !PCF_LIST) return;
   const q = ($('#pcf-list-q')?.value||'').toLowerCase();
-  const all = PCF_LIST.items;
+  renderPcfGroupSelect(PCF_LIST.items);
+  // 그룹을 고르면 위 칩의 개수(온라인/오프라인/이상 있음)도 그 그룹 안에서 센다
+  const all = PCF_LIST.items.filter(x=> !PCF_GROUP || (PCF_GROUP === 'none' ? !x.groupId : String(x.groupId) === PCF_GROUP));
   const nIssue = all.filter(pcfHasIssue).length, nOn = all.filter(x=>x.online).length;
   const cnt = {all: all.length, online: nOn, offline: all.length - nOn, issue: nIssue};
   const label = {all:'전체', online:'온라인', offline:'오프라인', issue:'이상 있음'};
   $$('#pcf-list-filter .chip-btn').forEach(b=>{ b.textContent = `${label[b.dataset.f]} ${cnt[b.dataset.f]}`; });
   const pass = {all:()=>true, online:x=>x.online, offline:x=>!x.online, issue:pcfHasIssue}[PCF_FILTER] || (()=>true);
   // 이상 있는 PC → 온라인 → 이름 순
-  const items = all.filter(pass).filter(x=>!q || [x.hostname,x.user,x.ip].some(v=>String(v||'').toLowerCase().includes(q)))
+  const items = all.filter(pass).filter(x=>!q || [x.hostname,x.user,x.ip,x.group].some(v=>String(v||'').toLowerCase().includes(q)))
     .sort((a,b)=> (pcfHasIssue(b)-pcfHasIssue(a)) || ((b.online?1:0)-(a.online?1:0)) || String(a.hostname||'').localeCompare(String(b.hostname||''), 'ko'));
   $('#pcf-list-sub').textContent = `${PCF_LIST.total}대 중 ${PCF_LIST.online}대 온라인 · 1분마다 보고 · 행을 누르면 진단 결과 창이 열립니다`;
   const pager = $('#pcf-list-pager'); if(pager) pager.innerHTML = '';
@@ -4075,11 +4099,12 @@ function renderPcfList(){
       <button type="button" class="btn" data-pg="${PCF_PAGE+1}" ${PCF_PAGE>=pages-1?'disabled':''}>다음</button>`;
     pager.querySelectorAll('button[data-pg]').forEach(b=>b.addEventListener('click', ()=>{ PCF_PAGE = +b.dataset.pg; renderPcfList(); }));
   }
+  const pcfShowGroup = PCF_LIST.items.some(x=>x.groupId);     // 그룹을 하나도 안 만들었으면 칸을 숨긴다
   const pct = (v, warn) => v==null ? '<span style="color:var(--text-faint)">-</span>' : `<span style="color:${v>=warn?'var(--warn)':'inherit'}">${fmt0(v)}%</span>`;
-  box.innerHTML = `<table class="data pcf-table" style="width:100%;font-size:13px"><thead><tr><th>상태</th><th>PC 이름</th><th>사용자</th><th>IP</th><th>CPU</th><th>메모리</th><th>C: 여유</th><th>연결</th><th>게이트웨이</th><th>느려짐(24h)</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
+  box.innerHTML = `<table class="data pcf-table" style="width:100%;font-size:13px"><thead><tr><th>상태</th><th>PC 이름</th>${pcfShowGroup ? '<th>그룹</th>' : ''}<th>사용자</th><th>IP</th><th>CPU</th><th>메모리</th><th>C: 여유</th><th>연결</th><th>게이트웨이</th><th>느려짐(24h)</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
     ${shown.map(x=>`<tr data-pcf-q="${escapeHtml(x.ip||x.hostname||'')}">
       <td><span class="pill ${x.online?'good':'neutral'}"><span class="dot"></span>${x.online?'온라인':'오프라인'}</span></td>
-      <td class="name">${escapeHtml(x.hostname||'-')}</td><td>${escapeHtml(x.user||'-')}</td><td class="mono">${escapeHtml(x.ip||'-')}</td>
+      <td class="name">${escapeHtml(x.hostname||'-')}</td>${pcfShowGroup ? `<td>${escapeHtml(x.group||'-')}</td>` : ''}<td>${escapeHtml(x.user||'-')}</td><td class="mono">${escapeHtml(x.ip||'-')}</td>
       <td>${pct(x.cpu, 90)}</td><td>${pct(x.mem, 90)}</td>
       <td>${x.diskFreePct==null ? '-' : `<span style="color:${x.diskFreePct<10?'var(--warn)':'inherit'}">${fmt0(x.diskFreePct)}%</span>`}</td>
       <td>${x.wireless ? `무선 ${x.wifiSignal!=null ? `<span style="color:${x.wifiSignal<40?'var(--warn)':'inherit'}">${fmt0(x.wifiSignal)}%</span>` : ''}` : (x.linkMbps ? `유선 <span style="color:${x.linkMbps<=100?'var(--warn)':'inherit'}">${fmt0(x.linkMbps)}M</span>` : '-')}</td>
