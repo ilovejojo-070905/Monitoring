@@ -329,6 +329,12 @@ function Restart-InfraSightProcesses {
         (New-Object -ComObject WScript.Shell).Run($supervisorCmd, 0, $false) | Out-Null
     }
     Start-Sleep -Seconds 4
+    # 서버가 떠 있는 동안 pip가 부품을 올리면, 쓰는 중이던 옛 파일(.pyd)은 지우지 못하고
+    # site-packages\~xxx 폴더로 옮겨만 둔다(2026-12-22 Pillow 13 때 실측). 옛 서버가 내려간 지금 정리한다.
+    try {
+        Get-ChildItem (Join-Path $InstallDir 'python\Lib\site-packages') -Directory -Filter '~*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {}
 }
 
 # 신규(2026-10-17, "패치 후 핵심 기능 헬스체크를 수행한다"): supervisor.ps1
