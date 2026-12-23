@@ -1113,6 +1113,11 @@ async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout
 
     fdb_port = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
     fdb_status = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
+    # Cisco: 기본 커뮤니티로는 VLAN 1의 MAC만 보인다 -> VLAN 목록이 있으면 VLAN마다 따로 묻는다.
+    cisco_vlans = await _cisco_vlan_ids(engine, ip, auth_data, port, timeout)
+    if cisco_vlans is not None:
+        return await _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout,
+                                             cisco_vlans, fdb_port, fdb_status, base_port_ifindex)
     if not fdb_port:
         return []
     pvid = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1Q_PVID, timeout=timeout)
@@ -1132,6 +1137,82 @@ async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout
             'ifName': str(if_descr.get(if_index_s) or '') if if_index_s else '',
             'vlanId': _safe_int(pvid.get(bridge_port_s)),
         })
+    return entries
+
+
+# Cisco VLAN별 MAC 표 (2026-12-23, "새로 설치한 곳 스위치는 포트를 눌러도 MAC이 안 보임").
+# Cisco(IOS)는 BRIDGE-MIB를 VLAN마다 따로 갖고 있어서, 기본 커뮤니티로 물으면 VLAN 1의
+# MAC만 돌려준다 -- PC들이 다른 VLAN에 있으면 MAC 표가 텅 빈다. Cisco가 정한 방법대로
+# 등록된 커뮤니티 뒤에 "@<VLAN번호>"를 붙여 VLAN마다 묻는다(읽기 전용, 설정 변경 없음).
+# 실측(2026-12-23, C2960S 12.2(55)SE5): 기본=VLAN 1과 같은 결과, "@20"/"@222"는 그 VLAN에
+# 속한 브리지 포트만 돌려줌(29행 -> 1행) = VLAN 컨텍스트가 실제로 적용됨을 확인.
+# VLAN 목록은 CISCO-VTP-MIB vtpVlanState(인덱스 "<관리도메인>.<VLAN>", 1=operational).
+# v1/v2c 커뮤니티일 때만 -- SNMPv3는 contextName 방식이라 이번 범위 밖(이전과 동일 동작).
+OID_CISCO_VTP_VLAN_STATE = '1.3.6.1.4.1.9.9.46.1.3.1.1.2'
+CISCO_VTP_VLAN_OPERATIONAL = '1'
+CISCO_RESERVED_VLANS = frozenset((1002, 1003, 1004, 1005))  # FDDI/Token Ring 기본 VLAN -- 실사용 없음
+CISCO_VLAN_CONTEXT_MAX = 64  # 5분마다 VLAN당 3번 walk -- VLAN이 아주 많은 코어 스위치 부담 상한
+
+
+async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout):
+    """Cisco VTP VLAN 목록(1/1002~1005 제외). Cisco가 아니거나(응답 없음) v3면 None --
+    호출부는 None이면 예전 방식 그대로 동작한다."""
+    if not isinstance(auth_data, CommunityData):
+        return None
+    raw = await _snmp_walk(engine, ip, auth_data, port, OID_CISCO_VTP_VLAN_STATE, timeout=timeout)
+    if not raw:
+        return None
+    ids = set()
+    for suffix, state in raw.items():
+        last = suffix.split('.')[-1]
+        if last.isdigit() and str(state) == CISCO_VTP_VLAN_OPERATIONAL:
+            ids.add(int(last))
+    return sorted(v for v in ids if v != 1 and v not in CISCO_RESERVED_VLANS)
+
+
+def _fdb_entries(fdb_port, fdb_status, base_port_ifindex, if_descr, vlan_id):
+    """dot1dTpFdbTable 한 벌 -> [{mac, ifIndex, ifName, vlanId}] (learned만)."""
+    entries = []
+    for mac_suffix, bridge_port in fdb_port.items():
+        if str(fdb_status.get(mac_suffix, '')) != DOT1D_FDB_STATUS_LEARNED:
+            continue
+        mac = _mac_from_oid_suffix(mac_suffix)
+        if not mac:
+            continue
+        if_index = base_port_ifindex.get(str(bridge_port))
+        if_index_s = str(if_index) if if_index is not None else None
+        entries.append({
+            'mac': mac,
+            'ifIndex': if_index_s,
+            'ifName': str(if_descr.get(if_index_s) or '') if if_index_s else '',
+            'vlanId': vlan_id,
+        })
+    return entries
+
+
+async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout,
+                                  vlans, fdb_port, fdb_status, base_port_ifindex):
+    """기본 컨텍스트(=VLAN 1) 결과 + VLAN마다 "<커뮤니티>@<VLAN>"으로 물은 결과."""
+    entries = _fdb_entries(fdb_port or {}, fdb_status or {}, base_port_ifindex or {}, if_descr, 1)
+    seen = {e['mac'] for e in entries}
+    community = auth_data.communityName
+    mp_model = auth_data.message_processing_model
+    for vid in vlans[:CISCO_VLAN_CONTEXT_MAX]:
+        ctx = CommunityData(f'{community}@{vid}', mpModel=mp_model)
+        bp, ok = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_BASE_PORT_IFINDEX,
+                                  timeout=timeout, return_status=True)
+        if not bp:
+            if not ok:
+                break  # 무응답 = 이 장비가 "@VLAN"을 안 받음 -- 나머지 VLAN도 같으니 그만 묻는다
+            continue  # 이 VLAN에 속한 포트 없음
+        fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
+        if not fp:
+            continue
+        fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
+        for e in _fdb_entries(fp, fs, bp, if_descr, vid):
+            if e['mac'] not in seen:
+                seen.add(e['mac'])
+                entries.append(e)
     return entries
 
 

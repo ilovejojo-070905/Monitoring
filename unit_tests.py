@@ -165,6 +165,61 @@ def test_collect_mac_vlan_table_prefers_dot1q_when_available():
           by_mac)
 
 
+def test_collect_mac_cisco_per_vlan():
+    # 2026-12-23: Cisco는 기본 커뮤니티로 VLAN 1의 MAC만 보여서 "<커뮤니티>@<VLAN>"으로
+    # VLAN마다 다시 묻는다. 합성 장비: VLAN 1(기본)=MAC 1개, VLAN 20=MAC 2개(하나는 VLAN 1과
+    # 중복), VLAN 30=포트 없음, VLAN 1002(예약)는 묻지 않아야 함.
+    if_descr = {'10001': 'Gi1/0/1', '10002': 'Gi1/0/2', '10003': 'Gi1/0/3'}
+    asked = []
+    per_comm = {
+        'pub': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'1': 10001, '2': 10002, '3': 10003},
+                sc.OID_DOT1D_TP_FDB_PORT: {'0.1.2.3.4.5': 1}, sc.OID_DOT1D_TP_FDB_STATUS: {'0.1.2.3.4.5': '3'},
+                sc.OID_DOT1Q_TP_FDB_PORT: {},
+                sc.OID_CISCO_VTP_VLAN_STATE: {'1.1': 1, '1.20': 1, '1.30': 1, '1.40': 2, '1.1002': 1}},
+        'pub@20': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'2': 10002, '3': 10003},
+                   sc.OID_DOT1D_TP_FDB_PORT: {'0.1.2.3.4.5': 2, '0.1.2.3.4.6': 3, '0.1.2.3.4.7': 3},
+                   sc.OID_DOT1D_TP_FDB_STATUS: {'0.1.2.3.4.5': '3', '0.1.2.3.4.6': '3', '0.1.2.3.4.7': '4'}},
+        'pub@30': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {}},
+    }
+
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(auth_data.communityName)
+        r = per_comm.get(auth_data.communityName, {}).get(oid, {})
+        return (r, True) if return_status else r
+
+    orig = sc._snmp_walk
+    sc._snmp_walk = fake_walk
+    try:
+        auth = sc.CommunityData('pub', mpModel=1)
+        entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', auth, 161, if_descr, timeout=1.0))
+    finally:
+        sc._snmp_walk = orig
+    by_mac = {e['mac']: e for e in entries}
+    check('A13 Cisco: VLAN 1 (default community) + VLAN 20 (pub@20) MACs both collected, duplicates kept once',
+          len(entries) == 2 and by_mac['00:01:02:03:04:05']['vlanId'] == 1
+          and by_mac.get('00:01:02:03:04:06') == {'mac': '00:01:02:03:04:06', 'ifIndex': '10003', 'ifName': 'Gi1/0/3', 'vlanId': 20},
+          entries)
+    check('A14 Cisco: non-operational(40) and reserved(1002) VLANs not asked',
+          'pub@40' not in asked and 'pub@1002' not in asked and 'pub@1' not in asked and 'pub@30' in asked, sorted(set(asked)))
+
+    # "@VLAN"을 안 받는 장비(무응답)면 첫 VLAN에서 멈추고 기본 결과만 돌려준다.
+    asked.clear()
+
+    async def silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(auth_data.communityName)
+        if '@' in auth_data.communityName:
+            return ({}, False) if return_status else {}
+        r = per_comm['pub'].get(oid, {})
+        return (r, True) if return_status else r
+    sc._snmp_walk = silent_walk
+    try:
+        entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0))
+    finally:
+        sc._snmp_walk = orig
+    check('A15 Cisco: device ignoring community@vlan -> stops after first VLAN, default VLAN 1 MACs kept',
+          len(entries) == 1 and [c for c in asked if '@' in c] == ['pub@20'], (entries, asked))
+
+
 def test_replace_mac_table():
     dev = 'unittest_mac_dev'
     conn = storage.get_db()
@@ -6261,7 +6316,7 @@ def test_topology_switch_pcs():
 def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
-        test_mac_vlan_from_dot1q_oid_suffix, test_collect_mac_vlan_table_prefers_dot1q_when_available,
+        test_mac_vlan_from_dot1q_oid_suffix, test_collect_mac_vlan_table_prefers_dot1q_when_available, test_collect_mac_cisco_per_vlan,
         test_replace_mac_table,
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
