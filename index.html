@@ -333,6 +333,13 @@
   .chip-btn{background:var(--sidebar-bg);border:1px solid transparent;color:#fff;font-size:13px;font-weight:600;padding:7px 14px;border-radius:20px;transition:all .15s}
   .chip-btn.active{background:var(--chip-active);color:#fff;border-color:transparent;box-shadow:0 4px 14px var(--chip-active-shadow)}
   .chip-row{display:flex;gap:8px;flex-wrap:wrap}
+  /* 화면 위쪽 탭 줄 (알림 채널) -- 누른 탭의 내용만 아래에 보인다 */
+  .subtabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+  .subtab{background:var(--surface-2);border:1px solid var(--border-strong);color:var(--text);font-size:14px;font-weight:600;padding:6px 14px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;transition:background .15s,color .15s}
+  .subtab:hover{background:#e6ebf4}
+  .subtab.active{background:var(--sidebar-bg);border-color:var(--sidebar-bg);color:#fff}
+  .subtab .tab-on{width:7px;height:7px;border-radius:50%;background:var(--good);display:none}
+  .subtab.on .tab-on{display:inline-block}
 
   .search-box{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--input-border);border-radius:20px;padding:6px 12px;min-width:220px;transition:border-color .15s,box-shadow .15s}
   .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
@@ -7810,14 +7817,63 @@ function renderChannelsSkeleton(){
   wireChannelHandlers();
   wireEscalationHandlers();
   wireReportScheduleHandlers();
-  $$('#view-channels .card-head.collapsible').forEach(head=>{
-    const wrap = document.getElementById(head.dataset.collapse);
-    head.addEventListener('click', (e)=>{
-      if(e.target.closest('label')) return; // "사용" 체크박스 클릭은 접고 펴기와 무관하게 동작
-      const collapsed = !head.classList.contains('collapsed');
-      head.classList.toggle('collapsed', collapsed);
-      if(wrap) wrap.classList.toggle('collapsed', collapsed);
-    });
+  wireChannelTabs();
+}
+// 알림 채널의 하위 항목(이메일·Slack·카카오톡...)을 화면 위쪽 탭으로 바꿔 보여준다.
+// 카드는 그대로 두고 접기/펴기만 없애서, 누른 탭의 카드 하나만 펼친 채로 보인다.
+const CH_TABS = [
+  {body:'ch-smtp-body', label:'이메일', on:'ch-smtp-enabled'},
+  {body:'ch-slack-body', label:'Slack', on:'ch-slack-enabled'},
+  {body:'ch-kakao-body', label:'카카오톡', on:'ch-kakao-enabled'},
+  {body:'ch-kakaobiz-body', label:'카카오 알림톡', on:'ch-kakaobiz-enabled'},
+  {body:'ch-sms-body', label:'SMS', on:'ch-sms-enabled'},
+  {body:'esc-body', label:'에스컬레이션', on:'esc-enabled'},
+  {body:'rs-body', label:'정기 보고서'},
+];
+let CH_TAB = 'ch-smtp-body';
+function wireChannelTabs(){
+  const view = $('#view-channels');
+  const bar = document.createElement('div');
+  bar.className = 'subtabs';
+  bar.id = 'ch-tabs';
+  bar.setAttribute('role', 'tablist');
+  const tabs = [];
+  CH_TABS.forEach(t=>{
+    const head = view.querySelector(`.card-head[data-collapse="${t.body}"]`);
+    const card = head && head.closest('.card');
+    if(!card) return;
+    head.classList.remove('collapsible', 'collapsed');
+    const chev = head.querySelector('.chev'); if(chev) chev.style.display = 'none';
+    const wrap = document.getElementById(t.body); if(wrap) wrap.classList.remove('collapsed');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'subtab';
+    btn.setAttribute('role', 'tab');
+    btn.dataset.chTab = t.body;
+    btn.innerHTML = `${escapeHtml(t.label)}<span class="tab-on" title="사용 중"></span>`;
+    btn.addEventListener('click', ()=>{ CH_TAB = t.body; showChannelTab(); });
+    bar.appendChild(btn);
+    tabs.push({t, card, btn});
+    if(t.on){ const cb = document.getElementById(t.on); if(cb) cb.addEventListener('change', updateChannelTabDots); }
+  });
+  view.prepend(bar);
+  wireChannelTabs.tabs = tabs;
+  if(!tabs.some(x=>x.t.body===CH_TAB) && tabs.length) CH_TAB = tabs[0].t.body;
+  showChannelTab();
+}
+function showChannelTab(){
+  (wireChannelTabs.tabs || []).forEach(({t, card, btn})=>{
+    const sel = t.body === CH_TAB;
+    card.style.display = sel ? '' : 'none';
+    btn.classList.toggle('active', sel);
+    btn.setAttribute('aria-selected', sel ? 'true' : 'false');
+  });
+}
+// 탭 이름 옆 초록 점 = 그 채널의 "사용"이 켜져 있음
+function updateChannelTabDots(){
+  (wireChannelTabs.tabs || []).forEach(({t, btn})=>{
+    const cb = t.on && document.getElementById(t.on);
+    btn.classList.toggle('on', !!(cb && cb.checked));
   });
 }
 function wireChannelHandlers(){
@@ -8162,6 +8218,7 @@ async function loadChannelSettings(){
   const esc = await escR.json();
   $('#esc-enabled').checked = esc.enabled;
   $('#esc-minseverity').value = esc.minSeverity || 'crit';
+  updateChannelTabDots();
   renderEscalationTiers();
   populateReportScheduleTargetOptions();
   renderReportScheduleList();
@@ -10700,7 +10757,9 @@ setInterval(tickClock, 1000);
   if(kakaoAuthResult){
     const kakaoReason = new URLSearchParams(location.search).get('kakaoReason');
     history.replaceState(null, '', location.pathname);
+    CH_TAB = 'ch-kakao-body'; // 알림 채널 화면을 카카오톡 탭으로 연다
     switchView('channels');
+    showChannelTab();
     const kakaoHead = $('#view-channels [data-collapse="ch-kakao-body"]');
     const kakaoWrap = $('#ch-kakao-body');
     if(kakaoHead) kakaoHead.classList.remove('collapsed');
