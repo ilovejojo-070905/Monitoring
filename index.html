@@ -3994,7 +3994,7 @@ function closePcfDetail(){
 $('#pcfDetailCloseBtn').addEventListener('click', closePcfDetail);
 $('#pcfDetailOverlay').addEventListener('click', closePcfDetail);
 document.addEventListener('keydown', e=>{ if(e.key==='Escape' && $('#pcfDetailModal').classList.contains('show')) closePcfDetail(); });
-let PCF_TAB = 'search', pcfTabs = null;
+let PCF_TAB = 'list', pcfTabs = null;
 function renderPcFinderSkeleton(){
   $('#view-pcfinder').innerHTML = `
     <div id="pcf-search-wrap">
@@ -4040,8 +4040,8 @@ function renderPcFinderSkeleton(){
     </div>`;
   // 알림 채널 화면처럼 하위 항목을 화면 위쪽 탭으로 보여준다. 설치 탭은 관리자에게만 나타난다(카드가 보일 때).
   pcfTabs = setupViewTabs($('#view-pcfinder'), 'pcf-tabs', [
-    {key:'search', el:'#pcf-search-wrap', label:'PC 찾기'},
     {key:'list', el:'#pcf-list-card', label:'설치된 PC 목록'},
+    {key:'search', el:'#pcf-search-wrap', label:'PC 찾기'},
     {key:'setup', body:'pcf-setup-wrap', label:'PC 에이전트 설치'},
   ], PCF_TAB, k=>{ PCF_TAB = k; });
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
