@@ -4487,7 +4487,7 @@ function pcFinderResultHtml(j){
   const extraCard = (locs.length > 1 || others.length) ? `<div class="card" style="min-width:0"><div class="card-head"><h3>참고 정보</h3></div>
     ${locs.length > 1 ? `<div style="font-size:13px;color:var(--text-dim);margin-bottom:4px">이 MAC을 학습한 모든 스위치 포트 (장비 수가 가장 적은 포트를 실제 연결 위치로 판단)</div>
       <div style="display:flex;flex-direction:column;gap:3px;font-size:13px;margin-bottom:10px">${locs.map(l=>`<div><b>${escapeHtml(l.deviceName)}</b> <span class="mono">${escapeHtml(l.ifName||l.ifIndex||'-')}</span> <span style="color:var(--text-faint)">· 장비 ${l.portMacCount}대${l.vlan!=null?` · VLAN ${escapeHtml(l.vlan)}`:''}</span></div>`).join('')}</div>` : ''}
-    ${others.length ? `<div style="font-size:13px;color:var(--text-dim);margin-bottom:4px">같은 포트에서 보이는 다른 장비 MAC</div><div class="mono" style="font-size:13px;display:flex;flex-wrap:wrap;gap:4px 12px">${others.map(m=>escapeHtml(m.mac)).join('')}</div>` : ''}
+    ${others.length ? `<div style="font-size:13px;color:var(--text-dim);margin-bottom:6px">같은 포트에서 보이는 다른 장비 MAC (${others.length}개)</div><div style="display:flex;flex-wrap:wrap;gap:6px">${others.map(m=>`<span class="mono" style="font-size:13px;padding:2px 8px;border:1px solid var(--border-strong);border-radius:5px;background:var(--surface-2);white-space:nowrap"${m.vlan_id!=null?` title="VLAN ${escapeHtml(m.vlan_id)}"`:''}>${escapeHtml(m.mac)}</span>`).join('')}</div>` : ''}
   </div>` : '';
   return `
     <div class="card"><div class="card-head" style="align-items:center"><div><h3>진단 결과</h3><span class="sub">${j.pc ? '네트워크 구간 + PC 상태' : '네트워크 구간 (PC 상태는 PC 에이전트 설치 시 함께 표시)'}</span></div>
