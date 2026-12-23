@@ -342,6 +342,10 @@
   .chip-btn{background:var(--sidebar-bg);border:1px solid transparent;color:#fff;font-size:13px;font-weight:600;padding:7px 14px;border-radius:20px;transition:all .15s}
   .chip-btn.active{background:var(--chip-active);color:#fff;border-color:transparent;box-shadow:0 4px 14px var(--chip-active-shadow)}
   .chip-row{display:flex;gap:8px;flex-wrap:wrap}
+  /* 장비 상세의 환경 센서 목록: 칸 높이를 센서 5줄에 딱 맞추고(28px 줄 + 4px 간격) 스크롤도 줄 단위로 멈춰서
+     마지막 줄이 반쯤 잘려 보이지 않게 한다 (센서가 많은 Cisco Nexus 등) */
+  .env-list{display:flex;flex-direction:column;gap:4px;flex:none;height:156px;overflow-y:auto;scroll-snap-type:y mandatory}
+  .env-row{display:flex;justify-content:space-between;align-items:center;font-size:13px;gap:8px;height:28px;flex:none;scroll-snap-align:start}
   /* 화면 위쪽 탭 줄 (알림 채널) -- 누른 탭의 내용만 아래에 보인다 */
   .subtabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
   .subtab{background:var(--surface-2);border:1px solid var(--border-strong);color:var(--text);font-size:14px;font-weight:600;padding:6px 14px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;transition:background .15s,color .15s}
@@ -10110,12 +10114,14 @@ function drawPingDevice(e, catLabel){
   const hasEnv = isSnmp && (Array.isArray(e.envTemps) && e.envTemps.length || Array.isArray(e.envFans) && e.envFans.length || Array.isArray(e.envSupplies) && e.envSupplies.length);
   const envStateColor = s => s==='normal' ? 'var(--good)' : (s==='warning' ? 'var(--warn)' : (s==='critical'||s==='shutdown' ? 'var(--crit)' : 'var(--text-faint)'));
   const envStateLabel = s => ({normal:'정상', warning:'주의', critical:'위험', shutdown:'차단', notPresent:'미설치', unknown:'알수없음'})[s] || s;
+  const envCount = (e.envTemps||[]).filter(t=>t.state!=='notPresent').length + (e.envFans||[]).filter(s=>s!=='notPresent').length
+    + (e.envSupplies||[]).filter(s=>s!=='notPresent').length;
   const envCard = hasEnv ? `
-    <div class="card" style="min-width:0;display:flex;flex-direction:column;height:230px"><div class="card-head"><h3>환경 센서</h3><span class="sub">SNMP 장비 센서 실측</span></div>
-      <div id="env-sensor-list" data-scroll-key="env-sensor-list" style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;overflow-y:auto">
-        ${(e.envTemps||[]).filter(t=>t.state!=='notPresent').map(t=>`<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;gap:8px"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${escapeHtml(t.description||'온도 센서')}${t.valueC!=null ? ` · ${fmt0(t.valueC)}°C` : ''}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(t.state)};color:${envStateColor(t.state)}"><span class="dot" style="background:${envStateColor(t.state)}"></span>${envStateLabel(t.state)}</span></div>`).join('')}
-        ${(e.envFans||[]).filter(s=>s!=='notPresent').map((s,i)=>`<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;gap:8px"><span>팬 ${i+1}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(s)};color:${envStateColor(s)}"><span class="dot" style="background:${envStateColor(s)}"></span>${envStateLabel(s)}</span></div>`).join('')}
-        ${(e.envSupplies||[]).filter(s=>s!=='notPresent').map((s,i)=>`<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;gap:8px"><span>전원 ${i+1}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(s)};color:${envStateColor(s)}"><span class="dot" style="background:${envStateColor(s)}"></span>${envStateLabel(s)}</span></div>`).join('')}
+    <div class="card" style="min-width:0;display:flex;flex-direction:column;height:230px"><div class="card-head"><h3>환경 센서</h3><span class="sub">SNMP 장비 센서 실측${envCount > 5 ? ` · ${envCount}개 (스크롤)` : ""}</span></div>
+      <div id="env-sensor-list" data-scroll-key="env-sensor-list" class="env-list">
+        ${(e.envTemps||[]).filter(t=>t.state!=='notPresent').map(t=>`<div class="env-row"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${escapeHtml(t.description||'온도 센서')}${t.valueC!=null ? ` · ${fmt0(t.valueC)}°C` : ''}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(t.state)};color:${envStateColor(t.state)}"><span class="dot" style="background:${envStateColor(t.state)}"></span>${envStateLabel(t.state)}</span></div>`).join('')}
+        ${(e.envFans||[]).filter(s=>s!=='notPresent').map((s,i)=>`<div class="env-row"><span>팬 ${i+1}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(s)};color:${envStateColor(s)}"><span class="dot" style="background:${envStateColor(s)}"></span>${envStateLabel(s)}</span></div>`).join('')}
+        ${(e.envSupplies||[]).filter(s=>s!=='notPresent').map((s,i)=>`<div class="env-row"><span>전원 ${i+1}</span><span class="pill" style="flex:none;background:transparent;border:1px solid ${envStateColor(s)};color:${envStateColor(s)}"><span class="dot" style="background:${envStateColor(s)}"></span>${envStateLabel(s)}</span></div>`).join('')}
       </div>
     </div>` : '';
 
