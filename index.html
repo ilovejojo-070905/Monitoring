@@ -6202,11 +6202,8 @@ function renderRegister(){
   // device detail drawer instead (see openDrawerFor). This function now only
   // keeps the group-name autocomplete (#f-group-list) on the registration
   // form up to date with whatever groups already exist across all devices.
-  const groupList = $('#f-group-list');
-  if(!groupList) return;
-  const all = [...SERVERS, ...DBS, ...NETS, ...FACS];
-  const distinctGroups = [...new Set(all.map(e=>e.group).filter(Boolean))].sort();
-  groupList.innerHTML = distinctGroups.map(g=>`<option value="${escapeHtml(g)}">`).join('');
+  if(!$('#f-group-list')) return;
+  updateRegGroupDatalist();
   renderGroupsList();
   renderGlobalThresholdsSummary();
   renderMaintWindowsList();
@@ -8963,6 +8960,20 @@ function openUserEditModal(userId, username, role){
 }
 
 /* ================= 2-1 group management ================= */
+// 장비 등록/수정 폼의 그룹 입력 추천 목록(#f-group-list).
+// - 장비에 붙은 그룹뿐 아니라 '장비 그룹' 탭에서 만든 그룹(아직 장비가 없어도)도 넣는다.
+// - 이 화면은 1초마다 다시 그려지므로, 내용이 바뀔 때만 목록을 새로 쓴다. 매번 새로 쓰면
+//   펼쳐 둔 추천 목록이 1초 안에 닫혀서 고를 수가 없었다.
+let REG_GROUP_NAMES = [];
+function updateRegGroupDatalist(){
+  const dl = $('#f-group-list'); if(!dl) return;
+  const all = [...SERVERS, ...DBS, ...NETS, ...FACS];
+  const names = [...new Set([...all.map(e=>e.group).filter(Boolean), ...REG_GROUP_NAMES])].sort((a, b)=> a.localeCompare(b, 'ko'));
+  const key = names.join('\n');
+  if(dl.dataset.key === key) return;
+  dl.dataset.key = key;
+  dl.innerHTML = names.map(g=>`<option value="${escapeHtml(g)}">`).join('');
+}
 async function renderGroupsList(){
   const listEl = $('#grp-list');
   if(!listEl) return;
@@ -8970,11 +8981,14 @@ async function renderGroupsList(){
     const r = await apiFetch('/api/groups');
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || '불러오기 실패');
+    REG_GROUP_NAMES = (j.groups||[]).map(g=>g.name).filter(Boolean);
+    updateRegGroupDatalist();
     if(!j.groups.length){
+      listEl._grpHtml = null;
       listEl.innerHTML = `<div class="empty-note">아직 그룹이 없습니다. 위에서 추가하거나, 장비 등록 시 그룹을 입력하면 자동으로 여기 나타납니다.</div>`;
       return;
     }
-    listEl.innerHTML = `
+    const html = `
       <div class="table-wrap"><table class="data reg-device-table">
         <thead><tr><th>그룹</th><th>설명</th><th>장비 수</th><th>상태</th><th>장애</th><th></th></tr></thead>
         <tbody>
@@ -8998,6 +9012,10 @@ async function renderGroupsList(){
         </tbody>
       </table></div>
     `;
+    // 1초마다 불리므로 내용이 같으면 다시 그리지 않는다 (누르는 순간 버튼이 바뀌어 클릭이 씹히지 않게)
+    if(listEl._grpHtml === html) return;
+    listEl._grpHtml = html;
+    listEl.innerHTML = html;
     $$('[data-del-group]', listEl).forEach(b=> b.addEventListener('click', async ()=>{
       if(b.disabled) return;
       if(!(await showConfirm(`"${b.dataset.delGroup}" 그룹을 삭제할까요?`, {title:'그룹 삭제', okText:'삭제'}))) return;
@@ -9017,6 +9035,7 @@ async function renderGroupsList(){
       });
     }));
   }catch(err){
+    listEl._grpHtml = null;
     listEl.innerHTML = `<div class="empty-note">${escapeHtml(err.message)}</div>`;
   }
 }
