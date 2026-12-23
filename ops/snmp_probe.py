@@ -139,8 +139,45 @@ async def probe(dev):
         if isinstance(names, dict):
             out.append('    ENTITY-SENSOR 행 이름: ' + ', '.join(f'{k}={names.get(k)}' for k in list(ent_sensor)[:15]))
 
-    # 포트맵(슬롯/모듈 배치) 확인용 -- 물리 포트로 판정된 인터페이스 이름.
+    # MAC 주소 표 확인용 (2026-12-23, "새로 설치한 곳 스위치는 포트를 눌러도 MAC이 안 보임").
+    # 수집기는 MAC 표 수집 실패를 조용히 넘기므로(화면엔 그냥 빈 칸), 여기서 실제 수집
+    # 함수를 한 번 돌려 결과/오류/시간과, 어느 표준 테이블이 응답하는지를 남긴다.
     descr_map = r.get('ifDescr') or {}
+    if (dev.get('category') or 'net') == 'net':
+        out.append('  [MAC 주소 표]')
+        try:
+            saved = storage.load_mac_table(dev['id'])
+            out.append(f'    서버에 저장된 MAC 수: {len(saved)}')
+        except Exception as e:
+            out.append(f'    서버에 저장된 MAC 수: 확인 실패 {e}')
+        t1 = time.time()
+        try:
+            rows = await sc._collect_mac_vlan_table(eng, dev['ip'], auth, port, descr_map, timeout=2.0)
+            vlans = sorted({x.get('vlanId') for x in rows if x.get('vlanId') is not None})
+            no_port = sum(1 for x in rows if not x.get('ifName'))
+            out.append(f'    수집기 MAC 수집 1회: {time.time() - t1:.1f}초, {len(rows)}개, VLAN {vlans[:20]}, 포트 이름 못 찾음 {no_port}개')
+        except Exception as e:
+            out.append(f'    수집기 MAC 수집 1회: 오류 {type(e).__name__}: {e} ({time.time() - t1:.1f}초)')
+
+        async def cnt(oid, rows=64):
+            try:
+                res = await sc._snmp_walk(eng, dev['ip'], auth, port, oid, timeout=2.0, max_rows=rows)
+                return f'{len(res)}행' if res else '응답 없음'
+            except Exception as e:
+                return f'오류 {e}'
+        for label, oid in (('Q-BRIDGE dot1qTpFdbPort (VLAN별 MAC)', sc.OID_DOT1Q_TP_FDB_PORT),
+                           ('BRIDGE dot1dTpFdbPort (MAC, VLAN 없음)', sc.OID_DOT1D_TP_FDB_PORT),
+                           ('BRIDGE dot1dBasePortIfIndex (브리지 포트 -> 인터페이스)', sc.OID_DOT1D_BASE_PORT_IFINDEX),
+                           ('Q-BRIDGE dot1qPvid (포트 기본 VLAN)', sc.OID_DOT1Q_PVID)):
+            out.append(f'    {label}: {await cnt(oid)}')
+        # Cisco는 VLAN 목록을 CISCO-VTP-MIB로 준다(인덱스 "1.<VLAN>") -- MAC 표가 VLAN 1만
+        # 보이는지 판단하려고 VLAN 목록만 남긴다(값은 읽기만).
+        vtp = await walk_count(eng, dev['ip'], auth, port, '1.3.6.1.4.1.9.9.46.1.3.1.1.2')
+        if isinstance(vtp, dict) and vtp:
+            ids = sorted(int(k.split('.')[-1]) for k in vtp if k.split('.')[-1].isdigit())
+            out.append(f'    Cisco VLAN 목록(vtpVlanState) {len(ids)}개: {ids[:40]}')
+
+    # 포트맵(슬롯/모듈 배치) 확인용 -- 물리 포트로 판정된 인터페이스 이름.
     if_type = await walk_count(eng, dev['ip'], auth, port, sc.OID_IF_TYPE)
     if isinstance(if_type, dict):
         phys = [str(descr_map.get(k)) for k, t in if_type.items() if str(t) in ('6', '62', '117', '69')]
