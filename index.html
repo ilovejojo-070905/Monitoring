@@ -4916,6 +4916,17 @@ let regCategory = 'server', regMode = 'agent', editingDeviceId = null;
 // finishEditAndReturn()(취소/저장 완료 양쪽의 실제 종료 지점)에서 그
 // 화면으로 되돌아간다.
 let editReturnView = null;
+// 장비 등록 화면 위쪽 탭 (setupViewTabs 참고)
+const REG_TABS = [
+  {key:'form', el:'#reg-main-grid', label:'장비 등록'},
+  {key:'scan', el:'#scan-card', label:'네트워크 자동 스캔'},
+  {key:'group', body:'grp-card-body', label:'장비 그룹'},
+  {key:'threshold', body:'threshold-global-body', label:'임계치 기본값'},
+  {key:'maint', body:'maint-window-body', label:'점검창 자동화'},
+  {key:'license', body:'license-body', label:'소프트웨어 라이선스'},
+  {key:'cfgbk', body:'cfgbk-settings-body', label:'설정 자동 백업'},
+];
+let REG_TAB = 'form', regTabs = null;
 // SNMP connection-test gate (1-3. SNMPv3 등록 UI): a *new* SNMP device can't
 // be registered until a test against these exact field values has passed --
 // reset to false by any change to an SNMP-relevant input. Edits skip this
@@ -4971,7 +4982,7 @@ function renderRegisterSkeleton(){
   const el = $('#view-register');
   el.innerHTML = `
     <div id="reg-edit-overlay"></div>
-    <div class="card">
+    <div class="card" id="scan-card">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>네트워크 자동 스캔</h3><span class="sub">IP 대역을 지정하면 살아있는 장비를 찾아 등록 후보로 보여줍니다</span></div>
         <button type="button" class="btn" id="scan-history-btn" style="margin-left:auto;white-space:nowrap">탐지 이력</button>
@@ -4979,15 +4990,15 @@ function renderRegisterSkeleton(){
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
         <div class="field" style="flex:1;min-width:220px">
           <label>IP 대역</label>
-          <input type="text" id="scan-range" placeholder="예: 192.168.0.0/24 또는 192.168.0.1-254">
+          <input type="text" id="scan-range" placeholder="예: 192.168.0.0/24 또는 192.168.0.1-254" style="height:36px;line-height:34px;font-size:14px;padding:0 10px">
         </div>
-        <button type="button" class="btn primary" id="scan-start-btn" style="padding:9px 16px">스캔 시작</button>
+        <button type="button" class="btn primary" id="scan-start-btn" style="height:36px;padding:0 16px">스캔 시작</button>
       </div>
       <div id="scan-error" style="color:var(--crit);font-size:13px;margin-top:8px"></div>
       <div id="scan-history-panel" style="display:none;margin-top:12px"></div>
       <div id="scan-results" style="margin-top:12px"></div>
     </div>
-    <div class="grid grid-3">
+    <div class="grid grid-3" id="reg-main-grid">
       <div class="card grid-span2" id="reg-form-card">
         <div class="card-head"><div><h3 id="reg-form-title">새 장비 등록</h3><span class="sub" id="reg-form-sub">Agent는 실측 전체 지표, Ping은 도달성, SNMP는 장치 정보와 인터페이스 트래픽까지 실측합니다</span></div></div>
         <div id="edit-mode-banner" style="display:none;align-items:center;gap:10px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:var(--radius-sm);padding:8px 12px;margin-bottom:12px;font-size:13px;color:var(--text)">
@@ -5342,6 +5353,9 @@ function renderRegisterSkeleton(){
     </div>
 
   `;
+  // 하위 항목을 화면 위쪽 탭으로 보여준다 (알림 채널과 같은 방식).
+  // 아래쪽의 접는 제목 연결($$('.card-head.collapsible'))보다 먼저 해야 탭 카드가 접히지 않는다.
+  regTabs = setupViewTabs(el, 'reg-tabs', REG_TABS, REG_TAB, k=>{ REG_TAB = k; });
 
   function updateFormVisibility(){
     $$('#reg-form [data-group]').forEach(g=>{ g.style.display = g.dataset.group===regCategory ? '' : 'none'; });
@@ -5652,6 +5666,7 @@ function renderRegisterSkeleton(){
   function wireFillButtons(container){
     $$('[data-fill-ip]', container).forEach(b=> b.addEventListener('click', ()=>{
       exitEditMode();
+      if(regTabs) regTabs.show('form');
       $('#f-name').value = b.dataset.fillName;
       $('#f-ip').value = b.dataset.fillIp;
       regMode = 'ping';
@@ -5860,6 +5875,7 @@ function renderRegisterSkeleton(){
   $('#reg-edit-overlay').addEventListener('click', finishEditAndReturn);
   window.exitRegisterEditMode = exitEditMode;
   window.startEditDevice = function(entity, cat){
+    if(regTabs) regTabs.show('form'); // 수정 창은 장비 등록 탭 안에 있다
     editingDeviceId = entity.id;
     regCategory = cat;
     regMode = entity.mode;
@@ -6174,8 +6190,8 @@ function renderRegister(){
   // SSH/Telnet 자격증명 입력란(위 f-ssh-control-group)과 같은 이유로
   // ADMIN에게만 보이게 숨긴다 -- PUT 자체도 서버에서 ADMIN 전용이라,
   // 숨기는 건 "안 보이니 혼란 없게"일 뿐 보안 경계는 서버가 담당.
-  const cfgbkSettingsCard = $('#cfgbk-settings-card');
-  if(cfgbkSettingsCard) cfgbkSettingsCard.style.display = CURRENT_ROLE==='ADMIN' ? '' : 'none';
+  // 화면 위쪽 탭으로 바뀐 뒤로는 카드가 아니라 탭을 숨긴다 (카드 표시는 탭이 맡는다)
+  if(regTabs) regTabs.setHidden('cfgbk', CURRENT_ROLE!=='ADMIN');
   // resetNetBulkUi()/clearScanResults()는 여기(renderRegister)가 아니라 switchView()에서만
   // 호출한다 -- renderRegister()는 이 화면을 "다시 보여줄 때"뿐 아니라
   // 메인 폴링 루프(pollTick, 1초마다)가 이 화면에 머무는 동안에도 계속
@@ -7830,52 +7846,74 @@ const CH_TABS = [
   {body:'esc-body', label:'에스컬레이션', on:'esc-enabled'},
   {body:'rs-body', label:'정기 보고서'},
 ];
-let CH_TAB = 'ch-smtp-body';
-function wireChannelTabs(){
-  const view = $('#view-channels');
+let CH_TAB = 'ch-smtp-body', chTabs = null;
+// 화면 위쪽 탭 줄을 만든다 (알림 채널·장비 등록이 같이 쓴다).
+// defs: {key, label, body?(접는 카드의 내용 id), el?(탭 내용 선택자), on?("사용" 체크박스 id)}
+// body로 지정한 카드는 접기/펴기를 없애고 펼친 채로 둔다. 누른 탭의 내용만 보인다.
+function setupViewTabs(view, barId, defs, initial, onChange){
   const bar = document.createElement('div');
   bar.className = 'subtabs';
-  bar.id = 'ch-tabs';
+  bar.id = barId;
   bar.setAttribute('role', 'tablist');
   const tabs = [];
-  CH_TABS.forEach(t=>{
-    const head = view.querySelector(`.card-head[data-collapse="${t.body}"]`);
-    const card = head && head.closest('.card');
-    if(!card) return;
-    head.classList.remove('collapsible', 'collapsed');
-    const chev = head.querySelector('.chev'); if(chev) chev.style.display = 'none';
-    const wrap = document.getElementById(t.body); if(wrap) wrap.classList.remove('collapsed');
+  const api = {cur: initial, tabs,
+    show(key){
+      const ok = x=> !x.hidden;
+      if(!tabs.some(x=>x.d.key===key && ok(x))){ const first = tabs.find(ok); if(first) key = first.d.key; }
+      api.cur = key;
+      tabs.forEach(({d, el, btn})=>{
+        const sel = d.key === key;
+        el.style.display = sel ? '' : 'none';
+        btn.classList.toggle('active', sel);
+        btn.setAttribute('aria-selected', sel ? 'true' : 'false');
+      });
+      if(onChange) onChange(key);
+    },
+    // 권한 때문에 안 보여야 하는 항목은 탭째로 숨긴다 (보던 탭이면 첫 탭으로)
+    setHidden(key, hidden){
+      const t = tabs.find(x=>x.d.key===key);
+      if(!t || !!t.hidden === !!hidden) return;
+      t.hidden = !!hidden;
+      t.btn.style.display = hidden ? 'none' : '';
+      api.show(api.cur);
+    },
+    // 탭 이름 옆 초록 점 = 그 항목의 "사용"이 켜져 있음
+    dots(){
+      tabs.forEach(({d, btn})=>{
+        const cb = d.on && document.getElementById(d.on);
+        btn.classList.toggle('on', !!(cb && cb.checked));
+      });
+    },
+  };
+  defs.forEach(d=>{
+    const head = d.body && view.querySelector(`.card-head[data-collapse="${d.body}"]`);
+    const el = d.el ? view.querySelector(d.el) : (head && head.closest('.card'));
+    if(!el) return;
+    if(head){
+      head.classList.remove('collapsible', 'collapsed');
+      const chev = head.querySelector('.chev'); if(chev) chev.style.display = 'none';
+      const wrap = document.getElementById(d.body); if(wrap) wrap.classList.remove('collapsed');
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'subtab';
     btn.setAttribute('role', 'tab');
-    btn.dataset.chTab = t.body;
-    btn.innerHTML = `${escapeHtml(t.label)}<span class="tab-on" title="사용 중"></span>`;
-    btn.addEventListener('click', ()=>{ CH_TAB = t.body; showChannelTab(); });
+    btn.dataset.tab = d.key;
+    btn.innerHTML = `${escapeHtml(d.label)}<span class="tab-on" title="사용 중"></span>`;
+    btn.addEventListener('click', ()=> api.show(d.key));
     bar.appendChild(btn);
-    tabs.push({t, card, btn});
-    if(t.on){ const cb = document.getElementById(t.on); if(cb) cb.addEventListener('change', updateChannelTabDots); }
+    tabs.push({d, el, btn});
+    if(d.on){ const cb = document.getElementById(d.on); if(cb) cb.addEventListener('change', ()=> api.dots()); }
   });
   view.prepend(bar);
-  wireChannelTabs.tabs = tabs;
-  if(!tabs.some(x=>x.t.body===CH_TAB) && tabs.length) CH_TAB = tabs[0].t.body;
-  showChannelTab();
+  api.show(initial);
+  return api;
 }
-function showChannelTab(){
-  (wireChannelTabs.tabs || []).forEach(({t, card, btn})=>{
-    const sel = t.body === CH_TAB;
-    card.style.display = sel ? '' : 'none';
-    btn.classList.toggle('active', sel);
-    btn.setAttribute('aria-selected', sel ? 'true' : 'false');
-  });
+function wireChannelTabs(){
+  chTabs = setupViewTabs($('#view-channels'), 'ch-tabs', CH_TABS.map(t=>({...t, key:t.body})), CH_TAB, k=>{ CH_TAB = k; });
 }
-// 탭 이름 옆 초록 점 = 그 채널의 "사용"이 켜져 있음
-function updateChannelTabDots(){
-  (wireChannelTabs.tabs || []).forEach(({t, btn})=>{
-    const cb = t.on && document.getElementById(t.on);
-    btn.classList.toggle('on', !!(cb && cb.checked));
-  });
-}
+function showChannelTab(){ if(chTabs) chTabs.show(CH_TAB); }
+function updateChannelTabDots(){ if(chTabs) chTabs.dots(); }
 function wireChannelHandlers(){
   const setStatus = (prefix, text, ok)=>{
     const el = $('#ch-'+prefix+'-status');
