@@ -340,6 +340,9 @@
   .subtab.active{background:var(--sidebar-bg);border-color:var(--sidebar-bg);color:#fff}
   .subtab .tab-on{width:7px;height:7px;border-radius:50%;background:var(--good);display:none}
   .subtab.on .tab-on{display:inline-block}
+  .subtab .tab-badge{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f59e0b;color:#fff;font-size:12px;font-weight:700;line-height:18px;text-align:center;display:none}
+  .subtab .tab-badge.show{display:inline-block}
+  .tab-off{display:none!important}
 
   .search-box{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--input-border);border-radius:20px;padding:6px 12px;min-width:220px;transition:border-color .15s,box-shadow .15s}
   .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
@@ -6275,30 +6278,38 @@ function renderSecuritySkeleton(){
     </div>
   `;
   wireSecurityHandlers();
-  // 알림 채널 화면처럼 제목을 누르면 내용이 아래로 펼쳐진다. 감사 로그 카드는 항상 펼쳐 둔다.
-  $$('.card-head.collapsible', el).forEach(head=>{
-    if(head.dataset.wired) return;
-    head.dataset.wired = '1';
-    head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed')));
-  });
+  // 알림 채널 화면처럼 하위 항목을 화면 위쪽 탭으로 보여준다. 관리자 전용 카드는 권한이 확인되면 탭도 나타난다.
+  secTabs = setupViewTabs(el, 'sec-tabs', SEC_TABS, SEC_TAB, k=>{ SEC_TAB = k; });
 }
+const SEC_TABS = [
+  {key:'totp', body:'sec-totp-wrap', label:'2단계 인증'},
+  {key:'policy', body:'sec-policy-wrap', label:'보안 정책'},
+  {key:'logins', body:'sec-logins-wrap', label:'로그인 승인 · 세션'},
+  {key:'elev', body:'sec-elev-wrap', label:'임시 권한'},
+  {key:'agenttls', body:'sec-agenttls-wrap', label:'에이전트 통신 암호화'},
+  {key:'token', body:'sec-token-wrap', label:'API 토큰'},
+  {key:'audit', el:'#audit-log-card', label:'감사 로그'},
+];
+let SEC_TAB = 'totp', secTabs = null;
 function setSecCard(head, collapsed){
   head.classList.toggle('collapsed', collapsed);
   $('#'+head.dataset.collapse).classList.toggle('collapsed', collapsed);
 }
 function openSecCard(name, scroll){
   const card = $(`#${name}-card`), head = $('.card-head.collapsible', card);
+  if(secTabs) secTabs.show(name); // 화면 위쪽 탭을 그 항목으로
   if(head) setSecCard(head, false);
   if(scroll) card.scrollIntoView({behavior:'smooth'});
 }
-/* 승인을 기다리는 요청 수를 접힌 제목에도 보여주고, 새로 생기면 그 카드를 펼친다(접어 두면 다시 늘 때까지 그대로). */
+/* 승인을 기다리는 요청 수를 카드 제목과 화면 위쪽 탭 이름 옆(주황 숫자)에 보여준다.
+   보던 탭을 갑자기 바꾸지 않도록, 새로 생겨도 탭을 옮기지는 않는다. */
 const secWaiting = {logins:0, elev:0};
 function refreshSecWaiting(){
   for(const [name, n] of [['logins', PENDING_LOGINS], ['elev', PENDING_ELEVATIONS]]){
     const pill = $(`#${name}-wait`);
     pill.textContent = `승인 대기 ${n}`;
     pill.style.display = n ? '' : 'none';
-    if(n > secWaiting[name]) openSecCard(name);
+    if(secTabs) secTabs.setBadge(name, n);
     secWaiting[name] = n;
   }
 }
@@ -7862,14 +7873,16 @@ function setupViewTabs(view, barId, defs, initial, onChange){
   bar.id = barId;
   bar.setAttribute('role', 'tablist');
   const tabs = [];
+  // 탭 내용 숨기기는 tab-off 클래스로 한다. 권한에 따라 카드 자체를 style.display로 숨기는 기존 코드
+  // (예: 보안 화면의 관리자 전용 카드)는 그대로 두고, 그렇게 숨겨진 카드는 탭 버튼도 같이 숨긴다(sync).
+  const ok = x=> !x.hidden && x.el.style.display !== 'none';
   const api = {cur: initial, tabs,
     show(key){
-      const ok = x=> !x.hidden;
       if(!tabs.some(x=>x.d.key===key && ok(x))){ const first = tabs.find(ok); if(first) key = first.d.key; }
       api.cur = key;
       tabs.forEach(({d, el, btn})=>{
         const sel = d.key === key;
-        el.style.display = sel ? '' : 'none';
+        el.classList.toggle('tab-off', !sel);
         btn.classList.toggle('active', sel);
         btn.setAttribute('aria-selected', sel ? 'true' : 'false');
       });
@@ -7880,8 +7893,19 @@ function setupViewTabs(view, barId, defs, initial, onChange){
       const t = tabs.find(x=>x.d.key===key);
       if(!t || !!t.hidden === !!hidden) return;
       t.hidden = !!hidden;
-      t.btn.style.display = hidden ? 'none' : '';
-      api.show(api.cur);
+      api.sync();
+    },
+    sync(){
+      tabs.forEach(t=>{ t.btn.style.display = ok(t) ? '' : 'none'; });
+      const cur = tabs.find(x=>x.d.key===api.cur);
+      if(!cur || !ok(cur)) api.show(api.cur);
+    },
+    // 탭 이름 옆 주황 숫자 (예: 승인 대기 건수). 0이면 안 보인다
+    setBadge(key, n){
+      const t = tabs.find(x=>x.d.key===key); if(!t) return;
+      const b = t.btn.querySelector('.tab-badge');
+      b.textContent = n > 99 ? '99+' : String(n || '');
+      b.classList.toggle('show', n > 0);
     },
     // 탭 이름 옆 초록 점 = 그 항목의 "사용"이 켜져 있음
     dots(){
@@ -7905,14 +7929,16 @@ function setupViewTabs(view, barId, defs, initial, onChange){
     btn.className = 'subtab';
     btn.setAttribute('role', 'tab');
     btn.dataset.tab = d.key;
-    btn.innerHTML = `${escapeHtml(d.label)}<span class="tab-on" title="사용 중"></span>`;
+    btn.innerHTML = `${escapeHtml(d.label)}<span class="tab-on" title="사용 중"></span><span class="tab-badge"></span>`;
     btn.addEventListener('click', ()=> api.show(d.key));
     bar.appendChild(btn);
     tabs.push({d, el, btn});
+    new MutationObserver(()=> api.sync()).observe(el, {attributes:true, attributeFilter:['style']});
     if(d.on){ const cb = document.getElementById(d.on); if(cb) cb.addEventListener('change', ()=> api.dots()); }
   });
   view.prepend(bar);
   api.show(initial);
+  api.sync();
   return api;
 }
 function wireChannelTabs(){
