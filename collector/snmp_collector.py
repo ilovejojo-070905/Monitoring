@@ -14,6 +14,7 @@ otherwise untouched: interface hist arrays, uptime parsing.
 import asyncio
 import random
 import re
+import threading
 import time
 
 import storage
@@ -402,14 +403,16 @@ async def _snmp_walk(engine, ip, auth_data, port, base_oid, timeout=1.5, max_row
     return (out, confirmed) if return_status else out
 
 
-async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lldp_due, extended_due):
+async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lldp_due, extended_due,
+                     engine=None, if_cache=None):
     """One SNMP session (one engine, one event loop) per device per poll.
 
     extended_due gates the slow-changing / purely informational items (error
     counters, admin status, link speed, hrStorage memory fallback, ENTITY-MIB,
     ENVMON) so a busy 'net' device isn't hit with ~2x the SNMP round trips on
     every single 2-second tick -- see EXTENDED_POLL_INTERVAL_SEC above."""
-    engine = SnmpEngine()
+    # engine/if_cache: sample_snmp만 넘긴다(아래 _thread_poll 주석 참고). 다른 호출부는 예전 그대로.
+    engine = engine or SnmpEngine()
     result = {'reachable': False, 'latencyMs': None}
     start = time.time()
     basics, err_kind = await _snmp_get(engine, ip, auth_data, port, [OID_SYS_NAME, OID_SYS_DESCR, OID_SYS_UPTIME], timeout=timeout)
@@ -421,8 +424,14 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
     result['sysName'], result['sysDescr'], result['sysUptimeTicks'] = basics[0], basics[1], basics[2]
     profile = snmp_profiles.resolve_profile(vendor_profile, result['sysDescr'])
     if category == 'net':
-        result['ifDescr'] = await _snmp_walk(engine, ip, auth_data, port, OID_IF_DESCR, timeout=timeout)
-        result['ifAlias'] = await _snmp_walk(engine, ip, auth_data, port, OID_IF_ALIAS, timeout=timeout)
+        # 인터페이스 이름/설명은 거의 안 바뀌므로 확장 주기(20초)에만 다시 걷고, 그 사이엔 직전 값을 쓴다
+        # (2026-12-23 신규 현장: 스위치 30대 x 인터페이스 54~153개를 2초마다 전부 걸어 CPU 포화).
+        if if_cache and if_cache.get('ifDescr') and not extended_due:
+            result['ifDescr'] = if_cache['ifDescr']
+            result['ifAlias'] = if_cache.get('ifAlias') or {}
+        else:
+            result['ifDescr'] = await _snmp_walk(engine, ip, auth_data, port, OID_IF_DESCR, timeout=timeout)
+            result['ifAlias'] = await _snmp_walk(engine, ip, auth_data, port, OID_IF_ALIAS, timeout=timeout)
         result['oper'] = await _snmp_walk(engine, ip, auth_data, port, OID_IF_OPER_STATUS, timeout=timeout)
         # 64비트 카운터(ifHCIn/OutOctets) 우선 사용, 모든 인터페이스를
         # 못 덮으면(옛 장비, 또는 RFC 2863상 느린 인터페이스는 HC 생략
@@ -432,8 +441,13 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
         # 아니면 전부 32비트" 중 더 안전한 쪽(실제로 전부 커버하는 쪽)을
         # 고른다. ifDescr는 바로 위에서 이미 걸었으니 추가 라운드트립 없이
         # "몇 개 인터페이스가 있는지"의 기준으로 재사용.
-        in_hc = await _snmp_walk(engine, ip, auth_data, port, OID_IF_HC_IN_OCTETS, timeout=timeout)
-        out_hc = await _snmp_walk(engine, ip, auth_data, port, OID_IF_HC_OUT_OCTETS, timeout=timeout)
+        # 직전에 32비트로 판정된 장비는 확장 주기 전까지 64비트 표를 다시 걸지 않는다(매번 걸어 봐야
+        # 결과는 같고 표 2개만큼 CPU/왕복이 더 듦).
+        if if_cache and if_cache.get('counterBits') == 32 and not extended_due:
+            in_hc, out_hc = {}, {}
+        else:
+            in_hc = await _snmp_walk(engine, ip, auth_data, port, OID_IF_HC_IN_OCTETS, timeout=timeout)
+            out_hc = await _snmp_walk(engine, ip, auth_data, port, OID_IF_HC_OUT_OCTETS, timeout=timeout)
         iface_count = len(result['ifDescr'])
         if iface_count and len(in_hc) >= iface_count and len(out_hc) >= iface_count:
             result['in_oct'], result['out_oct'], result['ifCounterBits'] = in_hc, out_hc, 64
@@ -620,6 +634,66 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
 
 def snmp_run(coro):
     return asyncio.run(coro)
+
+
+# ---- 수집 CPU 절약 + 상한 (2026-12-23) ----
+# 신규 현장(Cisco 스위치 30대, 인터페이스 54~153개, 2초 주기)에서 수집이 CPU 코어 하나(파이썬은
+# 한 프로세스가 사실상 코어 하나만 씀)를 넘게 요구해서 웹이 응답을 못 하고, supervisor가 '먹통'으로
+# 보고 2~3분마다 재시작 -> 재시작마다 전 장비 첫 수집이 다시 몰리는 악순환이 됐다(진단 zip: 재시작 58회).
+# 1) 장비 폴링마다 SnmpEngine()을 새로 만들던 것(실측 1개 약 100ms CPU)을 수집 스레드마다 하나씩
+#    만들어 계속 쓴다(이벤트 루프도 스레드마다 하나). 실측(C2960S/HPE 5500): 폴링 1회 CPU
+#    266->131ms, 309->162ms, 결과 동일.
+# 2) 그래도 장비가 많으면 수집 CPU가 상한(SNMP_CPU_BUDGET, 코어 1개 대비)을 넘지 않게 장비별
+#    폴링 간격을 자동으로 늘린다(should_poll) -- 2초 주기는 장비가 적을 때만 그대로 유지된다.
+_TL = threading.local()
+SNMP_CPU_BUDGET = 0.4
+POLL_CPU_STALE_SEC = 600  # 삭제/중지된 장비의 측정값이 합계에 남지 않게
+_POLL_CPU = {}  # device_id -> (폴링 1회 CPU 초 EWMA, 마지막 측정 시각)
+_POLL_CPU_LOCK = threading.Lock()
+
+
+def _thread_poll(make_coro):
+    """수집 스레드 전용 이벤트 루프 + SnmpEngine으로 make_coro(engine)를 실행. 오류가 나면 그 스레드의
+    루프/엔진을 버려 다음 폴링은 새것으로 시작한다(꼬인 상태를 끌고 가지 않게)."""
+    loop = getattr(_TL, 'loop', None)
+    if loop is None or loop.is_closed():
+        loop = asyncio.new_event_loop()
+        _TL.loop, _TL.engine = loop, SnmpEngine()
+    try:
+        return loop.run_until_complete(make_coro(_TL.engine))
+    except BaseException:
+        try:
+            loop.close()
+        except Exception:
+            pass
+        _TL.loop = _TL.engine = None
+        raise
+
+
+def record_poll_cpu(device_id, cpu_sec, now=None):
+    now = now or time.time()
+    with _POLL_CPU_LOCK:
+        prev = _POLL_CPU.get(device_id)
+        avg = cpu_sec if not prev else prev[0] * 0.7 + cpu_sec * 0.3
+        _POLL_CPU[device_id] = (avg, now)
+
+
+def poll_gap_sec(now=None):
+    """모든 SNMP 장비를 한 바퀴 도는 데 드는 CPU 합 / 상한 = 장비별 최소 폴링 간격(초)."""
+    now = now or time.time()
+    with _POLL_CPU_LOCK:
+        total = sum(c for c, t in _POLL_CPU.values() if now - t < POLL_CPU_STALE_SEC)
+    return total / SNMP_CPU_BUDGET
+
+
+def should_poll(device_id, entity, now=None):
+    """스케줄러가 2초마다 부르지만, 수집 CPU 상한에 맞춘 간격이 안 지났으면 이번 틱은 건너뛴다."""
+    now = now or time.time()
+    last = entity.get('_lastPollStart')
+    if last and now - last < poll_gap_sec(now):
+        return False
+    entity['_lastPollStart'] = now
+    return True
 
 
 def _safe_int(v):
@@ -1278,7 +1352,17 @@ def sample_snmp(entity, device_row):
 
     try:
         auth_data = build_auth_data(device_id, version, community)
-        result = snmp_run(_snmp_poll(ip, auth_data, port, category, timeout=timeout_s, vendor_profile=vendor_profile, lldp_due=lldp_due, extended_due=extended_due))
+        if_cache = entity.get('_ifCache') if category == 'net' else None
+        cpu0 = time.thread_time()
+        try:
+            result = _thread_poll(lambda eng: _snmp_poll(
+                ip, auth_data, port, category, timeout=timeout_s, vendor_profile=vendor_profile,
+                lldp_due=lldp_due, extended_due=extended_due, engine=eng, if_cache=if_cache))
+        finally:
+            record_poll_cpu(device_id, time.thread_time() - cpu0)
+        if category == 'net' and result.get('reachable') and result.get('ifDescr'):
+            entity['_ifCache'] = {'ifDescr': result['ifDescr'], 'ifAlias': result.get('ifAlias') or {},
+                                  'counterBits': result.get('ifCounterBits')}
     except Exception:
         result = {'reachable': False, 'latencyMs': None}
 

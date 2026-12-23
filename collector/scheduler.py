@@ -89,8 +89,10 @@ def _run_job(device_id):
             ping_collector.sample_ping(entity, device_row)
             metrics.record_entity_metrics(device_id, entity)
         elif device_row['mode'] == 'snmp':
-            snmp_collector.sample_snmp(entity, device_row)
-            metrics.record_entity_metrics(device_id, entity)
+            # 수집 CPU 상한에 맞춘 간격이 안 지났으면 이번 틱은 건너뜀(snmp_collector.should_poll 주석)
+            if snmp_collector.should_poll(device_id, entity):
+                snmp_collector.sample_snmp(entity, device_row)
+                metrics.record_entity_metrics(device_id, entity)
         # 네트워크 장비 목록의 SSH/Telnet 버튼을 실제 열린 포트만 보이게
         # (요청 사항) -- ping/snmp 둘 중 어느 모드든 네트워크 장비면 같이
         # 확인한다. 자체 쓰로틀(REMOTE_PORT_RECHECK_SEC)이 있어 매 틱마다

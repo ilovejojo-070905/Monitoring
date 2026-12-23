@@ -366,6 +366,54 @@ def test_lldp_walk_distinguishes_failure_from_confirmed_empty():
         sc._snmp_walk = orig
 
 
+def test_snmp_cpu_budget_and_if_cache():
+    # 2026-12-23 신규 현장(스위치 30대): 수집 CPU가 코어 하나를 넘어 웹이 먹통 -> 재시작 반복.
+    # 1) 장비별 폴링 간격 = 전 장비 폴링 CPU 합 / 상한. 2) 인터페이스 이름은 확장 주기에만 다시 걷기.
+    saved = dict(sc._POLL_CPU)
+    sc._POLL_CPU.clear()
+    try:
+        now = 1000000.0
+        for i in range(30):
+            sc.record_poll_cpu(f'd{i}', 0.2, now)
+        gap = sc.poll_gap_sec(now)
+        check('A17 poll gap = total poll CPU / budget (30 x 0.2s / 0.4 = 15s)', abs(gap - 6.0 / sc.SNMP_CPU_BUDGET) < 1e-6, gap)
+        e = {}
+        check('A18 first tick always polls', sc.should_poll('d0', e, now) is True)
+        check('A19 tick before the gap is skipped', sc.should_poll('d0', e, now + gap - 1) is False)
+        check('A20 tick after the gap polls', sc.should_poll('d0', e, now + gap + 0.1) is True)
+        check('A21 stale measurements (deleted devices) drop out of the total',
+              sc.poll_gap_sec(now + sc.POLL_CPU_STALE_SEC + 1) == 0)
+        sc._POLL_CPU.clear()
+        sc.record_poll_cpu('few', 0.1, now)
+        check('A22 few devices -> gap stays under the normal 2s tick', sc.poll_gap_sec(now) < 2.0, sc.poll_gap_sec(now))
+    finally:
+        sc._POLL_CPU.clear()
+        sc._POLL_CPU.update(saved)
+
+    asked = []
+
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(oid)
+        return {sc.OID_IF_DESCR: {'1': 'Gi1'}, sc.OID_IF_IN_OCTETS: {'1': 5}, sc.OID_IF_OUT_OCTETS: {'1': 6}}.get(oid, {})
+
+    async def fake_get(engine, ip, auth_data, port, oids, timeout=1.5):
+        return ['sw', 'Cisco IOS Software', '100'], None
+
+    og, ow = sc._snmp_get, sc._snmp_walk
+    sc._snmp_get, sc._snmp_walk = fake_get, fake_walk
+    try:
+        cache = {'ifDescr': {'1': 'Gi1'}, 'ifAlias': {'1': 'uplink'}, 'counterBits': 32}
+        r = asyncio.run(sc._snmp_poll('0.0.0.0', None, 161, 'net', 1.0, 'generic', False, False, engine=object(), if_cache=cache))
+        check('A23 cached interface names reused between extended polls (no ifDescr/ifAlias/HC walk)',
+              sc.OID_IF_DESCR not in asked and sc.OID_IF_ALIAS not in asked and sc.OID_IF_HC_IN_OCTETS not in asked
+              and r['ifAlias'] == {'1': 'uplink'} and r['in_oct'] == {'1': 5} and r['ifCounterBits'] == 32, (asked, r.get('ifAlias')))
+        asked.clear()
+        asyncio.run(sc._snmp_poll('0.0.0.0', None, 161, 'net', 1.0, 'generic', False, True, engine=object(), if_cache=cache))
+        check('A24 extended poll re-walks names and 64-bit counters', sc.OID_IF_DESCR in asked and sc.OID_IF_HC_IN_OCTETS in asked, asked)
+    finally:
+        sc._snmp_get, sc._snmp_walk = og, ow
+
+
 def test_sample_snmp_lldp_gate_respects_confirmed_flag():
     # sample_snmp가 confirmed=False일 때 기존 링크를 절대 안 건드리고,
     # confirmed=True + neighbors=[]일 때는 진짜로 지우는지 끝까지 확인.
@@ -6336,7 +6384,7 @@ def main():
         test_replace_mac_table,
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
-        test_sample_snmp_lldp_gate_respects_confirmed_flag, test_topology_layout_persistence,
+        test_sample_snmp_lldp_gate_respects_confirmed_flag, test_snmp_cpu_budget_and_if_cache, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
         test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows, test_private_python,
         test_device_delete_cleans_links,
