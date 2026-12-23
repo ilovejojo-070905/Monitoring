@@ -285,6 +285,9 @@
   #pcfDetailModal .card-head h3{font-size:16px;font-weight:700}
   #pcfDetailModal .card-head .sub{font-size:13px}
   #pcfDetailModal .kv span{color:var(--text-dim)}
+  /* PC 상태·대상 PC·연결 위치 카드 안의 칸(값 칸, 작은 그래프 칸) 테두리를 진단 결과 칸처럼 또렷하게 */
+  .pcf-spark{border:1px solid var(--border)}
+  #pcfDetailModal .kv, #pcfDetailModal .pcf-spark{border-color:#98a2b3}
   #pcfDetailModal table.data thead th{color:#fff;font-size:13px;font-weight:700;text-transform:none;letter-spacing:0}
   #pcfDetailModal table.data tbody td{color:var(--text)}
   .pcf-pager{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:10px;font-size:13px;color:var(--text-dim)}
@@ -2295,7 +2298,7 @@ async function loadOverviewPc(){
         <td>${escapeHtml(p.user||'-')}</td><td class="mono">${escapeHtml(p.ip||'-')}</td>
         <td>${(p.problems||[]).map(escapeHtml).join(', ')||'-'}</td></tr>`).join('')}
       </tbody></table></div>${d.attentionTotal > d.attention.length ? `<div style="text-align:right;margin-top:4px;font-size:13px;color:var(--text-dim)">외 ${d.attentionTotal - d.attention.length}대</div>` : ''}` : ''}`;
-  el.querySelectorAll('[data-go]').forEach(b=> b.addEventListener('click', ()=> b.dataset.go==='versions' ? switchView('pcfinder') : openPcSecurity(b.dataset.go, '')));
+  el.querySelectorAll('[data-go]').forEach(b=> b.addEventListener('click', ()=> b.dataset.go==='versions' ? (switchView('pcfinder'), pcfTabs && pcfTabs.show('setup')) : openPcSecurity(b.dataset.go, '')));
   el.querySelectorAll('[data-ov-pc]').forEach(tr=> tr.addEventListener('click', ()=> openPcSecurity('all', tr.dataset.ovPc)));
 }
 // PC 보안 현황을 지정한 상태/검색어로 걸러서 연다 (다른 거르기 조건은 푼다).
@@ -3988,8 +3991,10 @@ function closePcfDetail(){
 $('#pcfDetailCloseBtn').addEventListener('click', closePcfDetail);
 $('#pcfDetailOverlay').addEventListener('click', closePcfDetail);
 document.addEventListener('keydown', e=>{ if(e.key==='Escape' && $('#pcfDetailModal').classList.contains('show')) closePcfDetail(); });
+let PCF_TAB = 'search', pcfTabs = null;
 function renderPcFinderSkeleton(){
   $('#view-pcfinder').innerHTML = `
+    <div id="pcf-search-wrap">
     <div class="card">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>PC 찾기</h3><span class="sub">IP · PC 이름 · MAC 주소로 연결된 스위치/포트를 찾고 네트워크 구간에 문제가 있는지 확인합니다 (PC에 설치 불필요)</span></div>
@@ -4007,6 +4012,7 @@ function renderPcFinderSkeleton(){
       </div>
     </div>
     <div id="pcf-insights"></div>
+    </div>
     <div class="card" id="pcf-list-card">
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>PC 에이전트 설치된 PC</h3><span class="sub" id="pcf-list-sub">불러오는 중...</span></div>
@@ -4029,12 +4035,12 @@ function renderPcFinderSkeleton(){
       <div id="pcf-setup-body" class="empty-note">불러오는 중...</div>
       </div></div>
     </div>`;
-  // 알림 채널 화면처럼 제목을 누르면 설치 안내가 아래로 펼쳐진다(평소에는 접어 둠)
-  $$('#pcf-setup-card .card-head.collapsible').forEach(head=>{
-    if(head.dataset.wired) return;
-    head.dataset.wired = '1';
-    head.addEventListener('click', ()=> setSecCard(head, !head.classList.contains('collapsed')));
-  });
+  // 알림 채널 화면처럼 하위 항목을 화면 위쪽 탭으로 보여준다. 설치 탭은 관리자에게만 나타난다(카드가 보일 때).
+  pcfTabs = setupViewTabs($('#view-pcfinder'), 'pcf-tabs', [
+    {key:'search', el:'#pcf-search-wrap', label:'PC 찾기'},
+    {key:'list', el:'#pcf-list-card', label:'설치된 PC 목록'},
+    {key:'setup', body:'pcf-setup-wrap', label:'PC 에이전트 설치'},
+  ], PCF_TAB, k=>{ PCF_TAB = k; });
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
   $('#pcf-now-btn').addEventListener('click', ()=>{ $('#pcf-at').value = ''; if($('#pcf-q').value.trim()) pcFinderSearch($('#pcf-q').value); });
   $('#pcf-list-q').addEventListener('input', ()=>{ PCF_PAGE = 0; renderPcfList(); });
@@ -4215,7 +4221,7 @@ function renderPcfShort(j){
              <span style="font-size:13px;color:var(--text-dim)">${untilTxt}까지 사용</span>
              <button type="button" class="btn" id="pcf-code-del" style="font-size:13px;padding:5px 10px">번호 없애기</button>`
           : `<span style="font-size:13px;color:var(--text-dim)">지금은 설치 번호가 없습니다.</span>`}
-      <select id="pcf-code-hours" style="width:auto;font-size:13px;padding:5px 8px">
+      <select id="pcf-code-hours" style="width:auto;font-size:13px;height:30px;line-height:28px;padding:0 8px">
         <option value="1">1시간</option><option value="8" selected>8시간</option><option value="24">하루</option><option value="72">3일</option>
       </select>
       <button type="button" class="btn primary" id="pcf-code-new" style="font-size:13px;padding:5px 12px">${c ? '새 번호 만들기' : '설치 번호 만들기'}</button>
@@ -4354,7 +4360,7 @@ function pcfSpark(label, rows, valFn, opt){
   pts.forEach(p=>{ if(p.v==null){ pen = false; return; } d += `${pen?'L':'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`; pen = true; });
   const last = vals.length ? vals[vals.length-1] : null, peak = vals.length ? Math.max(...vals) : null;
   const over = opt.warn != null && peak != null && peak >= opt.warn;
-  return `<div style="border:1px solid var(--border);border-radius:8px;padding:6px 8px">
+  return `<div class="pcf-spark" style="border-radius:8px;padding:6px 8px">
     <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--text-dim)"><span>${label}</span><span>최고 <b style="color:${over?'var(--warn)':'var(--text)'}">${peak==null?'-':fmt1(peak)}${opt.unit||''}</b></span></div>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:56px;display:block">
       ${opt.warn != null && opt.warn <= vmax ? `<line x1="0" x2="${W}" y1="${y(opt.warn)}" y2="${y(opt.warn)}" stroke="var(--warn)" stroke-dasharray="4 3" stroke-width="1" opacity=".7"/>` : ''}
