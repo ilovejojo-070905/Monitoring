@@ -686,11 +686,28 @@ def poll_gap_sec(now=None):
     return total / SNMP_CPU_BUDGET
 
 
+def active_poll_devices(now=None):
+    now = now or time.time()
+    with _POLL_CPU_LOCK:
+        return sum(1 for c, t in _POLL_CPU.values() if now - t < POLL_CPU_STALE_SEC)
+
+
+FIRST_POLL_CPU_GUESS = 0.3  # 아직 한 번도 안 잰 장비의 폴링 1회 CPU 추정(초)
+
+
 def should_poll(device_id, entity, now=None):
     """스케줄러가 2초마다 부르지만, 수집 CPU 상한에 맞춘 간격이 안 지났으면 이번 틱은 건너뛴다."""
     now = now or time.time()
+    with _POLL_CPU_LOCK:
+        # 시작 직후엔 측정값이 없어 간격이 0이 되고 전 장비가 한꺼번에 첫 수집을 했다 -- 추정치로 미리 넣는다
+        _POLL_CPU.setdefault(device_id, (FIRST_POLL_CPU_GUESS, now))
+    gap = poll_gap_sec(now)
     last = entity.get('_lastPollStart')
-    if last and now - last < poll_gap_sec(now):
+    if last is None and gap > 2.0:
+        # 첫 수집 시각을 간격 안에서 흩어, 서버 시작 직후 수십 대가 같은 순간에 몰리지 않게
+        entity['_lastPollStart'] = now - random.uniform(0, gap)
+        return False
+    if last and now - last < gap:
         return False
     entity['_lastPollStart'] = now
     return True
@@ -1339,10 +1356,10 @@ def sample_snmp(entity, device_row):
 
     now = time.time()
     # 서버 시작/장비 등록 직후 첫 폴링에서 모든 스위치가 동시에 LLDP/MAC/ARP 표 전체를 걷던 것을
-    # 20~80초 뒤로 흩는다 -- 큰 표를 가진 장비(Nexus 코어 등)는 이 walk가 끝나야 첫 값이 화면에
+    # 30초~5분(이 표들의 주기) 사이로 흩는다 -- 큰 표를 가진 장비(Nexus 코어 등)는 이 walk가 끝나야 첫 값이 화면에
     # 나와서, 시작 직후 값이 비어 보이고 다른 장비 응답시간까지 같이 늘었다(2026-12-23 신규 현장).
     if category == 'net' and entity.get('_lldpLastRun') is None:
-        entity['_lldpLastRun'] = now - lldp.LLDP_INTERVAL_SEC + random.uniform(20, 80)
+        entity['_lldpLastRun'] = now - lldp.LLDP_INTERVAL_SEC + random.uniform(30, lldp.LLDP_INTERVAL_SEC)
     lldp_due = category == 'net' and (now - (entity.get('_lldpLastRun') or 0)) >= lldp.LLDP_INTERVAL_SEC
     if lldp_due:
         entity['_lldpLastRun'] = now

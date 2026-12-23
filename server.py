@@ -43,6 +43,7 @@ import network_bulk_import
 from collector import agent_collector, ping_collector
 from collector.snmp_collector import SNMP_AVAILABLE
 from collector import snmp_collector
+from collector import loadstats
 from collector import snmp_profiles
 from collector import pc_locator
 from collector import topology
@@ -3120,6 +3121,20 @@ _PLAIN_HTTP_OPEN = ('/download/', '/install', '/api/install/pending', '/api/agen
 
 
 @app.before_request
+def _loadstats_start():
+    g._load_t0 = time.perf_counter()
+
+
+@app.after_request
+def _loadstats_end(resp):
+    # 1분마다 app.log에 남기는 부하 기록용(collector/loadstats.py) -- 느린 웹 요청 찾기
+    t0 = g.get('_load_t0')
+    if t0 is not None:
+        loadstats.record_request(request.path, time.perf_counter() - t0)
+    return resp
+
+
+@app.before_request
 def _refuse_plain_http():
     """보안 화면에서 "암호화되지 않은 통신 거부"를 켰을 때: 다른 PC에서 http(5057)로 직접 온 요청을 막는다.
     서버 PC 자신(상태 확인, 트레이, 패치 헬스체크)은 예외."""
@@ -5539,6 +5554,7 @@ def main():
     scheduler.start()
     flow_listener.start()
     syslog_listener.start()
+    loadstats.start(app_logger, snmp_collector.poll_gap_sec, snmp_collector.active_poll_devices)
     conn = storage.get_db()
     has_admin = conn.execute('SELECT 1 FROM users LIMIT 1').fetchone() is not None
     conn.close()

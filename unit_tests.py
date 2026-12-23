@@ -378,14 +378,21 @@ def test_snmp_cpu_budget_and_if_cache():
         gap = sc.poll_gap_sec(now)
         check('A17 poll gap = total poll CPU / budget (30 x 0.2s / 0.4 = 15s)', abs(gap - 6.0 / sc.SNMP_CPU_BUDGET) < 1e-6, gap)
         e = {}
-        check('A18 first tick always polls', sc.should_poll('d0', e, now) is True)
+        first = sc.should_poll('d0', e, now)
+        check('A18 many devices: first poll is spread within the gap (not all at server start)',
+              first is False and now - gap <= e['_lastPollStart'] <= now, (first, e))
+        e['_lastPollStart'] = now
         check('A19 tick before the gap is skipped', sc.should_poll('d0', e, now + gap - 1) is False)
         check('A20 tick after the gap polls', sc.should_poll('d0', e, now + gap + 0.1) is True)
+        sc.should_poll('new-dev', {}, now)
+        check('A20b unmeasured device is counted with an estimate right away',
+              abs(sc.poll_gap_sec(now) - (6.0 + sc.FIRST_POLL_CPU_GUESS) / sc.SNMP_CPU_BUDGET) < 1e-6)
         check('A21 stale measurements (deleted devices) drop out of the total',
               sc.poll_gap_sec(now + sc.POLL_CPU_STALE_SEC + 1) == 0)
         sc._POLL_CPU.clear()
         sc.record_poll_cpu('few', 0.1, now)
         check('A22 few devices -> gap stays under the normal 2s tick', sc.poll_gap_sec(now) < 2.0, sc.poll_gap_sec(now))
+        check('A22b few devices -> first tick polls immediately', sc.should_poll('few', {}, now) is True)
     finally:
         sc._POLL_CPU.clear()
         sc._POLL_CPU.update(saved)
@@ -412,6 +419,19 @@ def test_snmp_cpu_budget_and_if_cache():
         check('A24 extended poll re-walks names and 64-bit counters', sc.OID_IF_DESCR in asked and sc.OID_IF_HC_IN_OCTETS in asked, asked)
     finally:
         sc._snmp_get, sc._snmp_walk = og, ow
+
+
+def test_loadstats_summary():
+    from collector import loadstats
+    line, busy = loadstats.summarize({'수집': 24.0, '웹': 6.0, '기타': 0.1}, 60.0,
+                                     {'/api/state': [50, 20.0, 4.0], '/api/system/health-public': [2, 0.02, 0.01]}, 12.5, 30)
+    check('A25 load line shows CPU per thread group, poll gap and slowest requests',
+          'CPU 50%' in line and '수집 40%' in line and '웹 10%' in line and '12.5초' in line and '30대' in line
+          and '/api/state 50건 평균 0.4초 최대 4.0초' in line and busy, line)
+    _, quiet = loadstats.summarize({'수집': 3.0}, 60.0, {'/api/state': [10, 1.0, 0.2]}, 1.0, 5)
+    check('A26 quiet minute is not flagged busy (logged only every 10 min)', quiet is False)
+    check('A27 request path bucketing', loadstats._bucket('/api/devices/abc/interfaces') == '/api/devices/abc'
+          and loadstats._bucket('/') == '/' and loadstats._bucket('/assets/x.js') == '/assets')
 
 
 def test_sample_snmp_lldp_gate_respects_confirmed_flag():
@@ -6384,7 +6404,7 @@ def main():
         test_replace_mac_table,
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
-        test_sample_snmp_lldp_gate_respects_confirmed_flag, test_snmp_cpu_budget_and_if_cache, test_topology_layout_persistence,
+        test_sample_snmp_lldp_gate_respects_confirmed_flag, test_snmp_cpu_budget_and_if_cache, test_loadstats_summary, test_topology_layout_persistence,
         test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
         test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows, test_private_python,
         test_device_delete_cleans_links,
