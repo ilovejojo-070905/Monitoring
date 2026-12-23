@@ -12,6 +12,7 @@ All per-interface CPU/memory parsing (0-5 in the Phase 1 analysis) is
 otherwise untouched: interface hist arrays, uptime parsing.
 """
 import asyncio
+import random
 import re
 import time
 
@@ -1152,6 +1153,12 @@ OID_CISCO_VTP_VLAN_STATE = '1.3.6.1.4.1.9.9.46.1.3.1.1.2'
 CISCO_VTP_VLAN_OPERATIONAL = '1'
 CISCO_RESERVED_VLANS = frozenset((1002, 1003, 1004, 1005))  # FDDI/Token Ring 기본 VLAN -- 실사용 없음
 CISCO_VLAN_CONTEXT_MAX = 64  # 5분마다 VLAN당 3번 walk -- VLAN이 아주 많은 코어 스위치 부담 상한
+# 2026-12-23 보강(신규 현장: 등록 직후엔 잘 보이다가 Nexus/일부 스위치 값이 안 나오고 응답시간이
+# 1~4초로 늘어남): VLAN별 수집은 기본 수집과 같은 폴링 안에서 돌아서, 오래 걸리면 그 장비의
+# CPU/메모리/트래픽 갱신까지 같이 멈춘다. 그래서 VLAN별 수집 전체에 시간 상한을 두고, 장비가
+# "@VLAN"을 무시하고 매번 같은 표를 돌려주면(VLAN 컨텍스트 미적용 -- 큰 표를 VLAN 수만큼 반복해
+# 받게 됨) 바로 그만 묻는다.
+CISCO_VLAN_CONTEXT_BUDGET_SEC = 15
 
 
 async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout):
@@ -1197,7 +1204,11 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
     seen = {e['mac'] for e in entries}
     community = auth_data.communityName
     mp_model = auth_data.message_processing_model
+    default_ports = dict(base_port_ifindex or {})
+    started = time.monotonic()
     for vid in vlans[:CISCO_VLAN_CONTEXT_MAX]:
+        if time.monotonic() - started > CISCO_VLAN_CONTEXT_BUDGET_SEC:
+            break  # 시간 상한 -- 남은 VLAN은 이번 주기엔 건너뜀(기본 수집이 밀리지 않게)
         ctx = CommunityData(f'{community}@{vid}', mpModel=mp_model)
         bp, ok = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_BASE_PORT_IFINDEX,
                                   timeout=timeout, return_status=True)
@@ -1206,6 +1217,8 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
                 break  # 무응답 = 이 장비가 "@VLAN"을 안 받음 -- 나머지 VLAN도 같으니 그만 묻는다
             continue  # 이 VLAN에 속한 포트 없음
         fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
+        if len(default_ports) > 1 and dict(bp) == default_ports and fp == (fdb_port or {}):
+            break  # "@VLAN"을 무시하고 기본과 똑같은 표를 줌 = VLAN 컨텍스트 미적용 장비
         if not fp:
             continue
         fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
@@ -1251,6 +1264,11 @@ def sample_snmp(entity, device_row):
         return
 
     now = time.time()
+    # 서버 시작/장비 등록 직후 첫 폴링에서 모든 스위치가 동시에 LLDP/MAC/ARP 표 전체를 걷던 것을
+    # 20~80초 뒤로 흩는다 -- 큰 표를 가진 장비(Nexus 코어 등)는 이 walk가 끝나야 첫 값이 화면에
+    # 나와서, 시작 직후 값이 비어 보이고 다른 장비 응답시간까지 같이 늘었다(2026-12-23 신규 현장).
+    if category == 'net' and entity.get('_lldpLastRun') is None:
+        entity['_lldpLastRun'] = now - lldp.LLDP_INTERVAL_SEC + random.uniform(20, 80)
     lldp_due = category == 'net' and (now - (entity.get('_lldpLastRun') or 0)) >= lldp.LLDP_INTERVAL_SEC
     if lldp_due:
         entity['_lldpLastRun'] = now

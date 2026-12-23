@@ -219,6 +219,22 @@ def test_collect_mac_cisco_per_vlan():
     check('A15 Cisco: device ignoring community@vlan -> stops after first VLAN, default VLAN 1 MACs kept',
           len(entries) == 1 and [c for c in asked if '@' in c] == ['pub@20'], (entries, asked))
 
+    # "@VLAN"을 받긴 하지만 VLAN과 상관없이 기본과 똑같은 표를 돌려주는 장비 -> 첫 VLAN에서 멈춤
+    # (그대로 두면 큰 MAC 표를 VLAN 수만큼 반복해서 받게 됨).
+    asked.clear()
+
+    async def same_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(auth_data.communityName)
+        r = per_comm['pub'].get(oid, {}) if oid != sc.OID_CISCO_VTP_VLAN_STATE or '@' not in auth_data.communityName else {}
+        return (r, True) if return_status else r
+    sc._snmp_walk = same_walk
+    try:
+        entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0))
+    finally:
+        sc._snmp_walk = orig
+    check('A16 Cisco: device returning the default table for every @vlan -> stops after first VLAN',
+          len(entries) == 1 and sorted({c for c in asked if '@' in c}) == ['pub@20'], (entries, sorted(set(asked))))
+
 
 def test_replace_mac_table():
     dev = 'unittest_mac_dev'
