@@ -356,7 +356,8 @@
   .search-box input{background:none;border:none;color:var(--text);font-size:13px;font-family:inherit;width:100%}
   .search-box input:focus{outline:none}
   .search-box input::placeholder{color:var(--text-faint)}
-  .group-filter-select{background:var(--surface);border:1px solid var(--input-border);color:var(--text);border-radius:var(--radius-sm);padding:7px 12px;font-size:13px;font-family:inherit;min-width:140px;box-sizing:border-box}
+  /* 높이는 옆 검색창(33px)과 같게. 예전엔 공통 select 높이(26px)에 위아래 여백 7px이 겹쳐 글자 아래가 잘렸다 */
+  .group-filter-select{background:var(--surface);border:1px solid var(--input-border);color:var(--text);border-radius:var(--radius-sm);height:33px;line-height:31px;padding:0 10px;font-size:13px;font-family:inherit;min-width:140px;box-sizing:border-box}
   .group-filter-select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,92,255,.15)}
 
   .empty-note{padding:26px;text-align:center;color:var(--text-faint);font-size:13px}
