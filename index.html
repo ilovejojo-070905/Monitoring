@@ -342,6 +342,10 @@
   .chip-btn{background:var(--sidebar-bg);border:1px solid transparent;color:#fff;font-size:13px;font-weight:600;padding:7px 14px;border-radius:20px;transition:all .15s}
   .chip-btn.active{background:var(--chip-active);color:#fff;border-color:transparent;box-shadow:0 4px 14px var(--chip-active-shadow)}
   .chip-row{display:flex;gap:8px;flex-wrap:wrap}
+  /* 장비 등록/수정의 그룹 입력칸(추천 목록 있음): 브라우저 기본 ▼ 대신 옆 선택 칸(유형 등)과 같은 꺾쇠 화살표.
+     기본 화살표는 투명하게 남겨 두어 그 자리를 누르면 그대로 추천 목록이 열린다. */
+  #view-register #f-group{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%231c2333' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 8px center;padding-right:28px}
+  #f-group::-webkit-calendar-picker-indicator{opacity:0;cursor:pointer}
   /* 장비 상세의 환경 센서 목록: 칸 높이를 센서 5줄에 딱 맞추고(28px 줄 + 4px 간격) 스크롤도 줄 단위로 멈춰서
      마지막 줄이 반쯤 잘려 보이지 않게 한다 (센서가 많은 Cisco Nexus 등) */
   .env-list{display:flex;flex-direction:column;gap:4px;flex:none;height:156px;overflow-y:auto;scroll-snap-type:y mandatory}
