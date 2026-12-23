@@ -284,6 +284,9 @@
   #pcfDetailModal #pcf-result{zoom:1.12}
   #pcfDetailModal .card-head h3{font-size:16px;font-weight:700}
   #pcfDetailModal .card-head .sub{font-size:13px}
+  /* 제목 옆 버튼(포트맵에서 보기·다시 진단 등)은 창이 좁아도 한 줄로, 줄어드는 쪽은 제목·설명 */
+  #pcfDetailModal .card-head > .btn{white-space:nowrap;flex:none;align-self:center}
+  #pcfDetailModal .card-head > div:first-child{min-width:0;flex:1 1 auto}
   #pcfDetailModal .kv span{color:var(--text-dim)}
   /* PC 상태·대상 PC·연결 위치 카드 안의 칸(값 칸, 작은 그래프 칸) 테두리를 진단 결과 칸처럼 또렷하게 */
   .pcf-spark{border:1px solid var(--border)}
