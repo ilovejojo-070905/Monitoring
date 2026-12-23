@@ -10525,12 +10525,19 @@ let ztEntered = false;
 const ZT_LABEL = {good:['good','적용됨'], warn:['warn','주의'], crit:['crit','위험'], unknown:['neutral','확인 안 됨']};
 function renderZtSkeleton(){
   $('#view-zerotrust').innerHTML = `
-    <div class="card"><div class="card-head"><div><h3>적용 현황</h3><span class="sub">기능이 있는지가 아니라, 지금 켜져 있고 제대로 되고 있는지를 봅니다.</span></div>
+    <div class="card" id="zt-status"><div class="card-head"><div><h3>적용 현황</h3><span class="sub">기능이 있는지가 아니라, 지금 켜져 있고 제대로 되고 있는지를 봅니다.</span></div>
       <button type="button" class="btn" id="zt-reload" style="margin-left:auto">다시 확인</button></div><div id="zt-body"><div class="empty-note">불러오는 중…</div></div></div>
     <div class="card" id="zt-vuln"><div class="card-head"><div><h3>소프트웨어 취약점 점검</h3><span class="sub">InfraSight 서버가 쓰는 소프트웨어의 버전을 공개 취약점 DB(osv.dev)와 비교합니다. 밖으로 보내는 것은 소프트웨어 이름과 버전뿐입니다.</span></div></div><div id="vuln-body"></div></div>
     <div class="card" id="zt-siem"><div class="card-head"><div><h3>보안 로그 외부 전송 (SIEM)</h3><span class="sub">감사 로그와 보안 이벤트를 다른 로그 서버로 바로 보냅니다. 이 서버가 침해돼 로그가 지워져도 사본이 남습니다.</span></div></div><div id="siem-body"></div></div>`;
   $('#zt-reload').addEventListener('click', ()=> renderZtOverview());
+  // 알림 채널 화면처럼 하위 항목을 화면 위쪽 탭으로 보여준다
+  ztTabs = setupViewTabs($('#view-zerotrust'), 'zt-tabs', [
+    {key:'zt-status', el:'#zt-status', label:'적용 현황'},
+    {key:'zt-vuln', el:'#zt-vuln', label:'소프트웨어 취약점 점검'},
+    {key:'zt-siem', el:'#zt-siem', label:'보안 로그 외부 전송'},
+  ], ZT_TAB, k=>{ ZT_TAB = k; });
 }
+let ZT_TAB = 'zt-status', ztTabs = null;
 function renderZt(){
   if(ztEntered || CURRENT_ROLE !== 'ADMIN') return;
   ztEntered = true;
@@ -10565,7 +10572,7 @@ async function renderZtOverview(){
         <span style="flex:1;min-width:200px;color:var(--text-dim)">${escapeHtml(i.text)}</span>
         ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}" data-zt-sec="${sec[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
   $$('#zt-body [data-zt-go]').forEach(b=> b.addEventListener('click', ()=>{
-    if(b.dataset.ztCard) $('#'+b.dataset.ztCard).scrollIntoView({behavior:'smooth'}); else switchView(b.dataset.ztGo);
+    if(b.dataset.ztCard){ if(ztTabs) ztTabs.show(b.dataset.ztCard); } else switchView(b.dataset.ztGo);
     if(b.dataset.ztSec) openSecCard(b.dataset.ztSec, true);
   }));
 }
