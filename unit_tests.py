@@ -5827,12 +5827,16 @@ def test_bulk_device_group():
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
             html = f.read()
         check('NG9 화면: 그룹 탭, 손잡이, 끌기 중 다시 그리기 멈춤, 그룹 지정 버튼이 같은 API를 쓴다',
-              'id="net-group-tabs"' in html and 'class="drag-handle" draggable="true"' in html
+              'id="net-group-tabs"' in html and 'class="drag-handle" data-id=' in html
               and 'if(NET_DRAG_IDS) return;' in html and "apiFetch('/api/devices/bulk-group'" in html
               and 'id="net-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
         check('NG12 화면: "+ 새 그룹"만 눌러도 그룹 관리에 빈 그룹을 만들고, 그룹 관리 목록을 탭에도 쓴다',
               'async function netCreateGroup(name)' in html and "ids.length ? netMoveGroup(ids, name) : netCreateGroup(name)" in html
               and 'setNetGroupCatalog(j.groups);' in html and 'const emptyManaged = (NET_GROUP_CATALOG||[])' in html)
+        check('NG13 화면: 줄 전체 끌기 + 체크 칸 훑어 여러 대 선택(Shift 범위/Ctrl 추가), 선택 막대가 표를 밀지 않게 자리 고정',
+              "${edit ? ' draggable=\"true\"' : ''}" in html and 'function wireNetMultiSelect(tbody)' in html
+              and "e.target.closest('tr[data-id]');\n    if(!h || !netCanEditGroup())" in html
+              and 'id="net-sel-slot"' in html and "selSlot.style.minHeight = edit ? '56px' : ''" in html)
     finally:
         undo()
 

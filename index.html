@@ -376,6 +376,12 @@
   .drag-handle:hover{color:var(--text);background:#e6ebf4}
   .drag-handle:active{cursor:grabbing}
   tr.drag-src td{opacity:.45}
+  #net-tbody tr.row-checked td{background:var(--accent-soft)}
+  #net-tbody tr[draggable="true"]{cursor:grab}
+  #net-tbody tr[draggable="true"]:active{cursor:grabbing}
+  #net-tbody td.select-col{cursor:pointer;user-select:none}
+  .net-drag-hint{font-size:12.5px;color:var(--text-faint);margin:10px 0 0;line-height:1.5}
+  .net-drag-hint b{color:var(--text-dim);font-weight:600}
   .net-drag-chip{position:fixed;top:-1000px;left:-1000px;padding:6px 12px;border-radius:8px;background:var(--sidebar-bg);color:#fff;font-size:13px;font-weight:600;white-space:nowrap}
 
   .search-box{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--input-border);border-radius:20px;padding:6px 12px;min-width:220px;transition:border-color .15s,box-shadow .15s}
@@ -3739,7 +3745,7 @@ function selectBarHtml(prefix){
   return `<div class="select-bar" id="${prefix}-selectbar" style="display:none;align-items:center;gap:10px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:var(--radius-sm);padding:8px 12px;margin:10px 0;font-size:13px">
     <span><b id="${prefix}-select-count">0</b>개 선택됨</span>
     <button type="button" class="btn" id="${prefix}-select-clear-btn">선택 해제</button>
-    ${prefix==='net' ? `<button type="button" class="btn" id="net-bulk-group-btn" title="고른 장비를 한 그룹으로 옮깁니다 (장비 줄 왼쪽 손잡이를 끌어 위쪽 그룹 탭에 놓아도 됩니다)">그룹 지정</button>` : ''}
+    ${prefix==='net' ? `<button type="button" class="btn" id="net-bulk-group-btn" title="고른 장비를 한 그룹으로 옮깁니다 (선택한 줄을 끌어 위쪽 그룹 탭에 놓아도 됩니다)">그룹 지정</button><span id="net-sel-drag-tip" style="color:var(--text-dim)">선택한 줄 아무거나 끌어 그룹 탭에 놓으면 함께 옮겨집니다</span>` : ''}
     <button type="button" class="btn" id="${prefix}-bulk-delete-btn" style="color:var(--crit)">선택 삭제</button>
   </div>`;
 }
@@ -3780,6 +3786,7 @@ function updateSelectBar(prefix){
   if(!bar) return;
   const n = selectedDeviceIds.size;
   bar.style.display = n>0 ? 'flex' : 'none';
+  const hint = bar.parentElement && bar.parentElement.querySelector('.net-drag-hint'); if(hint) hint.hidden = n>0;
   const c = $(`#${prefix}-select-count`); if(c) c.textContent = n;
 }
 // 버그 수정(2026-10-18, "삭제 버튼을 정확하게 클릭해야 해 옆으로 조금만
@@ -3790,7 +3797,7 @@ function updateSelectBar(prefix){
 // 핸들러(상세창 열기)까지 버블링됐다. 이제 셀 전체에서 stopPropagation
 // 하고, 체크박스가 아닌 여백을 클릭해도 체크박스를 토글해준다 --
 // 정확한 좌표를 노리지 않아도 되는 더 넓은 클릭 영역.
-function wireRowCheckboxes(tbodyId, prefix){
+function wireRowCheckboxes(tbodyId, prefix, minRank){
   $$(`#${tbodyId} .select-col`).forEach(td=>{
     td.addEventListener('click', e=>{
       e.stopPropagation();
@@ -3805,8 +3812,9 @@ function wireRowCheckboxes(tbodyId, prefix){
     cb.addEventListener('click', e=> e.stopPropagation());
     cb.addEventListener('change', ()=>{
       if(cb.checked) selectedDeviceIds.add(cb.dataset.id); else selectedDeviceIds.delete(cb.dataset.id);
+      const tr = cb.closest('tr'); if(tr) tr.classList.toggle('row-checked', cb.checked);
       updateSelectBar(prefix);
-      updateSelectAll(prefix, tbodyId);
+      updateSelectAll(prefix, tbodyId, minRank);
     });
   });
 }
@@ -3919,7 +3927,12 @@ function renderNetworkSkeleton(){
       </div>
       <div class="subtabs net-group-tabs" id="net-group-tabs" role="tablist" aria-label="네트워크 장비 그룹"></div>
       <div class="net-group-msg" id="net-group-msg" aria-live="polite"></div>
-      ${selectBarHtml('net')}
+      <!-- 안내 줄과 "N개 선택됨" 막대가 같은 자리를 나눠 쓴다: 훑어서 고르는 도중 막대가 나타나며 표가
+           아래로 밀리면 마우스 밑의 줄이 바뀌어 엉뚱한 장비가 골라졌다 -- 자리 높이를 고정해 표가 움직이지 않게 -->
+      <div id="net-sel-slot">
+        ${selectBarHtml('net')}
+        <div class="net-drag-hint" id="net-drag-hint" style="display:none">여러 대 옮기기: 체크 칸을 <b>누른 채 위아래로 훑으면</b> 한 번에 선택 (Shift+클릭 = 범위, Ctrl+클릭 = 한 대씩 추가) → 선택한 <b>아무 줄이나 끌어</b> 위쪽 그룹 탭에 놓기</div>
+      </div>
       <div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
         <colgroup>
           <col id="net-drag-col" style="width:30px;display:none">
@@ -3929,7 +3942,7 @@ function renderNetworkSkeleton(){
           <col id="net-remote-col" style="width:13%;display:none">
         </colgroup>
         <thead><tr>
-          <th id="net-drag-th" style="display:none" title="장비 줄 왼쪽 손잡이를 끌어 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다"></th>
+          <th id="net-drag-th" style="display:none" title="장비 줄을 끌어 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 장비는 함께 옮겨집니다)"></th>
           <th>${selectAllHeaderHtml('net')}</th>
           <th data-sort-col="status">상태<span class="sort-arrow" id="net-sort-status"></span></th>
           <th data-sort-col="name">장비명<span class="sort-arrow" id="net-sort-name"></span></th>
@@ -3975,8 +3988,8 @@ function renderNetwork(){
     .filter(n=> (matchesEntitySearch(n, q) || (macHitDevs && macHitDevs.has(n.id))) && netInGroupTab(n, netGroupFilter)), netSort);
   const colCount = 11 + (CURRENT_ROLE==='ADMIN' ? 1 : 0) + (edit ? 1 : 0);
   $('#net-tbody').innerHTML = netRows.map(n=>`
-    <tr data-id="${n.id}" class="${n.id===selectedNetId?'sel-row':''}">
-      ${edit ? `<td class="drag-col"><span class="drag-handle" draggable="true" data-id="${escapeHtml(n.id)}" title="끌어서 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 장비는 함께 옮겨집니다)"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.8"/><circle cx="15" cy="5" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="19" r="1.8"/><circle cx="15" cy="19" r="1.8"/></svg></span></td>` : ''}
+    <tr data-id="${n.id}" class="${n.id===selectedNetId?'sel-row':''}${selectedDeviceIds.has(n.id)?' row-checked':''}"${edit ? ' draggable="true"' : ''}>
+      ${edit ? `<td class="drag-col"><span class="drag-handle" data-id="${escapeHtml(n.id)}" title="줄을 끌어서 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 장비는 함께 옮겨집니다)"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.8"/><circle cx="15" cy="5" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="19" r="1.8"/><circle cx="15" cy="19" r="1.8"/></svg></span></td>` : ''}
       <td class="select-col">${selectColHtml(n.id, 1)}</td>
       <td><span class="pill ${n.status}"><span class="dot"></span>${statusLabel(n.status)}</span></td>
       <td class="name">${escapeHtml(n.name)}${regTag(n)}${maintTag(n)}</td>
@@ -3989,7 +4002,7 @@ function renderNetwork(){
       <td class="mono" style="color:${n.reachable?'var(--text-dim)':'var(--crit)'}">${n.reachable? fmt0(n.latencyMs||0)+' ms' : '응답없음'}</td>
       <td class="mono">${typeof n.uptime==='number' ? fmt1(n.uptime)+'d' : '—'}</td>
       ${CURRENT_ROLE==='ADMIN' ? `<td>${remoteButtonsHtml(n)}</td>` : ''}
-    </tr>`).join('') || `<tr><td colspan="${colCount}"><div class="empty-note">${NETS.length? (netGroupFilter && netGroupFilter!==NET_GRP_NONE && !NETS.some(n=>n.group===netGroupFilter) ? `"${escapeHtml(netGroupFilter)}" 그룹에는 아직 장비가 없습니다.${edit ? ' "전체"나 다른 탭에서 장비 줄 왼쪽 손잡이를 끌어 이 탭에 놓으세요.' : ''}` : '검색 결과가 없습니다') : '등록된 네트워크 장비가 없습니다. "장비 등록"에서 공유기·스위치·NAS의 IP를 등록해보세요.'}</div></td></tr>`;
+    </tr>`).join('') || `<tr><td colspan="${colCount}"><div class="empty-note">${NETS.length? (netGroupFilter && netGroupFilter!==NET_GRP_NONE && !NETS.some(n=>n.group===netGroupFilter) ? `"${escapeHtml(netGroupFilter)}" 그룹에는 아직 장비가 없습니다.${edit ? ' "전체"나 다른 탭에서 장비 줄을 끌어 이 탭에 놓으세요.' : ''}` : '검색 결과가 없습니다') : '등록된 네트워크 장비가 없습니다. "장비 등록"에서 공유기·스위치·NAS의 IP를 등록해보세요.'}</div></td></tr>`;
   $$('#net-tbody td.drag-col').forEach(td=> td.addEventListener('click', e=> e.stopPropagation()));
   $$('#net-tbody tr[data-id]').forEach(tr=>{
     tr.addEventListener('click', ()=>{ selectedNetId = tr.dataset.id; renderNetwork(); openDrawerFor(tr.dataset.id); });
@@ -4000,8 +4013,10 @@ function renderNetwork(){
       remoteConnect(btn.dataset.remoteProto, btn.dataset.ip, null, btn.dataset.name);
     });
   });
-  wireRowCheckboxes('net-tbody', 'net');
+  wireRowCheckboxes('net-tbody', 'net', 1);
   updateSelectBar('net');
+  const dragHint = $('#net-drag-hint'); if(dragHint) dragHint.style.display = edit && NETS.length > 1 ? '' : 'none';
+  const selSlot = $('#net-sel-slot'); if(selSlot) selSlot.style.minHeight = edit ? '56px' : '';
   updateSelectAll('net', 'net-tbody', 1);
   // 선택 삭제는 서버에서도 ADMIN만 되므로 운영자에게는 "그룹 지정"만 보인다
   const netDelBtn = $('#net-bulk-delete-btn'); if(netDelBtn) netDelBtn.style.display = CURRENT_ROLE==='ADMIN' ? '' : 'none';
@@ -4172,7 +4187,7 @@ async function netCreateGroup(name){
     clearDeviceSelection();
     renderNetwork();
     refreshNetGroupCatalog();
-    netGroupNote(`"${name}" 그룹을 만들었습니다. 다른 탭에서 장비 줄 왼쪽 손잡이를 끌어 이 탭에 놓으세요`, true);
+    netGroupNote(`"${name}" 그룹을 만들었습니다. 다른 탭에서 장비 줄을 끌어(여러 대는 체크 칸을 훑어 선택) 이 탭에 놓으세요`, true);
   }catch(err){
     netGroupNote(err.message, false);
   }
@@ -4236,8 +4251,75 @@ function netDragCleanup(){
   if(bar){ bar.classList.remove('dragging'); $$('#net-group-tabs .drop-over').forEach(b=>b.classList.remove('drop-over')); }
   $$('#net-tbody tr.drag-src').forEach(tr=>tr.classList.remove('drag-src'));
 }
+/* 여러 대 한 번에 고르기 (2026-12-24, "그룹으로 드래그 여러 개 지정해서 가능하게"):
+   체크 칸을 누른 채 위아래로 훑으면 지나간 줄이 모두 같은 상태(선택/해제)로 바뀌고, Shift+클릭은 마지막으로
+   누른 줄부터 범위 선택, Ctrl(⌘)+클릭은 줄 어디서나 한 대씩 넣고 빼기. 표는 1초마다 다시 그려지므로 이벤트는
+   표 몸통(tbody, 다시 그려도 그대로 남음)에 한 번만 걸고, 선택 상태는 selectedDeviceIds 하나만 본다. */
+let NET_PAINT = null, NET_PAINT_SWALLOW = false, NET_SEL_ANCHOR = null;
+function netVisibleRowIds(){ return $$('#net-tbody tr[data-id]').map(tr=>tr.dataset.id); }
+function netSelRefresh(){
+  $$('#net-tbody tr[data-id]').forEach(tr=>{
+    const on = selectedDeviceIds.has(tr.dataset.id);
+    tr.classList.toggle('row-checked', on);
+    const cb = tr.querySelector('.row-select'); if(cb) cb.checked = on;
+  });
+  updateSelectBar('net');
+  updateSelectAll('net', 'net-tbody', 1);
+}
+function netSelRange(fromId, toId, on){
+  const ids = netVisibleRowIds();
+  let a = ids.indexOf(fromId), b = ids.indexOf(toId);
+  if(b < 0) return;
+  if(a < 0) a = b;
+  if(a > b) [a, b] = [b, a];
+  ids.slice(a, b + 1).forEach(id=>{ if(on) selectedDeviceIds.add(id); else selectedDeviceIds.delete(id); });
+}
+function wireNetMultiSelect(tbody){
+  tbody.addEventListener('mousedown', e=>{
+    if(e.button !== 0 || !netCanEditGroup()) return;
+    const td = e.target.closest('td.select-col'); if(!td) return;
+    const tr = td.closest('tr[data-id]'); if(!tr) return;
+    e.preventDefault();   // 글자 선택·줄 끌기 대신 "훑어서 고르기"
+    NET_PAINT_SWALLOW = true;   // 이어지는 click(체크 칸 토글/상세창 열기)은 여기서 이미 처리
+    const id = tr.dataset.id;
+    if(e.shiftKey && NET_SEL_ANCHOR){
+      netSelRange(NET_SEL_ANCHOR, id, true);
+      NET_PAINT = null;
+    }else{
+      const on = !selectedDeviceIds.has(id);
+      NET_PAINT = {on, last: id};
+      if(on) selectedDeviceIds.add(id); else selectedDeviceIds.delete(id);
+      NET_SEL_ANCHOR = id;
+    }
+    netSelRefresh();
+  });
+  tbody.addEventListener('mouseover', e=>{
+    if(!NET_PAINT) return;
+    const tr = e.target.closest('tr[data-id]'); if(!tr || tr.dataset.id === NET_PAINT.last) return;
+    // 마우스를 빨리 움직여 줄을 건너뛰어도 사이 줄까지 채운다
+    netSelRange(NET_PAINT.last, tr.dataset.id, NET_PAINT.on);
+    NET_PAINT.last = tr.dataset.id;
+    netSelRefresh();
+  });
+  document.addEventListener('mouseup', ()=>{
+    if(!NET_PAINT && !NET_PAINT_SWALLOW) return;
+    NET_PAINT = null;
+    setTimeout(()=>{ NET_PAINT_SWALLOW = false; }, 0);   // mouseup 직후의 click까지만 삼킨다
+  });
+  tbody.addEventListener('click', e=>{
+    if(NET_PAINT_SWALLOW){ e.stopPropagation(); e.preventDefault(); return; }
+    if(!(e.ctrlKey || e.metaKey) || !netCanEditGroup()) return;
+    const tr = e.target.closest('tr[data-id]'); if(!tr || e.target.closest('button, a')) return;
+    e.stopPropagation(); e.preventDefault();
+    const id = tr.dataset.id;
+    if(selectedDeviceIds.has(id)) selectedDeviceIds.delete(id); else selectedDeviceIds.add(id);
+    NET_SEL_ANCHOR = id;
+    netSelRefresh();
+  }, true);
+}
 function wireNetGroupTabs(){
   const bar = $('#net-group-tabs'), tbody = $('#net-tbody');
+  wireNetMultiSelect(tbody);
   bar.addEventListener('click', async e=>{
     const b = e.target.closest('[data-grp]'); if(!b) return;
     const key = b.dataset.grp;
@@ -4254,7 +4336,7 @@ function wireNetGroupTabs(){
     renderNetwork();
   });
   tbody.addEventListener('dragstart', e=>{
-    const h = e.target.closest && e.target.closest('.drag-handle');
+    const h = e.target.closest && e.target.closest('tr[data-id]');
     if(!h || !netCanEditGroup()){ return; }
     const id = h.dataset.id;
     const ids = selectedDeviceIds.has(id) ? [...selectedDeviceIds] : [id];
