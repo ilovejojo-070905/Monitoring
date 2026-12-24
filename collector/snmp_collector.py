@@ -604,6 +604,11 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
                     engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
             except Exception:
                 pass
+            try:
+                result['lagMembers'] = await _collect_lag_members(
+                    engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
+            except Exception:
+                pass
     elif category in ('server', 'db'):
         profile_srv = snmp_profiles.resolve_profile(vendor_profile, result['sysDescr'])
         cpu_oid = profile_srv['cpu_oid'] or snmp_profiles.OID_HR_PROCESSOR_LOAD
@@ -1250,6 +1255,11 @@ CISCO_VLAN_CONTEXT_MAX = 64  # 5분마다 VLAN당 3번 walk -- VLAN이 아주 �
 # "@VLAN"을 무시하고 매번 같은 표를 돌려주면(VLAN 컨텍스트 미적용 -- 큰 표를 VLAN 수만큼 반복해
 # 받게 됨) 바로 그만 묻는다.
 CISCO_VLAN_CONTEXT_BUDGET_SEC = 15
+# 2026-12-24 보강("Nexus 포트를 눌러도 MAC이 안 보이는 게 있다"): 예전엔 VLAN 하나가 무응답이면
+# 장비가 "@VLAN"을 아예 안 받는다고 보고 나머지 VLAN을 전부 건너뛰었다. 현장 Nexus는 VLAN
+# [2,4,6,8,10,101,200] 중 101/200이 결과에 없었다 -- SVI만 있는 VLAN 등 특정 VLAN만 응답하지
+# 않는 경우가 있으므로, 연속 2번 무응답일 때만 그만둔다(시간 상한은 그대로).
+CISCO_VLAN_CONTEXT_MAX_FAILS = 2
 
 
 async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout):
@@ -1297,6 +1307,7 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
     mp_model = auth_data.message_processing_model
     default_ports = dict(base_port_ifindex or {})
     started = time.monotonic()
+    fails = 0
     for vid in vlans[:CISCO_VLAN_CONTEXT_MAX]:
         if time.monotonic() - started > CISCO_VLAN_CONTEXT_BUDGET_SEC:
             break  # 시간 상한 -- 남은 VLAN은 이번 주기엔 건너뜀(기본 수집이 밀리지 않게)
@@ -1305,8 +1316,11 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
                                   timeout=timeout, return_status=True)
         if not bp:
             if not ok:
-                break  # 무응답 = 이 장비가 "@VLAN"을 안 받음 -- 나머지 VLAN도 같으니 그만 묻는다
-            continue  # 이 VLAN에 속한 포트 없음
+                fails += 1
+                if fails >= CISCO_VLAN_CONTEXT_MAX_FAILS:
+                    break  # 연속 무응답 = 이 장비가 "@VLAN"을 안 받음 -- 나머지 VLAN도 같으니 그만 묻는다
+            continue  # 이 VLAN에 속한 포트 없음(또는 이 VLAN만 무응답)
+        fails = 0
         fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
         if len(default_ports) > 1 and dict(bp) == default_ports and fp == (fdb_port or {}):
             break  # "@VLAN"을 무시하고 기본과 똑같은 표를 줌 = VLAN 컨텍스트 미적용 장비
@@ -1318,6 +1332,43 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
                 seen.add(e['mac'])
                 entries.append(e)
     return entries
+
+
+# 묶음 포트(포트채널/LAG) 구성 (2026-12-24, "Nexus 포트맵에서 포트를 눌러도 MAC이 안 보임").
+# 스위치는 묶음 포트로 들어온 MAC을 묶음 인터페이스(port-channel10, Bridge-Aggregation1 등)로
+# 학습해서, MAC 표의 ifIndex가 실제 포트(Ethernet1/1)가 아니라 묶음 쪽을 가리킨다. 포트맵은
+# 실제 포트만 그리므로 그 포트를 눌러도 비어 보였다 -- 실제 포트 -> 묶음 인터페이스 대응을
+# 수집해서 화면이 묶음 쪽 MAC을 함께 보여줄 수 있게 한다(읽기 전용).
+# 1순위 IEEE8023-LAG-MIB dot3adAggPortAttachedAggID(인덱스=실제 포트 ifIndex, 값=묶음 ifIndex,
+# Cisco IOS/NX-OS·HPE Comware·Aruba 지원), 응답이 없으면 IF-MIB ifStackStatus(인덱스
+# "<상위>.<하위>")에서 상위가 묶음 인터페이스 이름인 것만.
+OID_LAG_ATTACHED_AGG_ID = '1.2.840.10006.300.43.1.2.1.1.13'
+OID_IF_STACK_STATUS = '1.3.6.1.2.1.31.1.2.1.3'
+_LAG_NAME_RE = re.compile(r'^(port-?channel|po|bridge-aggregation|route-aggregation|bagg|ae|trk|lag|bond|eth-trunk)\s*\d',
+                          re.IGNORECASE)
+
+
+async def _collect_lag_members(engine, ip, auth_data, port, if_descr, timeout):
+    """{실제 포트 ifIndex: 묶음 인터페이스 ifIndex} (문자열). 묶음이 없거나 모르면 {}."""
+    out = {}
+    raw = await _snmp_walk(engine, ip, auth_data, port, OID_LAG_ATTACHED_AGG_ID, timeout=timeout)
+    for member, agg in (raw or {}).items():
+        agg_s = str(_safe_int(agg) or '')
+        if agg_s and agg_s != '0' and agg_s != member and agg_s in if_descr and member in if_descr:
+            out[member] = agg_s
+    if out:
+        return out
+    stack = await _snmp_walk(engine, ip, auth_data, port, OID_IF_STACK_STATUS, timeout=timeout)
+    for key, status in (stack or {}).items():
+        parts = key.split('.')
+        if len(parts) != 2 or str(status) != '1':
+            continue
+        hi, lo = parts
+        if '0' in (hi, lo) or hi == lo or lo not in if_descr:
+            continue
+        if _LAG_NAME_RE.match(str(if_descr.get(hi) or '')):
+            out[lo] = hi
+    return out
 
 
 def sample_snmp(entity, device_row):
@@ -1404,6 +1455,8 @@ def sample_snmp(entity, device_row):
             lldp.apply_discovered_links(device_id, lldp_result.get('neighbors') or [])
         except Exception:
             pass
+    if 'lagMembers' in result:
+        entity['_lagMembers'] = result['lagMembers']
     if 'macTable' in result:
         try:
             storage.replace_mac_table(device_id, result['macTable'])
@@ -1554,6 +1607,7 @@ def sample_snmp(entity, device_row):
             err_refreshed = 'inErrors' in result
             err_hist = entity.setdefault('_errHist', {})
             err_recent = entity.setdefault('_errRecent', {})
+            lag_members = entity.get('_lagMembers') or {}
             ifaces = []
             for idx, name in ifdescr.items():
                 if err_refreshed:
@@ -1597,6 +1651,11 @@ def sample_snmp(entity, device_row):
                     'physical': is_physical_iface(if_type.get(idx)),
                     'hist': list(iface_hist[idx]),
                 })
+                lag = lag_members.get(idx)
+                if lag:
+                    # 이 포트가 속한 묶음 인터페이스 -- 화면이 묶음 쪽에서 학습된 MAC도 이 포트에 보여준다
+                    ifaces[-1]['lag'] = lag
+                    ifaces[-1]['lagName'] = str(ifdescr.get(lag) or lag)
             ifaces.sort(key=lambda x: int(x['idx']) if x['idx'].isdigit() else 0)
             peth_detect = ext_cache.get('pethDetect') or {}
             if peth_detect:

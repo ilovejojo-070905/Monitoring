@@ -156,6 +156,17 @@ async def probe(dev):
             vlans = sorted({x.get('vlanId') for x in rows if x.get('vlanId') is not None})
             no_port = sum(1 for x in rows if not x.get('ifName'))
             out.append(f'    수집기 MAC 수집 1회: {time.time() - t1:.1f}초, {len(rows)}개, VLAN {vlans[:20]}, 포트 이름 못 찾음 {no_port}개')
+            # 2026-12-24: MAC이 어느 포트(이름)에 몰려 있는지 -- 묶음 포트(port-channel)로 학습되면
+            # 포트맵의 실제 포트를 눌러도 안 보이던 원인 확인용
+            per_port = {}
+            for x in rows:
+                per_port[x.get('ifName') or f"ifIndex {x.get('ifIndex')}"] = per_port.get(x.get('ifName') or f"ifIndex {x.get('ifIndex')}", 0) + 1
+            top = sorted(per_port.items(), key=lambda kv: -kv[1])[:12]
+            out.append(f'    MAC 많은 포트 {len(per_port)}곳 중 위 12곳: ' + ', '.join(f'{k}={v}' for k, v in top))
+            per_vlan = {}
+            for x in rows:
+                per_vlan[x.get('vlanId')] = per_vlan.get(x.get('vlanId'), 0) + 1
+            out.append('    VLAN별 MAC 수: ' + ', '.join(f'{k}={v}' for k, v in sorted(per_vlan.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))))
         except Exception as e:
             out.append(f'    수집기 MAC 수집 1회: 오류 {type(e).__name__}: {e} ({time.time() - t1:.1f}초)')
 
@@ -176,6 +187,28 @@ async def probe(dev):
         if isinstance(vtp, dict) and vtp:
             ids = sorted(int(k.split('.')[-1]) for k in vtp if k.split('.')[-1].isdigit())
             out.append(f'    Cisco VLAN 목록(vtpVlanState) {len(ids)}개: {ids[:40]}')
+            # VLAN마다 "<커뮤니티>@<VLAN>"으로 물었을 때 응답(읽기만) -- 특정 VLAN만 무응답인지 확인
+            if isinstance(auth, sc.CommunityData):
+                parts = []
+                for vid in [v for v in ids if v != 1 and v not in sc.CISCO_RESERVED_VLANS][:16]:
+                    ctx = sc.CommunityData(f'{auth.communityName}@{vid}', mpModel=auth.message_processing_model)
+                    t2 = time.time()
+                    try:
+                        bp, ok = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_BASE_PORT_IFINDEX, timeout=2.0, return_status=True)
+                        fp = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_PORT, timeout=2.0) if bp else {}
+                        parts.append(f"{vid}:포트{len(bp)}/MAC{len(fp)}{'' if ok else '(무응답)'} {time.time() - t2:.1f}s")
+                    except Exception as e:
+                        parts.append(f'{vid}:오류 {type(e).__name__}')
+                out.append('    VLAN별 응답(@VLAN, 포트/MAC 행): ' + ', '.join(parts))
+        # 묶음 포트(포트채널) 구성 -- 실제 포트 -> 묶음 인터페이스
+        try:
+            lag = await sc._collect_lag_members(eng, dev['ip'], auth, port, descr_map, timeout=2.0)
+            groups = {}
+            for member, agg in lag.items():
+                groups.setdefault(str(descr_map.get(agg) or agg), []).append(str(descr_map.get(member) or member))
+            out.append(f'    묶음 포트 {len(groups)}개: ' + ('; '.join(f"{k} <- {', '.join(sorted(v)[:8])}{' ...' if len(v) > 8 else ''}" for k, v in sorted(groups.items())[:20]) or '없음(또는 응답 없음)'))
+        except Exception as e:
+            out.append(f'    묶음 포트: 확인 실패 {type(e).__name__}: {e}')
 
     # 포트맵(슬롯/모듈 배치) 확인용 -- 물리 포트로 판정된 인터페이스 이름.
     if_type = await walk_count(eng, dev['ip'], auth, port, sc.OID_IF_TYPE)

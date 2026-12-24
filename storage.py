@@ -9,6 +9,7 @@ server.py and collector/*).
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -4068,6 +4069,45 @@ def find_mac_locations(mac):
         'FROM mac_table m JOIN devices d ON d.id=m.device_id WHERE m.mac=? ORDER BY m.last_seen DESC', (mac,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def search_mac_table(query, limit=100):
+    """MAC 주소 검색 (2026-12-24, "맥주소가 검색 가능하게") -- 등록된 모든 스위치의 MAC 표에서
+    MAC 일부(구분자 아무거나: aa:bb, aabb.ccdd, AA-BB)나 IP 앞부분으로 찾는다. IP는 수집한 ARP로 붙인다.
+    port_mac_count가 작은 포트(실제로 기기가 꽂힌 접속 포트)가 먼저 오게 정렬 -- 큰 포트는 상위 연결.
+    돌려주는 값: {'rows': [...], 'total': 전체 건수, 'kind': 'mac'|'ip'|'mac+ip'|None}"""
+    q = (query or '').strip().lower()
+    hexq = re.sub(r'[^0-9a-f]', '', q)
+    # 다른 글자가 섞이면(장비 이름 등) MAC으로 보지 않는다 -- 구분자 : - . 공백만 허용
+    is_ip = re.fullmatch(r'\d{1,3}(\.\d{0,3}){1,3}', q) is not None
+    # IP 모양(점으로 나뉜 1~3자리 숫자)이면 IP로만 본다 -- Cisco식 MAC(0011.2233)은 4자리 묶음이라 MAC으로 남는다
+    is_mac = not is_ip and len(hexq) >= 4 and re.fullmatch(r'[0-9a-f:.\- ]+', q) is not None
+    if not (is_mac or is_ip):
+        return {'rows': [], 'total': 0, 'kind': None}
+    conds, args = [], []
+    if is_mac:
+        conds.append("replace(m.mac, ':', '') LIKE ?")
+        args.append('%' + hexq + '%')
+    if is_ip:
+        conds.append('m.mac IN (SELECT mac FROM arp_table WHERE ip LIKE ?)')
+        args.append(q + '%')
+    where = ' OR '.join(conds)
+    conn = get_db()
+    try:
+        total = conn.execute(f'SELECT COUNT(*) c FROM mac_table m JOIN devices d ON d.id=m.device_id WHERE {where}', args).fetchone()['c']
+        rows = conn.execute(
+            'SELECT m.device_id, m.mac, m.if_index, m.if_name, m.vlan_id, m.last_seen, d.name AS device_name, d.ip AS device_ip, '
+            '(SELECT COUNT(*) FROM mac_table m2 WHERE m2.device_id=m.device_id AND m2.if_index IS m.if_index) AS port_mac_count '
+            f'FROM mac_table m JOIN devices d ON d.id=m.device_id WHERE {where} '
+            'ORDER BY port_mac_count, d.name, m.mac LIMIT ?', args + [int(limit)]).fetchall()
+    finally:
+        conn.close()
+    out = [dict(r) for r in rows]
+    ip_map = load_mac_ip_map()
+    for r in out:
+        r['ip'] = ip_map.get(r['mac'])
+    kind = 'mac+ip' if is_mac and is_ip else ('mac' if is_mac else 'ip')
+    return {'rows': out, 'total': total, 'kind': kind}
 
 
 def list_macs_on_port(device_id, if_index, limit=50):

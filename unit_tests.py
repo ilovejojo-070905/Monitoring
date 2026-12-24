@@ -216,8 +216,29 @@ def test_collect_mac_cisco_per_vlan():
         entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0))
     finally:
         sc._snmp_walk = orig
-    check('A15 Cisco: device ignoring community@vlan -> stops after first VLAN, default VLAN 1 MACs kept',
-          len(entries) == 1 and [c for c in asked if '@' in c] == ['pub@20'], (entries, asked))
+    check('A15 Cisco: device ignoring community@vlan -> stops after 2 silent VLANs in a row, default VLAN 1 MACs kept',
+          len(entries) == 1 and sorted({c for c in asked if '@' in c}) == ['pub@20', 'pub@30'], (entries, asked))
+
+    # 2026-12-24: VLAN 하나만 무응답(현장 Nexus의 101/200처럼)이면 다음 VLAN은 계속 묻는다.
+    asked.clear()
+
+    async def one_silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(auth_data.communityName)
+        if auth_data.communityName == 'pub@20':
+            return ({}, False) if return_status else {}
+        if auth_data.communityName == 'pub@30':
+            r = {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'2': 10002}, sc.OID_DOT1D_TP_FDB_PORT: {'0.1.2.3.4.8': 2},
+                 sc.OID_DOT1D_TP_FDB_STATUS: {'0.1.2.3.4.8': '3'}}.get(oid, {})
+        else:
+            r = per_comm['pub'].get(oid, {})
+        return (r, True) if return_status else r
+    sc._snmp_walk = one_silent_walk
+    try:
+        entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0))
+    finally:
+        sc._snmp_walk = orig
+    check('A15b Cisco: one silent VLAN does not stop the rest -- next VLAN MACs still collected',
+          {e['mac']: e['vlanId'] for e in entries} == {'00:01:02:03:04:05': 1, '00:01:02:03:04:08': 30}, (entries, asked))
 
     # "@VLAN"을 받긴 하지만 VLAN과 상관없이 기본과 똑같은 표를 돌려주는 장비 -> 첫 VLAN에서 멈춤
     # (그대로 두면 큰 MAC 표를 VLAN 수만큼 반복해서 받게 됨).
@@ -234,6 +255,78 @@ def test_collect_mac_cisco_per_vlan():
         sc._snmp_walk = orig
     check('A16 Cisco: device returning the default table for every @vlan -> stops after first VLAN',
           len(entries) == 1 and sorted({c for c in asked if '@' in c}) == ['pub@20'], (entries, sorted(set(asked))))
+
+
+def test_lag_members():
+    # 2026-12-24: 묶음 포트(포트채널)에 속한 실제 포트 -> 묶음 인터페이스. 1순위 IEEE8023-LAG-MIB,
+    # 없으면 ifStackTable에서 상위가 묶음 이름인 것만(서브인터페이스·VLAN 등은 제외).
+    if_descr = {'1': 'Ethernet1/1', '2': 'Ethernet1/2', '3': 'Ethernet1/3', '4': 'Ethernet1/4',
+                '100': 'port-channel10', '200': 'Vlan20', '300': 'Ethernet1/3.10'}
+    tables = {}
+
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        r = tables.get(oid, {})
+        return (r, True) if return_status else r
+    orig = sc._snmp_walk
+    sc._snmp_walk = fake_walk
+    try:
+        tables[sc.OID_LAG_ATTACHED_AGG_ID] = {'1': 100, '2': 100, '3': 0, '4': 999}
+        lag = asyncio.run(sc._collect_lag_members(None, '0.0.0.0', None, 161, if_descr, 1.0))
+        check('LG1 LAG-MIB: 묶음에 붙은 포트만(0, 모르는 ifIndex는 제외)', lag == {'1': '100', '2': '100'}, lag)
+        tables.clear()
+        tables[sc.OID_IF_STACK_STATUS] = {'100.1': 1, '100.2': 1, '100.4': 2, '200.3': 1, '300.3': 1, '0.100': 1, '100.0': 1}
+        lag = asyncio.run(sc._collect_lag_members(None, '0.0.0.0', None, 161, if_descr, 1.0))
+        check('LG2 ifStack 대체: 상위가 묶음 이름이고 활성(1)인 것만 -- VLAN/서브인터페이스/비활성 제외', lag == {'1': '100', '2': '100'}, lag)
+        tables.clear()
+        check('LG3 응답 없으면 빈 결과', asyncio.run(sc._collect_lag_members(None, '0.0.0.0', None, 161, if_descr, 1.0)) == {})
+    finally:
+        sc._snmp_walk = orig
+    names_ok = [bool(sc._LAG_NAME_RE.match(n)) for n in ('port-channel10', 'Port-channel1', 'Po3', 'Bridge-Aggregation1', 'ae0', 'Trk1', 'Eth-Trunk2')]
+    names_no = [bool(sc._LAG_NAME_RE.match(n)) for n in ('Ethernet1/1', 'Vlan10', 'GigabitEthernet1/0/1', 'mgmt0', 'Loopback0')]
+    check('LG4 묶음 인터페이스 이름 판정', all(names_ok) and not any(names_no), (names_ok, names_no))
+
+
+def test_mac_search():
+    # 2026-12-24 "맥주소가 검색 가능하게": 모든 스위치 MAC 표에서 MAC 일부(구분자 아무거나)/IP 앞부분 검색
+    undo = _ac_env()
+    try:
+        conn = storage.get_db()
+        for did, name in (('sw1', 'CORE'), ('sw2', 'EDGE')):
+            conn.execute('INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES (?,?,?,?,?,?,?,?)',
+                         (did, 'net', name, 'snmp', '10.9.0.' + did[-1], None, '{}', 0))
+        conn.commit()
+        conn.close()
+        up = [{'mac': f'aa:bb:cc:00:00:{i:02x}', 'ifIndex': '100', 'ifName': 'port-channel10', 'vlanId': 10} for i in range(8)]
+        storage.replace_mac_table('sw1', up + [{'mac': '3c:52:82:a1:b2:c3', 'ifIndex': '100', 'ifName': 'port-channel10', 'vlanId': 20}])
+        storage.replace_mac_table('sw2', [{'mac': '3c:52:82:a1:b2:c3', 'ifIndex': '5', 'ifName': 'Gi1/0/5', 'vlanId': 20}])
+        storage.replace_arp_table('sw1', [{'ip': '192.168.21.77', 'mac': '3c:52:82:a1:b2:c3', 'ifIndex': None, 'ifName': None}])
+        res = [storage.search_mac_table(q) for q in ('3c:52:82', '3C52.82A1', '3c-52-82-a1-b2-c3', 'a1b2c3')]
+        check('MS1 구분자/대소문자와 상관없이 같은 MAC을 찾는다', all(r['total'] == 2 for r in res), [r['total'] for r in res])
+        r = res[0]
+        check('MS2 접속 포트(MAC 적은 포트)가 먼저, IP와 포트별 MAC 수가 붙는다',
+              [x['device_name'] for x in r['rows']] == ['EDGE', 'CORE'] and r['rows'][0]['port_mac_count'] == 1
+              and r['rows'][1]['port_mac_count'] == 9 and r['rows'][0]['ip'] == '192.168.21.77', r)
+        r = storage.search_mac_table('192.168.21.7')
+        check('MS3 IP 앞부분으로도 찾는다(IP 모양이면 MAC으로는 안 봄), Cisco식 MAC 표기는 MAC으로',
+              r['kind'] == 'ip' and r['total'] == 2 and storage.search_mac_table('aabb.cc00')['kind'] == 'mac'
+              and storage.search_mac_table('0011.2233')['kind'] == 'mac', r)
+        check('MS4 MAC/IP가 아니거나 너무 짧으면 찾지 않는다',
+              all(storage.search_mac_table(q)['kind'] is None for q in ('CORE', 'abc', '', 'zz:zz', "3c52' OR 1=1")))
+        r = storage.search_mac_table('aabbcc', limit=3)
+        check('MS5 결과 수 제한과 전체 건수', len(r['rows']) == 3 and r['total'] == 8, r['total'])
+        storage.create_user('ms_view', 'Unittest-Pass-123!', 'VIEWER')
+        view = _zt_client('ms_view', 'VIEWER', '10.5.0.1')
+        anon = server.app.test_client()
+        a = anon.get('/api/mac-search?q=3c52').status_code
+        j = view.get('/api/mac-search?q=3c52').get_json()
+        check('MS6 /api/mac-search: 로그인 필요, 조회 계정이면 결과', a == 401 and j['total'] == 2, (a, j))
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
+            html = f.read()
+        check('MS7 화면: 묶음 포트 MAC을 실제 포트에 보여주고, 포트맵 검색창과 네트워크 화면 MAC 검색이 있다',
+              'viaLag: f.lagName' in html and 'id="portmap-mac-search"' in html and "apiFetch('/api/mac-search?q='" in html
+              and 'function macQueryMatcher(q, minHex)' in html and 'id="net-mac-results"' in html)
+    finally:
+        undo()
 
 
 def test_replace_mac_table():
@@ -6462,6 +6555,7 @@ def main():
     for fn in (
         test_mac_from_oid_suffix, test_collect_mac_vlan_table,
         test_mac_vlan_from_dot1q_oid_suffix, test_collect_mac_vlan_table_prefers_dot1q_when_available, test_collect_mac_cisco_per_vlan,
+        test_lag_members,
         test_replace_mac_table,
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
@@ -6541,6 +6635,7 @@ def main():
         test_device_trust,
         test_quarantine_proposals,
         test_bulk_device_group,
+        test_mac_search,
         test_device_scope,
         test_temporary_elevation,
         test_account_review,

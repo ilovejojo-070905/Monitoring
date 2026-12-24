@@ -3937,6 +3937,14 @@ def api_topology_plan_delete(plan_id):
     return jsonify({'ok': True})
 
 
+@app.get('/api/mac-search')
+@require_role('VIEWER')
+def api_mac_search():
+    """네트워크 화면 검색창에서 MAC/IP를 넣으면 어느 스위치 어느 포트에 있는지 찾는다(읽기 전용)."""
+    q = (request.args.get('q') or '')[:64]
+    return jsonify(storage.search_mac_table(q))
+
+
 @app.get('/api/devices/<device_id>/mac-table')
 @require_role('VIEWER')
 def api_device_mac_table(device_id):

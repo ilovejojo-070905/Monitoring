@@ -1532,8 +1532,30 @@ async function loadMacTableFor(deviceId){
 function macEntriesForIface(deviceId, ifIdx){
   const entries = MAC_TABLE_CACHE[deviceId];
   if(!Array.isArray(entries)) return [];
-  return entries.filter(x=> String(x.if_index)===String(ifIdx));
+  const direct = entries.filter(x=> String(x.if_index)===String(ifIdx));
+  if(direct.length) return direct;
+  // 2026-12-24 ("Nexus 포트를 눌러도 MAC이 안 보이는 게 있다"): 묶음 포트(port-channel 등)에 속한
+  // 포트는 스위치가 MAC을 묶음 인터페이스로 학습한다 -- 그 묶음에서 학습된 MAC을 이 포트에 보여주고
+  // viaLag(묶음 이름)를 붙여 화면에 "묶음 포트 기준"이라고 표시한다. lag는 collector/snmp_collector.py
+  // _collect_lag_members가 채운다.
+  const ent = typeof findEntity === 'function' ? findEntity(deviceId) : null;
+  const f = ent && Array.isArray(ent.interfaces) ? ent.interfaces.find(i=>String(i.idx)===String(ifIdx)) : null;
+  if(f && f.lag) return entries.filter(x=> String(x.if_index)===String(f.lag)).map(x=>({...x, viaLag: f.lagName || x.if_name || f.lag}));
+  return direct;
 }
+// MAC 검색어 -> 판정 함수 (포트맵 검색과 네트워크 화면 검색이 같이 쓴다). 구분자는 아무거나
+// (aa:bb, aabb.ccdd, AA-BB), IP는 앞부분. MAC도 IP도 아니면 null.
+function macQueryMatcher(q, minHex){
+  const s = String(q||'').trim().toLowerCase();
+  if(!s) return null;
+  const hex = s.replace(/[^0-9a-f]/g, '');
+  const isIp = /^\d{1,3}(\.\d{0,3}){1,3}$/.test(s);
+  const isMac = !isIp && hex.length >= (minHex||2) && /^[0-9a-f:.\- ]+$/.test(s);
+  if(!isMac && !isIp) return null;
+  return m => (isMac && String(m.mac||'').replace(/:/g, '').includes(hex)) || (isIp && !!m.ip && String(m.ip).startsWith(s));
+}
+// 다른 화면(네트워크 검색 결과)에서 장비 상세를 열 때 포트맵 검색창에 미리 넣을 값
+const PORTMAP_MAC_PRESET = {};
 
 // 사용자 요청("네트워크 등록 된 장비들 일정 기간을 지정해서 config 를
 // 자동으로 받을 수 있게 할수 있어?") -- 위 MAC_TABLE_CACHE와 같은
@@ -3893,7 +3915,7 @@ function renderNetworkSkeleton(){
         <div><h3>네트워크 장비</h3><span class="sub">Ping은 도달성만, SNMP는 CPU·메모리·트래픽·Uptime까지 실측합니다</span></div>
         ${statusFilterRow('net-filters', netFilter)}
         <div class="search-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="net-search" placeholder="장비명 / IP / 그룹 / 유형 검색"></div>
+          <input id="net-search" placeholder="장비명 / IP / 그룹 / 유형 / MAC 검색"></div>
       </div>
       <div class="subtabs net-group-tabs" id="net-group-tabs" role="tablist" aria-label="네트워크 장비 그룹"></div>
       <div class="net-group-msg" id="net-group-msg" aria-live="polite"></div>
@@ -3920,8 +3942,9 @@ function renderNetworkSkeleton(){
         <tbody id="net-tbody"></tbody>
       </table></div>
     </div>
+    <div id="net-mac-results"></div>
   `;
-  $('#net-search').addEventListener('input', renderNetwork);
+  $('#net-search').addEventListener('input', ()=>{ renderNetwork(); scheduleNetMacSearch(); });
   wireStatusFilter('net-filters', v=>netFilter=v, renderNetwork);
   wireSelectBar('net', renderNetwork);
   wireNetGroupTabs();
@@ -3947,8 +3970,9 @@ function renderNetwork(){
   const q = ($('#net-search')?.value||'').toLowerCase();
   renderNetGroupTabs();
   const edit = netCanEditGroup();
+  const macHitDevs = NET_MAC_SEARCH.q && NET_MAC_SEARCH.q === q.trim() ? new Set((NET_MAC_SEARCH.rows||[]).map(r=>r.device_id)) : null;
   const netRows = applySort(applyStatusFilter(NETS, netFilter)
-    .filter(n=> matchesEntitySearch(n, q) && netInGroupTab(n, netGroupFilter)), netSort);
+    .filter(n=> (matchesEntitySearch(n, q) || (macHitDevs && macHitDevs.has(n.id))) && netInGroupTab(n, netGroupFilter)), netSort);
   const colCount = 11 + (CURRENT_ROLE==='ADMIN' ? 1 : 0) + (edit ? 1 : 0);
   $('#net-tbody').innerHTML = netRows.map(n=>`
     <tr data-id="${n.id}" class="${n.id===selectedNetId?'sel-row':''}">
@@ -4152,6 +4176,59 @@ async function netCreateGroup(name){
   }catch(err){
     netGroupNote(err.message, false);
   }
+}
+/* 네트워크 화면 MAC/IP 검색 (2026-12-24, "맥주소가 검색 가능하게 만들어줘"): 검색창에 MAC 일부나 IP를
+   넣으면 등록된 모든 스위치의 MAC 표에서 찾아(/api/mac-search) 표 아래에 "어느 스위치 어느 포트"를 보여준다.
+   그 MAC이 보이는 스위치는 위 장비 표에도 남긴다. 접속 포트(MAC 적은 포트)가 먼저, 상위 연결 포트는 뒤에. */
+let NET_MAC_SEARCH = {q: '', rows: [], total: 0}, NET_MAC_TIMER = null, NET_MAC_GEN = 0;
+function scheduleNetMacSearch(){
+  clearTimeout(NET_MAC_TIMER);
+  const q = ($('#net-search')?.value||'').trim().toLowerCase();
+  if(!macQueryMatcher(q, 4)){
+    NET_MAC_GEN++;
+    if(NET_MAC_SEARCH.q){ NET_MAC_SEARCH = {q: '', rows: [], total: 0}; renderNetMacResults(); renderNetwork(); }
+    return;
+  }
+  NET_MAC_TIMER = setTimeout(async ()=>{
+    const gen = ++NET_MAC_GEN;
+    try{
+      const r = await apiFetch('/api/mac-search?q=' + encodeURIComponent(q));
+      const j = await r.json();
+      if(gen !== NET_MAC_GEN) return;
+      NET_MAC_SEARCH = r.ok ? {q, rows: j.rows||[], total: j.total||0} : {q, rows: [], total: 0, error: j.error || '검색 실패'};
+    }catch(err){
+      if(gen !== NET_MAC_GEN) return;
+      NET_MAC_SEARCH = {q, rows: [], total: 0, error: '검색 실패 -- 서버가 최신 버전인지 확인해주세요'};
+    }
+    renderNetMacResults();
+    renderNetwork();
+  }, 300);
+}
+function renderNetMacResults(){
+  const box = $('#net-mac-results'); if(!box) return;
+  const s = NET_MAC_SEARCH;
+  if(!s.q){ box.innerHTML = ''; return; }
+  const UPLINK_MIN = 6;
+  const body = s.error ? `<div class="empty-note">${escapeHtml(s.error)}</div>`
+    : !s.rows.length ? `<div class="empty-note">"${escapeHtml(s.q)}"와 맞는 MAC 주소가 없습니다. (MAC 표는 스위치마다 약 5분마다 새로 받습니다)</div>`
+    : `<div class="table-wrap"><table class="data reg-device-table">
+        <thead><tr><th>스위치</th><th>포트</th><th>VLAN</th><th>MAC 주소</th><th>IP</th><th>포트 종류</th></tr></thead>
+        <tbody>${s.rows.map((r, i)=>`<tr data-mac-row="${i}" style="cursor:pointer" title="눌러서 이 스위치 포트맵에서 보기">
+          <td class="name">${escapeHtml(r.device_name||r.device_id)}</td>
+          <td class="mono">${escapeHtml(r.if_name||r.if_index||'-')}</td>
+          <td class="mono">${r.vlan_id!=null ? escapeHtml(r.vlan_id) : '-'}</td>
+          <td class="mono">${escapeHtml(r.mac)}</td>
+          <td class="mono" style="color:var(--info)">${escapeHtml(r.ip||'')}</td>
+          <td style="font-size:13px;color:${r.port_mac_count>=UPLINK_MIN?'var(--text-faint)':'var(--good)'}">${r.port_mac_count>=UPLINK_MIN ? `상위 연결 포트 (MAC ${fmt0(r.port_mac_count)}개)` : '접속 포트 (기기가 꽂힌 곳)'}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+  box.innerHTML = `<div class="card" style="margin-top:14px"><div class="card-head"><div><h3>MAC 주소 검색 결과</h3><span class="sub">"${escapeHtml(s.q)}" · ${fmt0(s.total)}건${s.total > s.rows.length ? ` (앞 ${s.rows.length}건만 표시 -- 더 길게 입력하면 좁혀집니다)` : ''} · 접속 포트가 먼저 나옵니다</span></div></div>${body}</div>`;
+  $$('#net-mac-results tr[data-mac-row]').forEach(tr=> tr.addEventListener('click', ()=>{
+    const r = s.rows[+tr.dataset.macRow]; if(!r) return;
+    PORTMAP_MAC_PRESET[r.device_id] = r.mac;
+    if(r.if_index) portMapSel = {deviceId: r.device_id, idx: String(r.if_index)};
+    selectedNetId = r.device_id;
+    openDrawerFor(r.device_id);
+  }));
 }
 function netDragCleanup(){
   NET_DRAG_IDS = null;
@@ -9893,10 +9970,10 @@ function renderIfaceModal(){
   const macSearchState = captureInputState('iface-mac-search');
   const macQuery = ((macSearchState ? macSearchState.value : '') || '').trim().toLowerCase();
   const macEntriesFiltered = macQuery
-    ? macEntries.filter(m => (m.mac||'').toLowerCase().includes(macQuery) || (m.vlan_id!=null && String(m.vlan_id).includes(macQuery)))
+    ? macEntries.filter(m => (m.mac||'').toLowerCase().includes(macQuery) || (macQueryMatcher(macQuery) || (()=>false))(m) || (m.vlan_id!=null && String(m.vlan_id).includes(macQuery)))
     : macEntries;
   const macCard = macEntries.length ? `
-    <div class="card"><div class="card-head"><div><h3>학습된 MAC 주소</h3><span class="sub">BRIDGE-MIB/Q-BRIDGE-MIB 실측 · ${macEntries.length}개</span></div></div>
+    <div class="card"><div class="card-head"><div><h3>학습된 MAC 주소</h3><span class="sub">BRIDGE-MIB/Q-BRIDGE-MIB 실측 · ${macEntries.length}개${macEntries[0].viaLag ? ` · 묶음 포트 ${escapeHtml(macEntries[0].viaLag)} 전체 기준` : ''}</span></div></div>
       ${macEntries.length > 8 ? `<input type="text" id="iface-mac-search" placeholder="MAC 주소 또는 VLAN 검색" autocomplete="off" style="margin-top:8px;width:100%;box-sizing:border-box;padding:6px 10px;font-size:13px;border:1px solid var(--input-border);border-radius:7px;background:var(--surface);color:var(--text)">` : ''}
       <div data-scroll-key="iface-mac-list" style="max-height:160px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-top:6px">
         ${macEntriesFiltered.length ? macEntriesFiltered.map(m=>`<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:4px 2px">
@@ -10143,6 +10220,10 @@ function restoreInputState(id, state){
 function drawPingDevice(e, catLabel){
   destroyChart('drawer1'); destroyChart('drawer2'); destroyChart('drawer3'); destroyChart('drawer4');
   const scrollState = captureScrollPositions();
+  const pmEl = document.getElementById('portmap-mac-search');
+  const pmState = pmEl && pmEl.dataset.dev === String(e.id) ? captureInputState('portmap-mac-search') : null;
+  const pmQ = pmState ? pmState.value : (PORTMAP_MAC_PRESET[e.id] || '');
+  delete PORTMAP_MAC_PRESET[e.id];
   $('#drawerTitle').textContent = e.name;
   $('#drawerRole').textContent = `${catLabel} · ${e.ip||'-'}`;
   const isSnmp = e.mode==='snmp';
@@ -10213,6 +10294,16 @@ function drawPingDevice(e, catLabel){
     const usageMbpsShort = v => v>=10 ? String(Math.round(v)) : v>=0.1 ? v.toFixed(1) : v>0 ? '<.1' : '0';
     const canBulk = CURRENT_ROLE==='ADMIN' && e.category==='net';
     const multi = canBulk && portMapMulti;
+    // 포트맵 MAC/IP 검색 (2026-12-24, "맥주소가 검색 가능하게"): 맞는 MAC이 있는 포트를 강조하고
+    // 나머지는 흐리게, 아래에 결과 목록(누르면 그 포트 상세가 열림). 묶음 포트로 학습된 MAC이면
+    // 그 묶음에 속한 실제 포트들을 강조한다.
+    const pmMatch = macQueryMatcher(pmQ);
+    const macAll = Array.isArray(MAC_TABLE_CACHE[e.id]) ? MAC_TABLE_CACHE[e.id] : [];
+    const pmHits = pmMatch ? macAll.filter(pmMatch) : [];
+    const pmHitIdx = new Set();
+    const lagMembersOf = {};
+    ifaces.forEach(f=>{ if(f.lag) (lagMembersOf[f.lag] = lagMembersOf[f.lag] || []).push(f); });
+    pmHits.forEach(m=>{ const k = String(m.if_index); pmHitIdx.add(k); (lagMembersOf[k]||[]).forEach(f=>pmHitIdx.add(String(f.idx))); });
     const cell = (f, bottomRow) => {
       const selected = multi ? ifaceBulkSelection.has(f.idx) : (portMapSel && portMapSel.deviceId===e.id && portMapSel.idx===f.idx);
       const statusText = f.adminStatus==='down' ? '비활성화' : (f.status==='up' ? 'Up' : 'Down');
@@ -10229,7 +10320,9 @@ function drawPingDevice(e, catLabel){
       // 짧은 숫자 + 작은 "Mbps" 단위(사용자 "포트맵 포트에 Mbps도 보이질 않아"로
       // 단위도 칸 안에 표시 -- 7px, 칸 폭 약 28px / 높이 26px에 들어감).
       const showUsage = f.status==='up' && f.adminStatus!=='down';
-      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
+      const pmHit = pmMatch && pmHitIdx.has(String(f.idx));
+      const pmLook = !pmMatch ? '' : pmHit ? 'outline:3px solid var(--info);outline-offset:2px;box-shadow:0 0 12px rgba(14,165,233,.9);' : 'opacity:.28;';
+      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${pmLook}${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
         ${boltColor ? `<svg width="7" height="9" viewBox="0 0 8 10" style="position:absolute;top:2px;left:2px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="${boltColor}" stroke="rgba(0,0,0,.55)" stroke-width=".7"/></svg>` : ''}
         ${errNow(f) ? `<svg width="10" height="9" viewBox="0 0 10 9" style="position:absolute;bottom:1px;right:1px"><path d="M5 .6 9.5 8.4H.5z" fill="var(--warn)" stroke="rgba(0,0,0,.6)" stroke-width=".8" stroke-linejoin="round"/><path d="M5 3.3v2.4" stroke="#1a1a1a" stroke-width="1.2" stroke-linecap="round"/><circle cx="5" cy="7.1" r=".65" fill="#1a1a1a"/></svg>` : ''}
         ${multi && selected ? `<svg width="11" height="11" viewBox="0 0 12 12" style="position:absolute;top:1px;right:1px"><circle cx="6" cy="6" r="5.5" fill="var(--accent-2)" stroke="rgba(0,0,0,.45)" stroke-width=".8"/><path d="M3.3 6.2 5.2 8l3.5-4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}
@@ -10372,9 +10465,9 @@ function drawPingDevice(e, catLabel){
           <div class="kv" title="장비 부팅 이후 누적 에러 ${fmt0((f.inErrors||0)+(f.outErrors||0))} / 드랍 ${fmt0((f.inDiscards||0)+(f.outDiscards||0))}"><span>누적 에러/드랍</span><b style="color:var(--chrome-text-dim)">${compactN((f.inErrors||0)+(f.outErrors||0))} / ${compactN((f.inDiscards||0)+(f.outDiscards||0))}</b></div>
         </div>
         <div style="margin-top:10px;font-size:13px">
-          <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px">학습된 MAC 주소 ${Array.isArray(macState) ? `· ${macs.length}개` : ''}</div>
+          <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px">학습된 MAC 주소 ${Array.isArray(macState) ? `· ${macs.length}개` : ''}${macs.length && macs[0].viaLag ? ` <span style="font-weight:500;color:var(--chrome-text-faint)">· 이 포트가 속한 묶음 포트 <b class="mono" style="color:var(--chrome-text-dim)">${escapeHtml(macs[0].viaLag)}</b> 전체에서 학습된 MAC</span>` : ''}</div>
           ${!Array.isArray(macState) ? `<span style="color:var(--chrome-text-faint)">${macState==='loading' ? 'MAC 테이블 불러오는 중...' : '이 장비에서 MAC 테이블을 가져오지 못했습니다'}</span>`
-            : !macs.length ? '<span style="color:var(--chrome-text-faint)">이 포트에서 학습된 MAC 주소가 없습니다</span>'
+            : !macs.length ? `<span style="color:var(--chrome-text-faint)">이 포트에서 학습된 MAC 주소가 없습니다${f.lagName ? ` (묶음 포트 ${escapeHtml(f.lagName)} 소속)` : ''}</span>`
             : `<div data-scroll-key="portmap-mac-${escapeHtml(e.id)}-${escapeHtml(f.idx)}" style="max-height:132px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:2px 14px">
                 ${macs.map(m=>`<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08)"><span class="mono">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:var(--info)">${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`).join('')}
               </div>`}
@@ -10385,6 +10478,21 @@ function drawPingDevice(e, catLabel){
     return `<div class="card" style="min-width:0">
       <div class="card-head"><h3>포트맵</h3><span class="sub">${multi ? '다중 선택 중 · 포트를 눌러 여러 개 고른 뒤 위 버튼으로 한 번에 처리' : '포트를 누르면 사용량·학습된 MAC·활성화/비활성화가 아래에 열립니다'} · ${physIfaces.filter(f=>f.status==='up').length}/${physIfaces.length} Up${poeSub}${(()=>{ const n = physIfaces.filter(errNow).length; return n ? ` · <b style="color:var(--warn)">⚠ 에러 증가 ${n}포트</b>` : ''; })()}</span></div>
       ${multiToolbar}
+      ${e.category==='net' ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px">
+        <input type="text" id="portmap-mac-search" data-dev="${escapeHtml(e.id)}" value="${escapeHtml(pmQ)}" placeholder="MAC 주소 또는 IP로 포트 찾기 (예: 3c:52, 3c52.a1, 192.168.21.)" autocomplete="off" style="flex:1;min-width:220px;max-width:420px;padding:6px 10px;font-size:13px;border:1px solid var(--input-border);border-radius:7px;background:var(--surface);color:var(--text)">
+        ${pmQ.trim() ? (pmMatch ? `<span style="font-size:13px;color:${pmHits.length?'var(--info)':'var(--text-faint)'};font-weight:600">${pmHits.length ? `MAC ${pmHits.length}개 · 포트 ${[...pmHitIdx].filter(k=>physIfaces.some(f=>String(f.idx)===k)).length}개` : '맞는 MAC이 없습니다'}</span>` : '<span style="font-size:13px;color:var(--text-faint)">MAC(16진수 2자 이상) 또는 IP를 입력하세요</span>') : ''}
+      </div>
+      ${pmHits.length ? `<div data-scroll-key="portmap-mac-hits-${escapeHtml(e.id)}" style="max-height:150px;overflow-y:auto;margin:0 0 10px;border:1px solid var(--border);border-radius:8px;font-size:13px">
+        ${pmHits.slice(0, 200).map(m=>{
+          const k = String(m.if_index);
+          const own = ifaces.find(f=>String(f.idx)===k);
+          const members = (lagMembersOf[k]||[]).filter(f=>physIfaces.includes(f));
+          const jump = physIfaces.find(f=>String(f.idx)===k) || members[0] || own;
+          const portTxt = members.length ? `${m.if_name||k} (${members.map(f=>f.name).join(', ')})` : (m.if_name || (own && own.name) || k || '-');
+          return `<div class="pm-hit-row" ${jump ? `data-pm-jump="${escapeHtml(jump.idx)}"` : ''} style="display:grid;grid-template-columns:150px 110px 70px 1fr;gap:8px;padding:5px 10px;border-bottom:1px solid var(--border);${jump?'cursor:pointer':''}" title="${jump ? '눌러서 이 포트 상세 보기' : ''}">
+            <span class="mono">${escapeHtml(m.mac)}</span><span class="mono" style="color:var(--info)">${escapeHtml(m.ip||'')}</span><span style="color:var(--text-dim)">${m.vlan_id!=null ? 'VLAN '+escapeHtml(m.vlan_id) : ''}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(portTxt)}</span></div>`;
+        }).join('')}
+      </div>` : ''}` : ''}
       <div style="background:var(--bg);border-radius:10px;padding:12px 14px;overflow-x:auto">
         <div style="display:flex;${stacked ? 'flex-direction:column;gap:12px' : 'justify-content:space-between;align-items:flex-end;gap:12px 22px'};min-width:min-content">${blocks.map(blockHtml).join('')}</div>
       </div>
@@ -10573,7 +10681,17 @@ function drawPingDevice(e, catLabel){
       if(openDrawerId===e.id) redrawIfaceSection(findEntity(e.id) || e, catLabel);
     }
   }
+  const pmInput = document.getElementById('portmap-mac-search');
+  if(pmInput){
+    // 입력하자마자 강조가 바뀌게 바로 다시 그린다(1초 폴링을 기다리지 않음)
+    pmInput.addEventListener('input', ()=> redrawIfaceSection(findEntity(e.id) || e, catLabel));
+    $$('.pm-hit-row[data-pm-jump]', $('#drawerBody')).forEach(row=> row.addEventListener('click', ()=>{
+      portMapSel = {deviceId: e.id, idx: row.dataset.pmJump};
+      redrawIfaceSection(findEntity(e.id) || e, catLabel);
+    }));
+  }
   restoreScrollPositions(scrollState);
+  restoreInputState('portmap-mac-search', pmState);
   if(hasTraffic){
     charts.drawer2 = lineChart($('#drawerChart2'), Array(24).fill(''), [{label:'트래픽(Mbps)', data:e.hist.traffic, color:'#ff3ec9', fill:true}], {showX:false});
   }
