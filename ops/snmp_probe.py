@@ -193,6 +193,8 @@ async def probe(dev):
                 src = await sc._cisco_vlan_sources(eng, dev['ip'], auth, port, 2.0, descr_map)
                 for label, key in (('Q-BRIDGE 정적 VLAN', 'qbridge'), ('포트 access VLAN', 'access'), ('VLAN 인터페이스(SVI)', 'svi')):
                     out.append(f'    {label} {len(src[key])}개: {sorted(src[key])[:40]}')
+                out.append(f"    VLAN 표 읽기 비교: 한꺼번에(GETBULK) {src['vtpBulkRows']}줄 / 한 줄씩(GETNEXT) {src['vtpNextRows']}줄"
+                           + (" -> 한꺼번에 읽으면 줄을 건너뜀: 이 장비의 MAC 표는 한 줄씩 읽습니다" if src['bulkSkips'] else " -> 같음(정상)"))
                 merged = await sc._cisco_vlan_ids(eng, dev['ip'], auth, port, 2.0, descr_map) or []
                 out.append(f'    수집기가 묻는 VLAN(합친 결과) {len(merged)}개: {merged[:60]}')
                 ids = merged or ids
@@ -201,17 +203,25 @@ async def probe(dev):
             # VLAN마다 "<커뮤니티>@<VLAN>"으로 물었을 때 응답(읽기만) -- 특정 VLAN만 무응답인지 확인
             if isinstance(auth, sc.CommunityData):
                 parts = []
+                compared = 0
                 for vid in [v for v in ids if v != 1 and v not in sc.CISCO_RESERVED_VLANS][:24]:
                     ctx = sc.CommunityData(f'{auth.communityName}@{vid}', mpModel=auth.message_processing_model)
                     t2 = time.time()
                     try:
                         bp, ok = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_BASE_PORT_IFINDEX, timeout=2.0, return_status=True)
                         fp = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_PORT, timeout=2.0) if bp else {}
+                        nxt = ''
+                        if fp and compared < 3:   # MAC이 있는 VLAN 3개까지 한 줄씩으로도 읽어 줄 수 비교
+                            compared += 1
+                            fpn = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_PORT, timeout=2.0,
+                                                      max_rows=sc.GETNEXT_MAX_ROWS, bulk=False)
+                            nxt = f'(한 줄씩 {len(fpn)})'
+                            fp = dict(fpn, **fp)
                         bridge_ifs.update(str(v) for v in bp.values())
                         if fp:
                             for v in (await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_STATUS, timeout=2.0)).values():
                                 status_cnt[str(v)] = status_cnt.get(str(v), 0) + 1
-                        parts.append(f"{vid}:포트{len(bp)}/MAC{len(fp)}{'' if ok else '(무응답)'} {time.time() - t2:.1f}s")
+                        parts.append(f"{vid}:포트{len(bp)}/MAC{len(fp)}{nxt}{'' if ok else '(무응답)'} {time.time() - t2:.1f}s")
                     except Exception as e:
                         parts.append(f'{vid}:오류 {type(e).__name__}')
                 out.append('    VLAN별 응답(@VLAN, 포트/MAC 행): ' + ', '.join(parts))

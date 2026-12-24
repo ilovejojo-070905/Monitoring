@@ -26,7 +26,7 @@ from collector import lldp
 try:
     from pysnmp.hlapi.v3arch.asyncio import (
         SnmpEngine, CommunityData, UsmUserData, UdpTransportTarget, ContextData,
-        ObjectType, ObjectIdentity, get_cmd, bulk_walk_cmd,
+        ObjectType, ObjectIdentity, get_cmd, bulk_walk_cmd, walk_cmd,
         usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
         usmDESPrivProtocol, usmAesCfb128Protocol, usmNoAuthProtocol, usmNoPrivProtocol,
         usmHMAC128SHA224AuthProtocol, usmHMAC192SHA256AuthProtocol, usmHMAC256SHA384AuthProtocol,
@@ -368,7 +368,8 @@ async def _snmp_get(engine, ip, auth_data, port, oids, timeout=1.5, retries=1):
     return values, None
 
 
-async def _snmp_walk(engine, ip, auth_data, port, base_oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+async def _snmp_walk(engine, ip, auth_data, port, base_oid, timeout=1.5, max_rows=256, retries=1, return_status=False,
+                     bulk=True):
     # 위 _snmp_get과 같은 이유로 기본값 retries=0 -> 1.
     #
     # return_status(2026-10-16, "오래된 링크와 수집 실패를 실제 단절과
@@ -382,13 +383,21 @@ async def _snmp_walk(engine, ip, auth_data, port, base_oid, timeout=1.5, max_row
     # 항목이 실제로 0개임을 확인함"이라, lldp.py가 이걸로 "장비가 LLDP
     # 이웃이 하나도 없다고 확인 응답함"과 "이번 폴링이 그냥 실패함"을
     # 구분해서 전자일 때만 끊어진 링크를 지운다(replace_lldp_links).
+    #
+    # bulk=False(2026-12-24, 현장 Nexus 9504): GETBULK(한 번에 20줄) 대신 GETNEXT로 한 줄씩. 그 장비는
+    # GETBULK로 VLAN 표를 읽으면 정확히 한 줄 건너 하나씩만 돌려줬다(14개 중 7개). 한 줄씩 읽기는
+    # 요청 수가 많아지므로 건너뛰기가 확인된 장비에서만 쓴다(_cisco_vlan_sources 참고). 이 모드에선
+    # max_rows가 줄 수 그대로다(GETBULK는 응답 1번 = 최대 20줄).
     target = await UdpTransportTarget.create((ip, int(port)), timeout=timeout, retries=retries)
     out = {}
     count = 0
     confirmed = True
-    async for (errorIndication, errorStatus, errorIndex, varBinds) in bulk_walk_cmd(
-            engine, auth_data, target, ContextData(),
-            0, 20, ObjectType(ObjectIdentity(base_oid)), lexicographicMode=False):
+    walker = (bulk_walk_cmd(engine, auth_data, target, ContextData(),
+                            0, 20, ObjectType(ObjectIdentity(base_oid)), lexicographicMode=False)
+              if bulk else
+              walk_cmd(engine, auth_data, target, ContextData(),
+                       ObjectType(ObjectIdentity(base_oid)), lexicographicMode=False))
+    async for (errorIndication, errorStatus, errorIndex, varBinds) in walker:
         if errorIndication or errorStatus:
             confirmed = False
             break
@@ -1211,7 +1220,13 @@ async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout
     fdb_port = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
     fdb_status = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
     # Cisco: 기본 커뮤니티로는 VLAN 1의 MAC만 보인다 -> VLAN 목록이 있으면 VLAN마다 따로 묻는다.
-    cisco_vlans = await _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr)
+    cisco_vlans = await _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr, vlan_state)
+    if cisco_vlans is not None and (vlan_state or {}).get('bulkSkips'):
+        # GETBULK에서 줄을 건너뛰는 장비 -- 위에서 한꺼번에 읽은 기본 표도 한 줄씩 다시(빠진 줄 채우기)
+        nx = dict(timeout=timeout, max_rows=GETNEXT_MAX_ROWS, bulk=False)
+        base_port_ifindex = dict(await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_BASE_PORT_IFINDEX, **nx), **base_port_ifindex)
+        fdb_port = dict(await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_PORT, **nx), **(fdb_port or {}))
+        fdb_status = dict(await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_STATUS, **nx), **(fdb_status or {}))
     if cisco_vlans is not None:
         return await _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout,
                                              cisco_vlans, fdb_port, fdb_status, base_port_ifindex, vlan_state)
@@ -1259,6 +1274,10 @@ CISCO_VLAN_CONTEXT_BUDGET_SEC = 15
 # 똑같이 빠졌다. 이제 다음 주기엔 멈춘 곳부터 이어서 묻고(돌아가며), 이번에 못 간 VLAN은 직전에
 # 받아 둔 결과를 이 시간까지 그대로 쓴다(그 VLAN의 MAC이 화면에서 사라지지 않게).
 CISCO_VLAN_CARRY_MAX_SEC = 1800
+# 한 줄씩 읽기(GETNEXT) 안전장치: 한 VLAN을 읽는 동안 요청 하나의 평균 응답이 이보다 느리면 장비가
+# 바쁜 것으로 보고 이번 주기는 거기서 멈춘다(다음 주기에 그 다음 VLAN부터). 한 줄씩 읽을 때 표 하나의 줄 상한.
+CISCO_SLOW_REQ_SEC = 0.25
+GETNEXT_MAX_ROWS = 4000
 # 2026-12-24 보강("Nexus 포트를 눌러도 MAC이 안 보이는 게 있다"): 예전엔 VLAN 하나가 무응답이면
 # 장비가 "@VLAN"을 아예 안 받는다고 보고 나머지 VLAN을 전부 건너뛰었다. 현장 Nexus는 VLAN
 # [2,4,6,8,10,101,200] 중 101/200이 결과에 없었다 -- SVI만 있는 VLAN 등 특정 VLAN만 응답하지
@@ -1284,10 +1303,22 @@ def _vlan_ok(v):
 async def _cisco_vlan_sources(engine, ip, auth_data, port, timeout, if_descr=None):
     """VLAN 목록을 출처별로: {'vtp': set|None, 'qbridge': set, 'access': set, 'svi': set}.
     vtp가 None이면 Cisco VTP 표가 없는 장비(Cisco 아님)."""
-    out = {'vtp': None, 'qbridge': set(), 'access': set(), 'svi': set()}
+    out = {'vtp': None, 'qbridge': set(), 'access': set(), 'svi': set(),
+           'vtpBulkRows': 0, 'vtpNextRows': 0, 'bulkSkips': False}
     raw = await _snmp_walk(engine, ip, auth_data, port, OID_CISCO_VTP_VLAN_STATE, timeout=timeout)
     if not raw:
         return out
+    # 같은 표를 한 줄씩(GETNEXT)으로도 읽어 비교 -- 작은 표(VLAN 수만큼)라 부담 없음. 한 줄씩 읽어야만
+    # 보이는 줄이 있으면 이 장비는 GETBULK에서 줄을 건너뛰는 것 -> 이 장비의 MAC 표도 한 줄씩 읽는다.
+    raw_next = {}
+    try:
+        raw_next = await _snmp_walk(engine, ip, auth_data, port, OID_CISCO_VTP_VLAN_STATE, timeout=timeout,
+                                    max_rows=GETNEXT_MAX_ROWS, bulk=False)
+    except Exception:
+        raw_next = {}
+    out['vtpBulkRows'], out['vtpNextRows'] = len(raw), len(raw_next)
+    out['bulkSkips'] = any(k not in raw for k in raw_next)
+    raw = dict(raw_next, **raw)
     out['vtp'] = set()
     for suffix, st in raw.items():
         last = suffix.split('.')[-1]
@@ -1308,7 +1339,7 @@ async def _cisco_vlan_sources(engine, ip, auth_data, port, timeout, if_descr=Non
     return out
 
 
-async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr=None):
+async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr=None, state=None):
     """Cisco VLAN 목록(1/1002~1005 제외) -- 위 출처를 모두 합친 것. Cisco가 아니거나(VTP 표 응답 없음)
     v3면 None -- 호출부는 None이면 예전 방식 그대로 동작한다."""
     if not isinstance(auth_data, CommunityData):
@@ -1316,6 +1347,8 @@ async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr=None):
     src = await _cisco_vlan_sources(engine, ip, auth_data, port, timeout, if_descr)
     if src['vtp'] is None:
         return None
+    if state is not None:
+        state['bulkSkips'] = src['bulkSkips']
     ids = src['vtp'] | src['qbridge'] | src['access'] | src['svi']
     return sorted(v for v in ids if _vlan_ok(v))
 
@@ -1358,6 +1391,9 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
     visited = set()
     stopped = None      # 시간 상한으로 멈춘 위치(order 안 순번)
     unsupported = False
+    one_by_one = bool(state.get('bulkSkips'))
+    kw = dict(max_rows=GETNEXT_MAX_ROWS, bulk=False) if one_by_one else {}
+    per_req = 1 if one_by_one else 20   # 요청 1번에 받는 줄 수(느림 판단용)
     started = time.monotonic()
     fails = 0
     for i, vid in enumerate(order):
@@ -1365,8 +1401,9 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
             stopped = i   # 시간 상한 -- 남은 VLAN은 다음 주기에 여기서부터(기본 수집이 밀리지 않게)
             break
         ctx = CommunityData(f'{community}@{vid}', mpModel=mp_model)
+        t_vlan = time.monotonic()
         bp, ok = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_BASE_PORT_IFINDEX,
-                                  timeout=timeout, return_status=True)
+                                  timeout=timeout, return_status=True, **kw)
         if not bp:
             if not ok:
                 fails += 1
@@ -1378,13 +1415,14 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
             last[vid] = (now, [])   # 이 VLAN에 속한 포트 없음(확인됨)
             continue
         fails = 0
-        fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
+        fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout, **kw)
         if len(default_ports) > 1 and dict(bp) == default_ports and fp == (fdb_port or {}):
             unsupported = True
             break  # "@VLAN"을 무시하고 기본과 똑같은 표를 줌 = VLAN 컨텍스트 미적용 장비
         vid_entries = []
+        fs = {}
         if fp:
-            fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
+            fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout, **kw)
             vid_entries = _fdb_entries(fp, fs, bp, if_descr, vid)
         visited.add(vid)
         last[vid] = (now, vid_entries)
@@ -1392,6 +1430,12 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
             if e['mac'] not in seen:
                 seen.add(e['mac'])
                 entries.append(e)
+        # 장비가 바빠 응답이 느려지면(요청당 평균이 상한 초과) 이번 주기는 여기서 멈춘다
+        reqs = sum(-(-len(t) // per_req) + 1 for t in (bp, fp, fs))
+        if (time.monotonic() - t_vlan) / max(1, reqs) > CISCO_SLOW_REQ_SEC:
+            stopped = i + 1
+            state['slowStops'] = (state.get('slowStops') or 0) + 1
+            break
     if unsupported:
         state['next'] = 0
         state['last'] = {}

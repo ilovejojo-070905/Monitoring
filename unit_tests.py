@@ -182,7 +182,7 @@ def test_collect_mac_cisco_per_vlan():
         'pub@30': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {}},
     }
 
-    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(auth_data.communityName)
         r = per_comm.get(auth_data.communityName, {}).get(oid, {})
         return (r, True) if return_status else r
@@ -205,7 +205,7 @@ def test_collect_mac_cisco_per_vlan():
     # "@VLAN"을 안 받는 장비(무응답)면 첫 VLAN에서 멈추고 기본 결과만 돌려준다.
     asked.clear()
 
-    async def silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(auth_data.communityName)
         if '@' in auth_data.communityName:
             return ({}, False) if return_status else {}
@@ -222,7 +222,7 @@ def test_collect_mac_cisco_per_vlan():
     # 2026-12-24: VLAN 하나만 무응답(현장 Nexus의 101/200처럼)이면 다음 VLAN은 계속 묻는다.
     asked.clear()
 
-    async def one_silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def one_silent_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(auth_data.communityName)
         if auth_data.communityName == 'pub@20':
             return ({}, False) if return_status else {}
@@ -244,7 +244,7 @@ def test_collect_mac_cisco_per_vlan():
     # (그대로 두면 큰 MAC 표를 VLAN 수만큼 반복해서 받게 됨).
     asked.clear()
 
-    async def same_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def same_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(auth_data.communityName)
         r = per_comm['pub'].get(oid, {}) if oid != sc.OID_CISCO_VTP_VLAN_STATE or '@' not in auth_data.communityName else {}
         return (r, True) if return_status else r
@@ -268,7 +268,7 @@ def test_collect_mac_cisco_per_vlan():
                   sc.OID_DOT1D_TP_FDB_STATUS: {'0.1.2.3.4.9': '3'}},
     }
 
-    async def extra_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def extra_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(auth_data.communityName)
         r = extra.get(auth_data.communityName, {}).get(oid, {})
         return (r, True) if return_status else r
@@ -290,13 +290,14 @@ def test_collect_mac_cisco_per_vlan():
         many[f'pub@{v}'] = {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'1': 10001},
                             sc.OID_DOT1D_TP_FDB_PORT: {f'0.9.9.9.9.{v}': 1}, sc.OID_DOT1D_TP_FDB_STATUS: {f'0.9.9.9.9.{v}': '3'}}
 
-    async def slow_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def slow_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         if '@' in auth_data.communityName and oid == sc.OID_DOT1D_BASE_PORT_IFINDEX:
             clock[0] += 8.0   # VLAN 하나에 8초 -> 15초 상한이면 한 주기에 2개
         r = many.get(auth_data.communityName, {}).get(oid, {})
         return (r, True) if return_status else r
-    real_time = sc.time
+    real_time, real_slow = sc.time, sc.CISCO_SLOW_REQ_SEC
     sc.time = _types.SimpleNamespace(monotonic=lambda: clock[0], time=real_time.time, thread_time=real_time.thread_time)
+    sc.CISCO_SLOW_REQ_SEC = 100   # 여기선 시간 상한만 본다(느림 판단은 A20)
     sc._snmp_walk = slow_walk
     st = {}
     try:
@@ -305,11 +306,67 @@ def test_collect_mac_cisco_per_vlan():
         first = run()
         nxt = st.get('next')
         second = run()
+        sc.CISCO_SLOW_REQ_SEC = real_slow   # A20: 요청당 응답이 느리면 VLAN 하나만 읽고 멈춘다
+        clock[0] = 0.0
+        st2 = {}
+        slow_first = {e['vlanId'] for e in asyncio.run(sc._collect_mac_vlan_table(
+            None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0, vlan_state=st2)) if e['vlanId'] != 1}
     finally:
         sc._snmp_walk = orig
         sc.time = real_time
+        sc.CISCO_SLOW_REQ_SEC = real_slow
     check('A18 Cisco: 시간 상한에 걸리면 다음 주기는 멈춘 VLAN부터 묻고, 못 간 VLAN은 직전 결과로 채운다',
           first == {10, 20} and nxt == 2 and second == {10, 20, 30, 40}, (first, nxt, second))
+    check('A20 Cisco: 장비 응답이 느려지면(요청당 평균 상한 초과) 그 주기는 바로 멈추고 다음 주기는 그다음 VLAN부터',
+          slow_first == {10} and st2.get('next') == 1 and st2.get('slowStops') == 1, (slow_first, st2.get('next'), st2.get('slowStops')))
+
+    # A19: GETBULK(한꺼번에)로 읽으면 한 줄 건너 하나씩만 주는 장비(현장 Nexus 9504) -- VLAN 표를 한 줄씩으로도
+    # 읽어 비교해서 건너뛰기를 알아채고, 그 장비의 MAC 표는 한 줄씩 읽어 빠짐없이 모은다.
+    full = {
+        'pub': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'1': 10001, '2': 10002, '3': 10003},
+                sc.OID_CISCO_VTP_VLAN_STATE: {f'1.{v}': 1 for v in (1, 2, 3, 4, 5, 6)}},
+    }
+    for v in (2, 3, 4, 5, 6):
+        macs = {f'0.8.8.8.{v}.{n}': 1 + n % 3 for n in range(6)}
+        full[f'pub@{v}'] = {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'1': 10001, '2': 10002, '3': 10003},
+                            sc.OID_DOT1D_TP_FDB_PORT: macs, sc.OID_DOT1D_TP_FDB_STATUS: {k: '3' for k in macs}}
+    modes = []
+
+    async def skip_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, bulk=True, **_kw):
+        modes.append((auth_data.communityName, oid, bulk))
+        r = full.get(auth_data.communityName, {}).get(oid, {})
+        if bulk:   # 한 줄 건너 하나씩
+            r = {k: r[k] for i, k in enumerate(sorted(r, key=lambda s: [int(x) for x in s.split('.')])) if i % 2 == 1}
+        return (r, True) if return_status else r
+    sc._snmp_walk = skip_walk
+    st3 = {}
+    try:
+        got = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr,
+                                                     timeout=1.0, vlan_state=st3))
+        modes_skip = list(modes)
+        modes.clear()
+        full_ok = {k: v for k, v in full.items()}
+        # 건너뛰지 않는 정상 장비는 한 줄씩 읽기를 쓰지 않는다(VLAN 표 비교 한 번만)
+        async def normal_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, bulk=True, **_kw):
+            modes.append((auth_data.communityName, oid, bulk))
+            r = full_ok.get(auth_data.communityName, {}).get(oid, {})
+            return (r, True) if return_status else r
+        sc._snmp_walk = normal_walk
+        st4 = {}
+        asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr,
+                                               timeout=1.0, vlan_state=st4))
+    finally:
+        sc._snmp_walk = orig
+    per_vlan = {}
+    for e in got:
+        per_vlan[e['vlanId']] = per_vlan.get(e['vlanId'], 0) + 1
+    nonbulk_ctx = {c for c, o, b in modes_skip if not b and '@' in c}
+    check('A19 Cisco: GETBULK에서 줄을 건너뛰는 장비를 알아채고 VLAN·MAC 표를 한 줄씩 읽어 빠짐없이 모은다',
+          st3.get('bulkSkips') is True and per_vlan == {2: 6, 3: 6, 4: 6, 5: 6, 6: 6}
+          and nonbulk_ctx == {'pub@2', 'pub@3', 'pub@4', 'pub@5', 'pub@6'}, (st3.get('bulkSkips'), per_vlan, sorted(nonbulk_ctx)))
+    nonbulk_normal = [(c, o) for c, o, b in modes if not b]
+    check('A19b 정상 장비는 VLAN 표 비교 한 번 말고는 한 줄씩 읽기를 쓰지 않는다',
+          st4.get('bulkSkips') is False and nonbulk_normal == [('pub', sc.OID_CISCO_VTP_VLAN_STATE)], nonbulk_normal)
 
 
 def test_lag_members():
@@ -319,7 +376,7 @@ def test_lag_members():
                 '100': 'port-channel10', '200': 'Vlan20', '300': 'Ethernet1/3.10'}
     tables = {}
 
-    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         r = tables.get(oid, {})
         return (r, True) if return_status else r
     orig = sc._snmp_walk
@@ -547,7 +604,7 @@ def test_snmp_cpu_budget_and_if_cache():
 
     asked = []
 
-    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+    async def fake_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False, **_kw):
         asked.append(oid)
         return {sc.OID_IF_DESCR: {'1': 'Gi1'}, sc.OID_IF_IN_OCTETS: {'1': 5}, sc.OID_IF_OUT_OCTETS: {'1': 6}}.get(oid, {})
 
