@@ -2332,6 +2332,70 @@ def api_bulk_delete_devices():
     return jsonify({'ok': True, 'deletedCount': len(deleted), 'deletedIds': deleted, 'skippedIds': skipped})
 
 
+@app.post('/api/devices/bulk-group')
+@require_role('OPERATOR')
+def api_bulk_set_device_group():
+    """네트워크 화면의 그룹 탭에 장비를 끌어 놓거나 "그룹 지정" 버튼으로 여러 장비의 그룹을 한 번에 바꾼다
+    (2026-12-24 요청: "30개 네트워크 장비를 하위그룹으로 나누고 싶다"). 장비 수정(api_update_device)에서 그룹만
+    바꾸는 것과 같은 권한(OPERATOR)·같은 이름 규칙. 그룹 이름이 비어 있으면 그룹을 뺀다(미지정).
+    담당 장비가 정해진 운영자는 require_role()이 이미 막는다(장비 하나를 가리키는 주소가 아니므로).
+    일괄 삭제와 같은 이유로 DB 쓰기와 감사 기록을 한 트랜잭션에 모은다(장비마다 따로 쓰면 수집 기록과 잠금 경쟁)."""
+    body = request.get_json(silent=True) or {}
+    ids = body.get('ids')
+    group = body.get('group')
+    if not isinstance(ids, list) or not ids or len(ids) > 2000 or not all(isinstance(x, str) for x in ids):
+        return jsonify({'error': 'ids 배열이 필요합니다'}), 400
+    if group is not None and not isinstance(group, str):
+        return jsonify({'error': '그룹 이름 형식이 올바르지 않습니다'}), 400
+    group = (group or '').strip()
+    if group and (len(group) > 60 or not validation.is_safe_name(group)):
+        return jsonify({'error': '그룹 이름에 사용할 수 없는 문자가 포함되어 있습니다 (60자 이하)'}), 400
+    from applog import security_logger
+    username = _current_username()
+    source_ip = request.remote_addr
+    elevation = getattr(g, 'elevation', None)
+    suffix = f" [임시 {elevation['to_role']} 권한]" if elevation else ''
+    now_ms = int(time.time() * 1000)
+    moved, unchanged, skipped, logs = [], [], [], []
+    conn = storage.get_db()
+    try:
+        for device_id in dict.fromkeys(ids):
+            row = conn.execute('SELECT fields FROM devices WHERE id=?', (device_id,)).fetchone()
+            if device_id == LOCAL_ID or not row:
+                skipped.append(device_id)
+                continue
+            fields = json.loads(row['fields'] or '{}')
+            old = (fields.get('group') or '').strip()
+            if old == group:
+                unchanged.append(device_id)
+                continue
+            if group:
+                fields['group'] = group
+            else:
+                fields.pop('group', None)
+            conn.execute('UPDATE devices SET fields=? WHERE id=?', (json.dumps(fields), device_id))
+            details = _diff_str({'group': old or None}, {'group': group or None}, {'group'}) + suffix
+            audit_chain.append(conn, username, 'UPDATE_DEVICE', device_id, now_ms, source_ip, details)
+            logs.append(('UPDATE_DEVICE', device_id, details))
+            moved.append(device_id)
+        if moved:
+            summary = f"{len(moved)}대 -> {group or '그룹 없음'}" + suffix
+            audit_chain.append(conn, username, 'BULK_SET_DEVICE_GROUP', None, now_ms, source_ip, summary)
+            logs.append(('BULK_SET_DEVICE_GROUP', None, summary))
+        conn.commit()
+    finally:
+        conn.close()
+    # 그룹 임계치가 다를 수 있으니 옮긴 장비는 지속시간 판정을 새로 시작한다(장비 임계치를 바꿀 때와 같은 이유)
+    for device_id in moved:
+        thresholds.clear_sustain_state(device_id)
+    for action, target, details in logs:
+        security_logger.info('user=%s action=%s target=%s ip=%s details=%s',
+                              safe_log_value(username), safe_log_value(action), safe_log_value(target),
+                              safe_log_value(source_ip), safe_log_value(details))
+    return jsonify({'ok': True, 'movedCount': len(moved), 'movedIds': moved,
+                    'unchangedIds': unchanged, 'skippedIds': skipped, 'group': group})
+
+
 # ------------------------------------------------------------- 2-1 groups --
 @app.get('/api/groups')
 @require_role('VIEWER')

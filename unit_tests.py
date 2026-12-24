@@ -5683,6 +5683,56 @@ def _ac_devices():
     storage.create_device_group('본사', None)
 
 
+def test_bulk_device_group():
+    """네트워크 화면 그룹 탭: 끌어 놓기 / "그룹 지정"이 부르는 /api/devices/bulk-group (2026-12-24)"""
+    undo = _ac_env()
+    try:
+        _ac_devices()
+        for u, r in (('ng_op', 'OPERATOR'), ('ng_view', 'VIEWER'), ('ng_scoped', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        uid = {u['username']: u['id'] for u in storage.list_users()}
+        storage.set_device_scope(uid['ng_scoped'], json.dumps({'groups': ['본사'], 'devices': []}))
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        op, view, scoped = (_zt_client(u, r, '10.4.0.1') for u, r in (('ng_op', 'OPERATOR'), ('ng_view', 'VIEWER'), ('ng_scoped', 'OPERATOR')))
+        grp = lambda d: (storage.load_device(d)['fields'] or {}).get('group')
+        move = lambda c, ids, g: c.post('/api/devices/bulk-group', json={'ids': ids, 'group': g}, headers=hdr)
+        check('NG1 조회 전용 계정은 그룹을 바꿀 수 없다', move(view, ['d1'], '코어').status_code == 403 and grp('d1') == '본사')
+        check('NG2 담당 장비가 정해진 운영자도 막힌다', move(scoped, ['d1'], '코어').status_code == 403 and grp('d1') == '본사')
+        r = move(op, ['d1', 'd3'], ' 코어 ')
+        j = r.get_json()
+        check('NG3 여러 대를 한 번에 옮긴다(앞뒤 공백 제거)', r.status_code == 200 and j['movedCount'] == 2
+              and grp('d1') == '코어' and grp('d3') == '코어' and grp('d2') == '지점', j)
+        j = move(op, ['d1', 'd2', 'nope', storage.LOCAL_ID], '코어').get_json()
+        check('NG4 이미 그 그룹인 장비·없는 장비·서버 자신은 건너뛴다', j['movedIds'] == ['d2'] and j['unchangedIds'] == ['d1']
+              and set(j['skippedIds']) == {'nope', storage.LOCAL_ID}, j)
+        r = move(op, ['d2'], '')
+        check('NG5 빈 이름이면 그룹을 뺀다(미지정)', r.status_code == 200 and 'group' not in storage.load_device('d2')['fields'], r.get_json())
+        bad = [move(op, ['d1'], 'a&b').status_code, move(op, ['d1'], 'x' * 61).status_code,
+               op.post('/api/devices/bulk-group', json={'ids': 'd1', 'group': 'g'}, headers=hdr).status_code,
+               op.post('/api/devices/bulk-group', json={'ids': [], 'group': 'g'}, headers=hdr).status_code,
+               move(op, ['d1'], 5).status_code]
+        check('NG6 잘못된 이름·형식은 거부하고 아무것도 바꾸지 않는다', bad == [400] * 5 and grp('d1') == '코어', bad)
+        conn = storage.get_db()
+        rows = [dict(x) for x in conn.execute("SELECT action,target,details FROM audit_log WHERE username='ng_op' ORDER BY id")]
+        conn.close()
+        ups = [x for x in rows if x['action'] == 'UPDATE_DEVICE']
+        bulks = [x for x in rows if x['action'] == 'BULK_SET_DEVICE_GROUP']
+        check('NG7 장비마다 바뀐 그룹을 감사 기록에 남기고 묶음 기록도 남긴다',
+              len(ups) == 4 and any(x['target'] == 'd1' and "'본사'->'코어'" in x['details'] for x in ups)
+              and any(x['target'] == 'd2' and "'코어'->None" in x['details'] for x in ups)
+              and len(bulks) == 3 and '그룹 없음' in bulks[-1]['details'], rows)
+        st = op.get('/api/state').get_json()
+        check('NG8 바꾼 그룹이 화면 데이터에 바로 나온다', {d['name']: d.get('group') for d in st['servers']}.get('WEB-1') == '코어')
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
+            html = f.read()
+        check('NG9 화면: 그룹 탭, 손잡이, 끌기 중 다시 그리기 멈춤, 그룹 지정 버튼이 같은 API를 쓴다',
+              'id="net-group-tabs"' in html and 'class="drag-handle" draggable="true"' in html
+              and 'if(NET_DRAG_IDS) return;' in html and "apiFetch('/api/devices/bulk-group'" in html
+              and 'id="net-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
+    finally:
+        undo()
+
+
 def test_device_scope():
     from collector import access
     undo = _ac_env()
@@ -6479,6 +6529,7 @@ def main():
         test_login_guard,
         test_device_trust,
         test_quarantine_proposals,
+        test_bulk_device_group,
         test_device_scope,
         test_temporary_elevation,
         test_account_review,
