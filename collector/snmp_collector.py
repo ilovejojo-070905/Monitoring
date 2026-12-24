@@ -404,7 +404,7 @@ async def _snmp_walk(engine, ip, auth_data, port, base_oid, timeout=1.5, max_row
 
 
 async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lldp_due, extended_due,
-                     engine=None, if_cache=None):
+                     engine=None, if_cache=None, mac_state=None):
     """One SNMP session (one engine, one event loop) per device per poll.
 
     extended_due gates the slow-changing / purely informational items (error
@@ -596,7 +596,7 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
             # 같은 위험이 있음.
             try:
                 result['macTable'] = await _collect_mac_vlan_table(
-                    engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
+                    engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout, vlan_state=mac_state)
             except Exception:
                 pass
             try:
@@ -1175,7 +1175,7 @@ def _mac_vlan_from_dot1q_oid_suffix(suffix):
         return None, None
 
 
-async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout):
+async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout, vlan_state=None):
     """BRIDGE-MIB/Q-BRIDGE-MIB MAC/VLAN table. Returns a list of
     {mac, ifIndex, ifName, vlanId}, one row per MAC currently in the switch's
     forwarding table (status=learned(3) only -- self/mgmt/other rows are the
@@ -1211,10 +1211,10 @@ async def _collect_mac_vlan_table(engine, ip, auth_data, port, if_descr, timeout
     fdb_port = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
     fdb_status = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
     # Cisco: 기본 커뮤니티로는 VLAN 1의 MAC만 보인다 -> VLAN 목록이 있으면 VLAN마다 따로 묻는다.
-    cisco_vlans = await _cisco_vlan_ids(engine, ip, auth_data, port, timeout)
+    cisco_vlans = await _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr)
     if cisco_vlans is not None:
         return await _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout,
-                                             cisco_vlans, fdb_port, fdb_status, base_port_ifindex)
+                                             cisco_vlans, fdb_port, fdb_status, base_port_ifindex, vlan_state)
     if not fdb_port:
         return []
     pvid = await _snmp_walk(engine, ip, auth_data, port, OID_DOT1Q_PVID, timeout=timeout)
@@ -1255,6 +1255,10 @@ CISCO_VLAN_CONTEXT_MAX = 64  # 5분마다 VLAN당 3번 walk -- VLAN이 아주 �
 # "@VLAN"을 무시하고 매번 같은 표를 돌려주면(VLAN 컨텍스트 미적용 -- 큰 표를 VLAN 수만큼 반복해
 # 받게 됨) 바로 그만 묻는다.
 CISCO_VLAN_CONTEXT_BUDGET_SEC = 15
+# 2026-12-24 2차: VLAN 목록이 길어 한 주기(15초) 안에 다 못 물으면 예전엔 목록 뒤쪽 VLAN이 매번
+# 똑같이 빠졌다. 이제 다음 주기엔 멈춘 곳부터 이어서 묻고(돌아가며), 이번에 못 간 VLAN은 직전에
+# 받아 둔 결과를 이 시간까지 그대로 쓴다(그 VLAN의 MAC이 화면에서 사라지지 않게).
+CISCO_VLAN_CARRY_MAX_SEC = 1800
 # 2026-12-24 보강("Nexus 포트를 눌러도 MAC이 안 보이는 게 있다"): 예전엔 VLAN 하나가 무응답이면
 # 장비가 "@VLAN"을 아예 안 받는다고 보고 나머지 VLAN을 전부 건너뛰었다. 현장 Nexus는 VLAN
 # [2,4,6,8,10,101,200] 중 101/200이 결과에 없었다 -- SVI만 있는 VLAN 등 특정 VLAN만 응답하지
@@ -1262,20 +1266,58 @@ CISCO_VLAN_CONTEXT_BUDGET_SEC = 15
 CISCO_VLAN_CONTEXT_MAX_FAILS = 2
 
 
-async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout):
-    """Cisco VTP VLAN 목록(1/1002~1005 제외). Cisco가 아니거나(응답 없음) v3면 None --
-    호출부는 None이면 예전 방식 그대로 동작한다."""
-    if not isinstance(auth_data, CommunityData):
-        return None
+# 2026-12-24 2차 (현장 Nexus 9504: Eth1/13의 MAC 145개가 전부 VLAN 9인데 포트맵에 안 보임):
+# 그 장비의 vtpVlanState는 [2,4,6,8,10,101,200]만 돌려주고 VLAN 9가 없었다 -- VLAN 목록에 없는
+# VLAN은 "@VLAN"으로 묻지 않으니 그 VLAN의 MAC이 통째로 빠졌다. VTP 표만 믿지 않고 아래를 합친다:
+#  - Q-BRIDGE dot1qVlanStaticRowStatus 인덱스(장비에 만든 VLAN)
+#  - CISCO-VLAN-MEMBERSHIP-MIB vmVlan 값(각 포트의 access VLAN)
+#  - 인터페이스 이름 "Vlan9" 같은 VLAN 인터페이스(SVI)
+OID_DOT1Q_VLAN_STATIC_ROW_STATUS = '1.3.6.1.2.1.17.7.1.4.3.1.5'
+OID_CISCO_VM_VLAN = '1.3.6.1.4.1.9.9.68.1.2.2.1.2'
+_SVI_NAME_RE = re.compile(r'^vlan(?:-interface)?\s*(\d{1,4})$', re.IGNORECASE)
+
+
+def _vlan_ok(v):
+    return isinstance(v, int) and 1 < v <= 4094 and v not in CISCO_RESERVED_VLANS
+
+
+async def _cisco_vlan_sources(engine, ip, auth_data, port, timeout, if_descr=None):
+    """VLAN 목록을 출처별로: {'vtp': set|None, 'qbridge': set, 'access': set, 'svi': set}.
+    vtp가 None이면 Cisco VTP 표가 없는 장비(Cisco 아님)."""
+    out = {'vtp': None, 'qbridge': set(), 'access': set(), 'svi': set()}
     raw = await _snmp_walk(engine, ip, auth_data, port, OID_CISCO_VTP_VLAN_STATE, timeout=timeout)
     if not raw:
-        return None
-    ids = set()
-    for suffix, state in raw.items():
+        return out
+    out['vtp'] = set()
+    for suffix, st in raw.items():
         last = suffix.split('.')[-1]
-        if last.isdigit() and str(state) == CISCO_VTP_VLAN_OPERATIONAL:
-            ids.add(int(last))
-    return sorted(v for v in ids if v != 1 and v not in CISCO_RESERVED_VLANS)
+        if last.isdigit() and str(st) == CISCO_VTP_VLAN_OPERATIONAL:
+            out['vtp'].add(int(last))
+    for suffix in (await _snmp_walk(engine, ip, auth_data, port, OID_DOT1Q_VLAN_STATIC_ROW_STATUS, timeout=timeout)).keys():
+        last = suffix.split('.')[-1]
+        if last.isdigit():
+            out['qbridge'].add(int(last))
+    for v in (await _snmp_walk(engine, ip, auth_data, port, OID_CISCO_VM_VLAN, timeout=timeout)).values():
+        iv = _safe_int(v)
+        if iv is not None:
+            out['access'].add(iv)
+    for name in (if_descr or {}).values():
+        m = _SVI_NAME_RE.match(str(name).strip())
+        if m:
+            out['svi'].add(int(m.group(1)))
+    return out
+
+
+async def _cisco_vlan_ids(engine, ip, auth_data, port, timeout, if_descr=None):
+    """Cisco VLAN 목록(1/1002~1005 제외) -- 위 출처를 모두 합친 것. Cisco가 아니거나(VTP 표 응답 없음)
+    v3면 None -- 호출부는 None이면 예전 방식 그대로 동작한다."""
+    if not isinstance(auth_data, CommunityData):
+        return None
+    src = await _cisco_vlan_sources(engine, ip, auth_data, port, timeout, if_descr)
+    if src['vtp'] is None:
+        return None
+    ids = src['vtp'] | src['qbridge'] | src['access'] | src['svi']
+    return sorted(v for v in ids if _vlan_ok(v))
 
 
 def _fdb_entries(fdb_port, fdb_status, base_port_ifindex, if_descr, vlan_id):
@@ -1299,18 +1341,29 @@ def _fdb_entries(fdb_port, fdb_status, base_port_ifindex, if_descr, vlan_id):
 
 
 async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout,
-                                  vlans, fdb_port, fdb_status, base_port_ifindex):
-    """기본 컨텍스트(=VLAN 1) 결과 + VLAN마다 "<커뮤니티>@<VLAN>"으로 물은 결과."""
+                                  vlans, fdb_port, fdb_status, base_port_ifindex, state=None):
+    """기본 컨텍스트(=VLAN 1) 결과 + VLAN마다 "<커뮤니티>@<VLAN>"으로 물은 결과.
+    state: 장비별로 주기 사이에 이어지는 dict(돌아가며 묻기 위치 'next', VLAN별 직전 결과 'last')."""
+    state = state if state is not None else {}
     entries = _fdb_entries(fdb_port or {}, fdb_status or {}, base_port_ifindex or {}, if_descr, 1)
     seen = {e['mac'] for e in entries}
     community = auth_data.communityName
     mp_model = auth_data.message_processing_model
     default_ports = dict(base_port_ifindex or {})
+    todo = list(vlans[:CISCO_VLAN_CONTEXT_MAX])
+    start = (state.get('next') or 0) % len(todo) if todo else 0
+    order = todo[start:] + todo[:start]
+    last = state.setdefault('last', {})   # vid -> (수집 시각, [entries])
+    now = time.time()
+    visited = set()
+    stopped = None      # 시간 상한으로 멈춘 위치(order 안 순번)
+    unsupported = False
     started = time.monotonic()
     fails = 0
-    for vid in vlans[:CISCO_VLAN_CONTEXT_MAX]:
+    for i, vid in enumerate(order):
         if time.monotonic() - started > CISCO_VLAN_CONTEXT_BUDGET_SEC:
-            break  # 시간 상한 -- 남은 VLAN은 이번 주기엔 건너뜀(기본 수집이 밀리지 않게)
+            stopped = i   # 시간 상한 -- 남은 VLAN은 다음 주기에 여기서부터(기본 수집이 밀리지 않게)
+            break
         ctx = CommunityData(f'{community}@{vid}', mpModel=mp_model)
         bp, ok = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_BASE_PORT_IFINDEX,
                                   timeout=timeout, return_status=True)
@@ -1318,19 +1371,45 @@ async def _collect_cisco_per_vlan(engine, ip, auth_data, port, if_descr, timeout
             if not ok:
                 fails += 1
                 if fails >= CISCO_VLAN_CONTEXT_MAX_FAILS:
+                    unsupported = True
                     break  # 연속 무응답 = 이 장비가 "@VLAN"을 안 받음 -- 나머지 VLAN도 같으니 그만 묻는다
-            continue  # 이 VLAN에 속한 포트 없음(또는 이 VLAN만 무응답)
+                continue  # 이 VLAN만 무응답 -- 직전 결과를 그대로 쓴다(아래)
+            visited.add(vid)
+            last[vid] = (now, [])   # 이 VLAN에 속한 포트 없음(확인됨)
+            continue
         fails = 0
         fp = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_PORT, timeout=timeout)
         if len(default_ports) > 1 and dict(bp) == default_ports and fp == (fdb_port or {}):
+            unsupported = True
             break  # "@VLAN"을 무시하고 기본과 똑같은 표를 줌 = VLAN 컨텍스트 미적용 장비
-        if not fp:
-            continue
-        fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
-        for e in _fdb_entries(fp, fs, bp, if_descr, vid):
+        vid_entries = []
+        if fp:
+            fs = await _snmp_walk(engine, ip, ctx, port, OID_DOT1D_TP_FDB_STATUS, timeout=timeout)
+            vid_entries = _fdb_entries(fp, fs, bp, if_descr, vid)
+        visited.add(vid)
+        last[vid] = (now, vid_entries)
+        for e in vid_entries:
             if e['mac'] not in seen:
                 seen.add(e['mac'])
                 entries.append(e)
+    if unsupported:
+        state['next'] = 0
+        state['last'] = {}
+        return entries
+    state['next'] = (start + stopped) % len(todo) if (todo and stopped is not None) else 0
+    # 이번에 못 간 VLAN은 직전 결과(너무 오래된 건 버림)
+    for vid in todo:
+        if vid in visited:
+            continue
+        at, old = last.get(vid) or (0, [])
+        if now - at > CISCO_VLAN_CARRY_MAX_SEC:
+            continue
+        for e in old:
+            if e['mac'] not in seen:
+                seen.add(e['mac'])
+                entries.append(e)
+    for vid in [v for v in last if v not in todo]:
+        last.pop(vid, None)
     return entries
 
 
@@ -1421,11 +1500,14 @@ def sample_snmp(entity, device_row):
     try:
         auth_data = build_auth_data(device_id, version, community)
         if_cache = entity.get('_ifCache') if category == 'net' else None
+        # VLAN별 MAC 수집이 주기 사이에 이어 가는 상태(돌아가며 묻기 위치, VLAN별 직전 결과)
+        mac_state = entity.setdefault('_macVlanState', {}) if category == 'net' else None
         cpu0 = time.thread_time()
         try:
             result = _thread_poll(lambda eng: _snmp_poll(
                 ip, auth_data, port, category, timeout=timeout_s, vendor_profile=vendor_profile,
-                lldp_due=lldp_due, extended_due=extended_due, engine=eng, if_cache=if_cache))
+                lldp_due=lldp_due, extended_due=extended_due, engine=eng, if_cache=if_cache,
+                mac_state=mac_state))
         finally:
             record_poll_cpu(device_id, time.thread_time() - cpu0)
         if category == 'net' and result.get('reachable') and result.get('ifDescr'):

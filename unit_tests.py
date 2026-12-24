@@ -256,6 +256,61 @@ def test_collect_mac_cisco_per_vlan():
     check('A16 Cisco: device returning the default table for every @vlan -> stops after first VLAN',
           len(entries) == 1 and sorted({c for c in asked if '@' in c}) == ['pub@20'], (entries, sorted(set(asked))))
 
+    # 2026-12-24 2차(현장 Nexus): VTP 표에 VLAN 9가 없어도 SVI 이름(Vlan9)·포트 access VLAN·Q-BRIDGE
+    # 정적 VLAN에서 찾아 "pub@9"로 묻는다.
+    asked.clear()
+    if_descr2 = dict(if_descr, **{'20001': 'Vlan9', '20002': 'Vlan5000', '20003': 'Vlan1'})
+    extra = {
+        'pub': dict(per_comm['pub'], **{sc.OID_CISCO_VTP_VLAN_STATE: {'1.2': 1},
+                                         sc.OID_CISCO_VM_VLAN: {'10001': 11, '10002': 1},
+                                         sc.OID_DOT1Q_VLAN_STATIC_ROW_STATUS: {'12': 1, '1003': 1}}),
+        'pub@9': {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'3': 10003}, sc.OID_DOT1D_TP_FDB_PORT: {'0.1.2.3.4.9': 3},
+                  sc.OID_DOT1D_TP_FDB_STATUS: {'0.1.2.3.4.9': '3'}},
+    }
+
+    async def extra_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        asked.append(auth_data.communityName)
+        r = extra.get(auth_data.communityName, {}).get(oid, {})
+        return (r, True) if return_status else r
+    sc._snmp_walk = extra_walk
+    try:
+        ids = asyncio.run(sc._cisco_vlan_ids(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, 1.0, if_descr2))
+        entries = asyncio.run(sc._collect_mac_vlan_table(None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr2, timeout=1.0))
+    finally:
+        sc._snmp_walk = orig
+    check('A17 Cisco: VTP 표에 없는 VLAN도 SVI 이름/포트 access VLAN/Q-BRIDGE에서 찾아 묻는다(1·예약 VLAN·범위 밖 제외)',
+          ids == [2, 9, 11, 12] and any(e['mac'] == '00:01:02:03:04:09' and e['vlanId'] == 9 and e['ifName'] == 'Gi1/0/3' for e in entries),
+          (ids, entries))
+
+    # VLAN이 많아 한 주기 시간 상한을 넘으면: 다음 주기엔 멈춘 곳부터, 못 간 VLAN은 직전 결과 유지
+    import types as _types
+    clock = [0.0]
+    many = {'pub': dict(per_comm['pub'], **{sc.OID_CISCO_VTP_VLAN_STATE: {f'1.{v}': 1 for v in (10, 20, 30, 40)}})}
+    for v in (10, 20, 30, 40):
+        many[f'pub@{v}'] = {sc.OID_DOT1D_BASE_PORT_IFINDEX: {'1': 10001},
+                            sc.OID_DOT1D_TP_FDB_PORT: {f'0.9.9.9.9.{v}': 1}, sc.OID_DOT1D_TP_FDB_STATUS: {f'0.9.9.9.9.{v}': '3'}}
+
+    async def slow_walk(engine, ip, auth_data, port, oid, timeout=1.5, max_rows=256, retries=1, return_status=False):
+        if '@' in auth_data.communityName and oid == sc.OID_DOT1D_BASE_PORT_IFINDEX:
+            clock[0] += 8.0   # VLAN 하나에 8초 -> 15초 상한이면 한 주기에 2개
+        r = many.get(auth_data.communityName, {}).get(oid, {})
+        return (r, True) if return_status else r
+    real_time = sc.time
+    sc.time = _types.SimpleNamespace(monotonic=lambda: clock[0], time=real_time.time, thread_time=real_time.thread_time)
+    sc._snmp_walk = slow_walk
+    st = {}
+    try:
+        run = lambda: {e['vlanId'] for e in asyncio.run(sc._collect_mac_vlan_table(
+            None, '0.0.0.0', sc.CommunityData('pub', mpModel=1), 161, if_descr, timeout=1.0, vlan_state=st)) if e['vlanId'] != 1}
+        first = run()
+        nxt = st.get('next')
+        second = run()
+    finally:
+        sc._snmp_walk = orig
+        sc.time = real_time
+    check('A18 Cisco: 시간 상한에 걸리면 다음 주기는 멈춘 VLAN부터 묻고, 못 간 VLAN은 직전 결과로 채운다',
+          first == {10, 20} and nxt == 2 and second == {10, 20, 30, 40}, (first, nxt, second))
+
 
 def test_lag_members():
     # 2026-12-24: 묶음 포트(포트채널)에 속한 실제 포트 -> 묶음 인터페이스. 1순위 IEEE8023-LAG-MIB,

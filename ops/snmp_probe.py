@@ -188,10 +188,20 @@ async def probe(dev):
         if isinstance(vtp, dict) and vtp:
             ids = sorted(int(k.split('.')[-1]) for k in vtp if k.split('.')[-1].isdigit())
             out.append(f'    Cisco VLAN 목록(vtpVlanState) {len(ids)}개: {ids[:40]}')
+            # 2026-12-24 2차: VTP 표에 없는 VLAN(현장 Nexus의 VLAN 9)도 있어 출처별로 보여준다
+            try:
+                src = await sc._cisco_vlan_sources(eng, dev['ip'], auth, port, 2.0, descr_map)
+                for label, key in (('Q-BRIDGE 정적 VLAN', 'qbridge'), ('포트 access VLAN', 'access'), ('VLAN 인터페이스(SVI)', 'svi')):
+                    out.append(f'    {label} {len(src[key])}개: {sorted(src[key])[:40]}')
+                merged = await sc._cisco_vlan_ids(eng, dev['ip'], auth, port, 2.0, descr_map) or []
+                out.append(f'    수집기가 묻는 VLAN(합친 결과) {len(merged)}개: {merged[:60]}')
+                ids = merged or ids
+            except Exception as e:
+                out.append(f'    VLAN 출처 확인 실패: {type(e).__name__}: {e}')
             # VLAN마다 "<커뮤니티>@<VLAN>"으로 물었을 때 응답(읽기만) -- 특정 VLAN만 무응답인지 확인
             if isinstance(auth, sc.CommunityData):
                 parts = []
-                for vid in [v for v in ids if v != 1 and v not in sc.CISCO_RESERVED_VLANS][:16]:
+                for vid in [v for v in ids if v != 1 and v not in sc.CISCO_RESERVED_VLANS][:24]:
                     ctx = sc.CommunityData(f'{auth.communityName}@{vid}', mpModel=auth.message_processing_model)
                     t2 = time.time()
                     try:
