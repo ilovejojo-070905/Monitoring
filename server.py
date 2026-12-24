@@ -2448,7 +2448,27 @@ def api_list_groups():
             'thresholds': meta['thresholds'] if meta else None,
         })
     conn.close()
-    return jsonify({'groups': out})
+    return jsonify({'groups': out, 'netGroupOrder': storage.get_net_group_order()})
+
+
+@app.put('/api/net-group-order')
+@require_role('OPERATOR')
+def api_set_net_group_order():
+    """네트워크 화면 그룹 탭 순서 저장(탭을 끌어서 바꿈). 이름 목록만 받는다 -- 그룹 자체는 바꾸지 않는다."""
+    body = request.get_json(force=True, silent=True) or {}
+    order = body.get('order')
+    if not isinstance(order, list) or len(order) > storage.NET_GROUP_ORDER_MAX:
+        return jsonify({'error': f'order는 그룹 이름 목록이어야 합니다 ({storage.NET_GROUP_ORDER_MAX}개 이하)'}), 400
+    clean = []
+    for x in order:
+        name = x.strip() if isinstance(x, str) else ''
+        if not name or len(name) > 60 or not validation.is_safe_name(name):
+            return jsonify({'error': '그룹 이름에 사용할 수 없는 문자가 포함되어 있습니다'}), 400
+        if name not in clean:
+            clean.append(name)
+    storage.set_net_group_order(clean)
+    audit('REORDER_NET_GROUPS', target='네트워크 그룹 순서', details=' > '.join(clean[:30]) + (' ...' if len(clean) > 30 else ''))
+    return jsonify({'ok': True, 'order': clean})
 
 
 @app.post('/api/groups')
@@ -2485,6 +2505,9 @@ def api_update_group(name):
             return jsonify({'error': str(e)}), 400
         if description is not None:
             storage.update_device_group_description(new_name, description.strip() or None)
+        order = storage.get_net_group_order()
+        if name in order:   # 네트워크 탭 순서도 새 이름으로 (자리 그대로)
+            storage.set_net_group_order([new_name if x == name else x for x in order])
         audit('UPDATE_GROUP', target=name, details=f'renamed to {new_name} ({moved}대 장비 함께 변경)')
         return jsonify({'ok': True, 'devicesRenamed': moved})
     if description is not None:

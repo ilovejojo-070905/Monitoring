@@ -151,6 +151,7 @@ async def probe(dev):
         except Exception as e:
             out.append(f'    서버에 저장된 MAC 수: 확인 실패 {e}')
         t1 = time.time()
+        rows, lag, bridge_ifs, status_cnt = [], {}, set(), {}
         try:
             rows = await sc._collect_mac_vlan_table(eng, dev['ip'], auth, port, descr_map, timeout=2.0)
             vlans = sorted({x.get('vlanId') for x in rows if x.get('vlanId') is not None})
@@ -196,6 +197,10 @@ async def probe(dev):
                     try:
                         bp, ok = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_BASE_PORT_IFINDEX, timeout=2.0, return_status=True)
                         fp = await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_PORT, timeout=2.0) if bp else {}
+                        bridge_ifs.update(str(v) for v in bp.values())
+                        if fp:
+                            for v in (await sc._snmp_walk(eng, dev['ip'], ctx, port, sc.OID_DOT1D_TP_FDB_STATUS, timeout=2.0)).values():
+                                status_cnt[str(v)] = status_cnt.get(str(v), 0) + 1
                         parts.append(f"{vid}:포트{len(bp)}/MAC{len(fp)}{'' if ok else '(무응답)'} {time.time() - t2:.1f}s")
                     except Exception as e:
                         parts.append(f'{vid}:오류 {type(e).__name__}')
@@ -209,6 +214,34 @@ async def probe(dev):
             out.append(f'    묶음 포트 {len(groups)}개: ' + ('; '.join(f"{k} <- {', '.join(sorted(v)[:8])}{' ...' if len(v) > 8 else ''}" for k, v in sorted(groups.items())[:20]) or '없음(또는 응답 없음)'))
         except Exception as e:
             out.append(f'    묶음 포트: 확인 실패 {type(e).__name__}: {e}')
+        # 2026-12-24 2차("패치했는데 아직도 MAC이 안 나오는 포트가 있다"): 연결(Up)된 실제 포트 중
+        # MAC이 하나도 안 잡히는 포트와 그 이유 후보 -- 스위치의 브리지 표에 아예 없는 포트(라우티드/FEX 등),
+        # 묶음 포트 소속인데 묶음에도 MAC이 없는 포트, 학습(3)이 아닌 상태로만 보이는 MAC(화면에 안 나옴).
+        try:
+            for v in (await sc._snmp_walk(eng, dev['ip'], auth, port, sc.OID_DOT1D_BASE_PORT_IFINDEX, timeout=2.0)).values():
+                bridge_ifs.add(str(v))
+            for v in (await sc._snmp_walk(eng, dev['ip'], auth, port, sc.OID_DOT1D_TP_FDB_STATUS, timeout=2.0)).values():
+                status_cnt[str(v)] = status_cnt.get(str(v), 0) + 1
+            if status_cnt:
+                out.append('    MAC 상태별 행 수(3=학습만 화면에 표시, 1=기타, 4=자기 자신, 5=관리/고정): '
+                           + ', '.join(f'{k}={v}' for k, v in sorted(status_cnt.items())))
+            if_type_m = await sc._snmp_walk(eng, dev['ip'], auth, port, sc.OID_IF_TYPE, timeout=2.0)
+            oper_m = await sc._snmp_walk(eng, dev['ip'], auth, port, sc.OID_IF_OPER_STATUS, timeout=2.0)
+            with_mac = {str(x.get('ifIndex')) for x in rows}
+            up = [k for k, t in if_type_m.items() if str(t) in ('6', '62', '117', '69') and str(oper_m.get(k)) == '1']
+            empty = [k for k in up if k not in with_mac and lag.get(k) not in with_mac]
+
+            def why(k):
+                tags = []
+                if k not in bridge_ifs:
+                    tags.append('브리지 표에 없음')
+                if k in lag:
+                    tags.append(f'묶음 {descr_map.get(lag[k]) or lag[k]}')
+                return f"{descr_map.get(k) or k}" + (f"({', '.join(tags)})" if tags else '')
+            out.append(f'    연결(Up)된 실제 포트 {len(up)}개 중 MAC 없는 포트 {len(empty)}개'
+                       + (': ' + ', '.join(why(k) for k in empty[:60]) + (' ...' if len(empty) > 60 else '') if empty else ''))
+        except Exception as e:
+            out.append(f'    MAC 없는 포트 확인 실패: {type(e).__name__}: {e}')
 
     # 포트맵(슬롯/모듈 배치) 확인용 -- 물리 포트로 판정된 인터페이스 이름.
     if_type = await walk_count(eng, dev['ip'], auth, port, sc.OID_IF_TYPE)

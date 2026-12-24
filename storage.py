@@ -4565,6 +4565,24 @@ def set_topology_extras(extras):
     set_setting(TOPOLOGY_EXTRAS_SETTING_KEY, json.dumps({k: extras[k] for k in TOPOLOGY_EXTRA_FIELDS if k in extras}))
 
 
+# 네트워크 화면 그룹 탭 순서 (2026-12-24, "그룹의 순서를 변경할 수 있게"): 그룹 이름 목록(JSON).
+# 목록에 없는 그룹은 뒤에 가나다순. 모든 사용자가 같은 순서를 본다.
+NET_GROUP_ORDER_KEY = 'net_group_order'
+NET_GROUP_ORDER_MAX = 500
+
+
+def get_net_group_order():
+    try:
+        v = json.loads(get_setting(NET_GROUP_ORDER_KEY) or '[]')
+    except ValueError:
+        return []
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def set_net_group_order(names):
+    set_setting(NET_GROUP_ORDER_KEY, json.dumps(list(names)[:NET_GROUP_ORDER_MAX], ensure_ascii=False))
+
+
 def get_setting(key, default=None):
     conn = get_db()
     row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()

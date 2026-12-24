@@ -5832,11 +5832,28 @@ def test_bulk_device_group():
               and 'id="net-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
         check('NG12 화면: "+ 새 그룹"만 눌러도 그룹 관리에 빈 그룹을 만들고, 그룹 관리 목록을 탭에도 쓴다',
               'async function netCreateGroup(name)' in html and "ids.length ? netMoveGroup(ids, name) : netCreateGroup(name)" in html
-              and 'setNetGroupCatalog(j.groups);' in html and 'const emptyManaged = (NET_GROUP_CATALOG||[])' in html)
-        check('NG13 화면: 줄 전체 끌기 + 체크 칸 훑어 여러 대 선택(Shift 범위/Ctrl 추가), 선택 막대가 표를 밀지 않게 자리 고정',
+              and 'setNetGroupCatalog(j.groups, j.netGroupOrder);' in html and 'const emptyManaged = (NET_GROUP_CATALOG||[])' in html)
+        check('NG13 화면: 줄 전체 끌기 + 체크 칸 훑어 여러 대 선택(Shift 범위/Ctrl 추가), 훑는 중엔 선택 막대를 띄우지 않음(표가 안 밀리게)',
               "${edit ? ' draggable=\"true\"' : ''}" in html and 'function wireNetMultiSelect(tbody)' in html
               and "e.target.closest('tr[data-id]');\n    if(!h || !netCanEditGroup())" in html
-              and 'id="net-sel-slot"' in html and "selSlot.style.minHeight = edit ? '56px' : ''" in html)
+              and "if(!NET_PAINT) updateSelectBar('net');" in html and 'net-drag-hint' not in html)
+        # 그룹 탭 순서 (탭을 끌어 바꿈) -- 서버에 저장, 모든 사용자 공통
+        order = lambda c, o: c.put('/api/net-group-order', json={'order': o}, headers=hdr)
+        r = order(op, ['지점', ' 코어 ', '지점', '본사'])
+        check('NG14 운영자가 그룹 탭 순서를 저장(공백 제거·중복 제거), 그룹 목록 API가 순서를 같이 준다',
+              r.status_code == 200 and r.get_json()['order'] == ['지점', '코어', '본사']
+              and view.get('/api/groups').get_json()['netGroupOrder'] == ['지점', '코어', '본사'], r.get_json())
+        bad = [order(view, ['코어']).status_code, order(scoped, ['코어']).status_code, order(op, ['a&b']).status_code,
+               order(op, 'x').status_code, order(op, ['g'] * 501).status_code, order(op, [5]).status_code]
+        check('NG15 조회 계정·담당 장비 운영자는 못 바꾸고, 잘못된 값은 거부(순서 그대로)',
+              bad == [403, 403, 400, 400, 400, 400] and storage.get_net_group_order() == ['지점', '코어', '본사'], bad)
+        storage.create_device_group('코어', None) if not storage.get_device_group('코어') else None
+        r = op.put('/api/groups/' + '코어', json={'name': '코어망'}, headers=hdr)
+        check('NG16 그룹 이름을 바꾸면 탭 순서에서도 같은 자리에서 이름이 바뀐다',
+              r.status_code == 200 and storage.get_net_group_order() == ['지점', '코어망', '본사'], (r.get_json(), storage.get_net_group_order()))
+        check('NG17 화면: 그룹 탭을 끌어 순서 변경(전체·미지정은 고정), 순서대로 탭 정렬',
+              "movable = edit && t.k!=='' && t.k!==NET_GRP_NONE" in html and "apiFetch('/api/net-group-order'" in html
+              and 'rk(a) - rk(b) ||' in html and 'setNetGroupCatalog(j.groups, j.netGroupOrder);' in html)
     finally:
         undo()
 
