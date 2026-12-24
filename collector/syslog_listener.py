@@ -23,10 +23,11 @@ import time
 
 import storage
 from applog import app_logger, safe_log_value
-from collector import (cisco_syslog_parser, junos_syslog_parser,
+from collector import (cisco_syslog_parser, nxos_syslog_parser, junos_syslog_parser,
                         comware_syslog_parser, arubaswitch_syslog_parser)
 
-_PARSERS = (cisco_syslog_parser, junos_syslog_parser, comware_syslog_parser, arubaswitch_syslog_parser)
+_PARSERS = (cisco_syslog_parser, nxos_syslog_parser, junos_syslog_parser, comware_syslog_parser,
+            arubaswitch_syslog_parser)
 
 _device_ip_cache = {}
 _sock = None

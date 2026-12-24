@@ -2262,6 +2262,8 @@ def test_syslog_listener_tries_multiple_vendor_parsers():
         'junos': 'sshd[1]: Accepted password for root from 5.6.7.8 port 1234 ssh2',
         'comware': '<188>Apr 28 02:35:23 2000 Main_Switch_1 %%10SHELL/4/LOGINAUTHFAIL(t):   Trap 1.3.6.1.4.1.25506.2.2.1.1.3.0.3: failed to login from VTY, reason is 3',
         'arubaswitch': '<14>Jan  2 14:36:04 192.168.30.252 00179 mgr:  SME TELNET from 192.168.30.36 - MANAGER Mode',
+        'nxos': '<190>2026 Dec 24 10:00:00 N9K %AUTHPRIV-6-SYSTEM_MSG: pam_aaa:Authentication success for user admin from 10.0.0.5 - login[4321]',
+        'nxos_cfg': '<189>2026 Dec 24 10:01:00 N9K %VSHD-5-VSHD_SYSLOG_CONFIG_I: Configured from vty by admin on 10.0.0.5@pts/0',
     }
     found = {name: [] for name in samples}
     for name, line in samples.items():
@@ -2269,6 +2271,32 @@ def test_syslog_listener_tries_multiple_vendor_parsers():
             found[name].extend(parser_module.parse(line.encode('utf-8'), '0.0.0.0', 1700000000000))
     check('N13 every vendor sample is matched by exactly one parser, none crossed into another vendor\'s parser',
           all(len(v) == 1 for v in found.values()), found)
+
+
+def test_nxos_syslog():
+    # Nexus(NX-OS) 형식 -- 문서 기준 합성 샘플(현장 원문 검증 전, nxos_syslog_parser.py 참고)
+    from collector import nxos_syslog_parser as nxp
+
+    def p(line):
+        return nxp.parse(line.encode('utf-8'), '10.0.0.1', 1700000000000)
+    ok_t = p('<190>2026 Dec 24 10:00:00 N9K %AUTHPRIV-6-SYSTEM_MSG: pam_aaa:Authentication success for user admin from 10.0.0.5 - login[4321]')
+    ok_s = p('<190>N9K: 2026 Dec 24 10:00:00 KST: %AUTHPRIV-6-SYSTEM_MSG: pam_aaa:Authentication success for user netops from 10.0.0.6 - dcos_sshd[99]')
+    bad = p('<187>2026 Dec 24 10:00:02 N9K %AUTHPRIV-3-SYSTEM_MSG: pam_aaa:Authentication failed for user root from 10.0.0.7 - login[4322]')
+    out = p('<190>2026 Dec 24 10:09:00 N9K %AUTHPRIV-6-SYSTEM_MSG: pam_unix(dcos_sshd:session): session closed for user netops - dcos_sshd[99]')
+    cfg = p('<189>2026 Dec 24 10:01:00 N9K %VSHD-5-VSHD_SYSLOG_CONFIG_I: Configured from vty by admin on 10.0.0.5@pts/0')
+    con = p('<189>2026 Dec 24 10:02:00 N9K %VSHD-5-VSHD_SYSLOG_CONFIG_I: Configured from console by admin on console0')
+    other = p('<189>2026 Dec 24 10:03:00 N9K %ETHPORT-5-IF_UP: Interface Ethernet1/13 is up in mode access')
+    check('NX1 Nexus Telnet/SSH 로그인 성공: 사용자·접속 IP·방식',
+          ok_t and ok_t[0]['event_type'] == 'LOGIN_SUCCESS' and ok_t[0]['username'] == 'admin'
+          and ok_t[0]['source_ip'] == '10.0.0.5' and 'Telnet' in ok_t[0]['details']
+          and ok_s and ok_s[0]['username'] == 'netops' and 'SSH' in ok_s[0]['details'], (ok_t, ok_s))
+    check('NX2 Nexus 로그인 실패/로그아웃',
+          bad and bad[0]['event_type'] == 'LOGIN_FAILED' and bad[0]['source_ip'] == '10.0.0.7'
+          and out and out[0]['event_type'] == 'LOGOUT' and out[0]['username'] == 'netops', (bad, out))
+    check('NX3 Nexus 설정 변경: 사용자·IP·라인, 콘솔은 IP 없음, 관계없는 메시지는 무시',
+          cfg and cfg[0]['event_type'] == 'CONFIG_CHANGED' and cfg[0]['username'] == 'admin'
+          and cfg[0]['source_ip'] == '10.0.0.5' and 'pts/0' in cfg[0]['details']
+          and con and con[0]['source_ip'] is None and other == [], (cfg, con, other))
 
 
 def test_cisco_syslog_config_changed_with_username():
@@ -6712,7 +6740,7 @@ def main():
         test_cisco_syslog_ignores_unrelated_messages, test_device_access_log_merges_with_audit_log_history,
         test_device_access_log_unmatched_ip_falls_back_to_ip,
         test_junos_syslog_login_success, test_junos_syslog_login_failed, test_junos_syslog_ignores_unrelated_messages,
-        test_syslog_listener_tries_multiple_vendor_parsers,
+        test_syslog_listener_tries_multiple_vendor_parsers, test_nxos_syslog,
         test_cisco_syslog_config_changed_with_username, test_cisco_syslog_config_changed_without_username,
         test_comware_syslog_login_failed, test_comware_syslog_logout, test_comware_syslog_config_changed,
         test_comware_syslog_login_success, test_comware_syslog_logout_with_username,
