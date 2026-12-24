@@ -3965,7 +3965,7 @@ function renderNetwork(){
       <td class="mono" style="color:${n.reachable?'var(--text-dim)':'var(--crit)'}">${n.reachable? fmt0(n.latencyMs||0)+' ms' : '응답없음'}</td>
       <td class="mono">${typeof n.uptime==='number' ? fmt1(n.uptime)+'d' : '—'}</td>
       ${CURRENT_ROLE==='ADMIN' ? `<td>${remoteButtonsHtml(n)}</td>` : ''}
-    </tr>`).join('') || `<tr><td colspan="${colCount}"><div class="empty-note">${NETS.length? '검색 결과가 없습니다' : '등록된 네트워크 장비가 없습니다. "장비 등록"에서 공유기·스위치·NAS의 IP를 등록해보세요.'}</div></td></tr>`;
+    </tr>`).join('') || `<tr><td colspan="${colCount}"><div class="empty-note">${NETS.length? (netGroupFilter && netGroupFilter!==NET_GRP_NONE && !NETS.some(n=>n.group===netGroupFilter) ? `"${escapeHtml(netGroupFilter)}" 그룹에는 아직 장비가 없습니다.${edit ? ' "전체"나 다른 탭에서 장비 줄 왼쪽 손잡이를 끌어 이 탭에 놓으세요.' : ''}` : '검색 결과가 없습니다') : '등록된 네트워크 장비가 없습니다. "장비 등록"에서 공유기·스위치·NAS의 IP를 등록해보세요.'}</div></td></tr>`;
   $$('#net-tbody td.drag-col').forEach(td=> td.addEventListener('click', e=> e.stopPropagation()));
   $$('#net-tbody tr[data-id]').forEach(tr=>{
     tr.addEventListener('click', ()=>{ selectedNetId = tr.dataset.id; renderNetwork(); openDrawerFor(tr.dataset.id); });
@@ -4002,14 +4002,42 @@ function renderNetwork(){
    사용자 요청("30개 네트워크 장비를 등록했는데 보기가 힘들어, 하위그룹으로 나누고 싶어" -> 탭 + 끌어 놓기 +
    그룹 지정 버튼). 그룹은 원래 있던 장비의 "그룹" 칸 하나를 그대로 쓴다(새 저장 구조 없음) -- 장비 수정 화면,
    알림 그룹 임계치, 담당 장비 권한이 모두 같은 값을 보므로 여기서 바꾼 그룹이 그대로 통한다.
-   탭은 네트워크 장비가 하나 이상 있는 그룹만 보여준다(서버 그룹까지 섞이지 않게). */
+   탭 = 네트워크 장비가 있는 그룹 + 장비 등록 > 그룹 관리에 정식으로 만든 그룹 중 아직 다른 종류(서버·DB·설비)
+   장비가 없는 그룹(방금 만든 빈 그룹 등). 서버만 쓰는 그룹은 섞이지 않는다.
+   2026-12-24 추가 요청("새 그룹에 그룹을 만들 수 있게, 장비 그룹이랑 호환되게"): "+ 새 그룹"만 눌러도 빈 그룹을
+   그룹 관리(/api/groups)에 만들고, 그룹 관리에서 만들거나 이름을 바꾸거나 지운 그룹이 탭에도 그대로 반영된다. */
 const NET_GRP_NONE = '__none__', NET_GRP_NEW = '__new__';
 let NET_DRAG_IDS = null, NET_GROUP_MSG_TIMER = null;
+// 그룹 관리의 정식 그룹 이름 목록. 1초 폴링마다 부르지 않고 1분에 한 번(또는 그룹을 바꾼 직후)만 새로 받는다.
+let NET_GROUP_CATALOG = null, NET_GROUP_CATALOG_AT = 0, NET_GROUP_CATALOG_BUSY = false;
+function setNetGroupCatalog(groups){
+  NET_GROUP_CATALOG = (groups||[]).filter(g=>g.managed).map(g=>g.name);
+  NET_GROUP_CATALOG_AT = Date.now();
+}
+async function refreshNetGroupCatalog(){
+  if(NET_GROUP_CATALOG_BUSY || !CURRENT_ROLE) return;
+  NET_GROUP_CATALOG_BUSY = true;
+  NET_GROUP_CATALOG_AT = Date.now();
+  try{
+    const r = await apiFetch('/api/groups');
+    const j = await r.json();
+    if(r.ok){
+      setNetGroupCatalog(j.groups);
+      REG_GROUP_NAMES = (j.groups||[]).map(g=>g.name).filter(Boolean);
+      if(currentView === 'network') renderNetwork();
+    }
+  }catch{ /* 다음 주기에 다시 */ }
+  finally{ NET_GROUP_CATALOG_BUSY = false; }
+}
 function netCanEditGroup(){ return CURRENT_ROLE_RANK >= 1; }
 function netInGroupTab(n, key){ return !key || (key===NET_GRP_NONE ? !n.group : n.group===key); }
 function renderNetGroupTabs(){
   const bar = $('#net-group-tabs'); if(!bar) return;
-  const names = [...new Set(NETS.map(n=>n.group).filter(Boolean))].sort((a, b)=> a.localeCompare(b, 'ko'));
+  if(Date.now() - NET_GROUP_CATALOG_AT > 60000) refreshNetGroupCatalog();
+  const netNames = new Set(NETS.map(n=>n.group).filter(Boolean));
+  const otherNames = new Set([...SERVERS, ...DBS, ...FACS].map(e=>e.group).filter(Boolean));
+  const emptyManaged = (NET_GROUP_CATALOG||[]).filter(g=> !netNames.has(g) && !otherNames.has(g));
+  const names = [...new Set([...netNames, ...emptyManaged])].sort((a, b)=> a.localeCompare(b, 'ko'));
   const hasNone = NETS.some(n=>!n.group);
   if(netGroupFilter===NET_GRP_NONE ? !hasNone : (netGroupFilter && !names.includes(netGroupFilter))) netGroupFilter = '';
   const keys = ['', ...names, ...(hasNone ? [NET_GRP_NONE] : [])];
@@ -4025,9 +4053,9 @@ function renderNetGroupTabs(){
   bar.dataset.sig = sig;
   bar.innerHTML = tabs.map(t=>{
     const on = t.k===netGroupFilter, bad = t.crit + t.warn;
-    const tip = t.k==='' ? '모든 네트워크 장비' : t.k===NET_GRP_NONE ? '그룹이 정해지지 않은 장비 -- 장비를 여기에 놓으면 그룹이 빠집니다' : `"${t.label}" 그룹${edit ? ' -- 장비를 여기에 끌어 놓으면 이 그룹으로 옮겨집니다' : ''}`;
+    const tip = t.k==='' ? '모든 네트워크 장비' : t.k===NET_GRP_NONE ? '그룹이 정해지지 않은 장비 -- 장비를 여기에 놓으면 그룹이 빠집니다' : `"${t.label}" 그룹${t.cnt ? '' : ' (아직 장비 없음)'}${edit ? ' -- 장비를 여기에 끌어 놓으면 이 그룹으로 옮겨집니다' : ''}`;
     return `<button type="button" class="subtab${on?' active':''}" role="tab" aria-selected="${on}" data-grp="${escapeHtml(t.k)}"${t.k==='' ? '' : ' data-drop="1"'} title="${escapeHtml(tip)}">${escapeHtml(t.label)}<span class="grp-cnt">${t.cnt}</span>${bad ? `<span class="grp-bad${t.crit?' crit':''}" title="장애 ${t.crit}대 · 경고 ${t.warn}대">${bad}</span>` : ''}</button>`;
-  }).join('') + (edit ? `<button type="button" class="subtab grp-new" data-grp="${NET_GRP_NEW}" data-drop="1" title="새 그룹 만들기 -- 장비를 여기에 끌어 놓거나, 장비를 체크한 뒤 누르세요">+ 새 그룹</button>` : '');
+  }).join('') + (edit ? `<button type="button" class="subtab grp-new" data-grp="${NET_GRP_NEW}" data-drop="1" title="새 그룹 만들기 -- 누르면 빈 그룹을 만듭니다. 장비를 여기에 끌어 놓거나 체크한 뒤 누르면 만들면서 옮깁니다">+ 새 그룹</button>` : '');
 }
 function netGroupNote(text, ok){
   const el = $('#net-group-msg'); if(!el) return;
@@ -4046,13 +4074,15 @@ function askNetGroupName(count, isNew){
   return new Promise(resolve=>{
     const input = $('#netGroupInput'), err = $('#netGroupErr');
     $('#netGroupTitle').textContent = isNew ? '새 그룹 만들기' : '그룹 지정';
-    $('#netGroupText').textContent = isNew ? `새 그룹 이름을 입력하세요.\n장비 ${count}대가 이 그룹으로 옮겨집니다.`
+    $('#netGroupText').textContent = isNew ? (count ? `새 그룹 이름을 입력하세요.\n장비 ${count}대가 이 그룹으로 옮겨집니다.`
+        : '새 그룹 이름을 입력하세요.\n장비 등록 > 그룹 관리에도 같은 그룹이 만들어집니다. 만든 뒤 장비를 이 탭에 끌어 놓으면 됩니다.')
       : `장비 ${count}대를 어느 그룹으로 옮길까요?\n목록에서 고르거나 새 이름을 입력하세요. 비워 두면 그룹이 빠집니다(미지정).`;
     const all = [...SERVERS, ...DBS, ...NETS, ...FACS];
     const names = [...new Set([...all.map(e=>e.group).filter(Boolean), ...(typeof REG_GROUP_NAMES!=='undefined' ? REG_GROUP_NAMES : [])])].sort((a, b)=> a.localeCompare(b, 'ko'));
     $('#netGroupList').innerHTML = isNew ? '' : names.map(n=>`<option value="${escapeHtml(n)}">`).join('');
     input.value = ''; err.textContent = '';
     input.placeholder = isNew ? '새 그룹 이름 (예: 3층, 서버팜)' : '그룹 고르기 또는 새 이름 입력';
+    $('#netGroupOkBtn').textContent = (isNew && !count) ? '만들기' : '옮기기';
     $('#netGroupOverlay').classList.add('show');
     $('#netGroupModal').classList.add('show');
     setTimeout(()=> input.focus(), 50);
@@ -4095,8 +4125,30 @@ async function netMoveGroup(ids, group){
     try{ j = await r.json(); }catch{ /* 구버전 서버는 404 HTML */ }
     if(!r.ok) throw new Error((j && j.error) || `그룹 변경 실패 (HTTP ${r.status}) -- 서버가 최신 버전인지 확인해주세요`);
     clearDeviceSelection();
+    if(j.groupCreated) NET_GROUP_CATALOG = [...new Set([...(NET_GROUP_CATALOG||[]), group])];
     await afterDeviceChange();
+    refreshNetGroupCatalog();
     netGroupNote(`장비 ${j.movedCount}대를 ${group ? `"${group}" 그룹으로` : '미지정으로'} 옮겼습니다`, true);
+  }catch(err){
+    netGroupNote(err.message, false);
+  }
+}
+async function netCreateGroup(name){
+  try{
+    const r = await apiFetch('/api/groups', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name}),
+    });
+    let j = null;
+    try{ j = await r.json(); }catch{ /* JSON 아님 */ }
+    if(!r.ok) throw new Error((j && j.error) || `그룹 만들기 실패 (HTTP ${r.status})`);
+    NET_GROUP_CATALOG = [...new Set([...(NET_GROUP_CATALOG||[]), name])];
+    REG_GROUP_NAMES = [...new Set([...REG_GROUP_NAMES, name])];
+    netGroupFilter = name;
+    clearDeviceSelection();
+    renderNetwork();
+    refreshNetGroupCatalog();
+    netGroupNote(`"${name}" 그룹을 만들었습니다. 다른 탭에서 장비 줄 왼쪽 손잡이를 끌어 이 탭에 놓으세요`, true);
   }catch(err){
     netGroupNote(err.message, false);
   }
@@ -4114,9 +4166,8 @@ function wireNetGroupTabs(){
     const key = b.dataset.grp;
     if(key === NET_GRP_NEW){
       const ids = [...selectedDeviceIds];
-      if(!ids.length){ netGroupNote('장비 줄 왼쪽 손잡이를 끌어 "+ 새 그룹"에 놓거나, 장비를 체크한 뒤 누르세요', false); return; }
       const name = await askNetGroupName(ids.length, true);
-      if(name) netMoveGroup(ids, name);
+      if(name) ids.length ? netMoveGroup(ids, name) : netCreateGroup(name);
       return;
     }
     if(key === netGroupFilter) return;
@@ -9203,6 +9254,7 @@ async function renderGroupsList(){
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || '불러오기 실패');
     REG_GROUP_NAMES = (j.groups||[]).map(g=>g.name).filter(Boolean);
+    setNetGroupCatalog(j.groups);
     updateRegGroupDatalist();
     if(!j.groups.length){
       listEl._grpHtml = null;

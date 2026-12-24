@@ -2388,12 +2388,22 @@ def api_bulk_set_device_group():
     # 그룹 임계치가 다를 수 있으니 옮긴 장비는 지속시간 판정을 새로 시작한다(장비 임계치를 바꿀 때와 같은 이유)
     for device_id in moved:
         thresholds.clear_sustain_state(device_id)
+    # 장비 등록 > 그룹 관리와 같은 그룹이 되도록, 여기서 처음 쓴 그룹 이름은 정식 그룹(device_groups)으로도 만든다
+    # (안 그러면 그룹 관리 목록에 "미관리"로 뜬다). 2026-12-24 요청: "장비 그룹이랑 호환되게 해줘"
+    group_created = False
+    if group and moved and group not in {x['name'] for x in storage.load_device_groups()}:
+        try:
+            storage.create_device_group(group, None)
+            group_created = True
+            audit('CREATE_GROUP', target=group, details='네트워크 화면에서 장비를 옮기며 만듦')
+        except ValueError:
+            pass  # 그 사이 다른 곳에서 같은 이름을 만들었으면 그대로 쓴다
     for action, target, details in logs:
         security_logger.info('user=%s action=%s target=%s ip=%s details=%s',
                               safe_log_value(username), safe_log_value(action), safe_log_value(target),
                               safe_log_value(source_ip), safe_log_value(details))
     return jsonify({'ok': True, 'movedCount': len(moved), 'movedIds': moved,
-                    'unchangedIds': unchanged, 'skippedIds': skipped, 'group': group})
+                    'unchangedIds': unchanged, 'skippedIds': skipped, 'group': group, 'groupCreated': group_created})
 
 
 # ------------------------------------------------------------- 2-1 groups --

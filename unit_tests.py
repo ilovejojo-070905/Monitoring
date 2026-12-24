@@ -5721,6 +5721,14 @@ def test_bulk_device_group():
               len(ups) == 4 and any(x['target'] == 'd1' and "'본사'->'코어'" in x['details'] for x in ups)
               and any(x['target'] == 'd2' and "'코어'->None" in x['details'] for x in ups)
               and len(bulks) == 3 and '그룹 없음' in bulks[-1]['details'], rows)
+        cat = lambda: {x['name'] for x in storage.load_device_groups()}
+        j = move(op, ['d3'], '신규층').get_json()
+        j2 = move(op, ['d2'], '본사').get_json()
+        check('NG10 처음 쓰는 그룹 이름은 그룹 관리(정식 그룹)에도 만들어지고, 이미 있으면 그대로 쓴다',
+              j['groupCreated'] is True and j2['groupCreated'] is False and {'신규층', '본사'} <= cat(), (j, j2))
+        j = move(op, ['nope'], '빈이동').get_json()
+        check('NG11 아무 장비도 옮기지 않았으면 그룹을 만들지 않는다', j['movedCount'] == 0 and '빈이동' not in cat(), j)
+        move(op, ['d1'], '코어')
         st = op.get('/api/state').get_json()
         check('NG8 바꾼 그룹이 화면 데이터에 바로 나온다', {d['name']: d.get('group') for d in st['servers']}.get('WEB-1') == '코어')
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
@@ -5729,6 +5737,9 @@ def test_bulk_device_group():
               'id="net-group-tabs"' in html and 'class="drag-handle" draggable="true"' in html
               and 'if(NET_DRAG_IDS) return;' in html and "apiFetch('/api/devices/bulk-group'" in html
               and 'id="net-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
+        check('NG12 화면: "+ 새 그룹"만 눌러도 그룹 관리에 빈 그룹을 만들고, 그룹 관리 목록을 탭에도 쓴다',
+              'async function netCreateGroup(name)' in html and "ids.length ? netMoveGroup(ids, name) : netCreateGroup(name)" in html
+              and 'setNetGroupCatalog(j.groups);' in html and 'const emptyManaged = (NET_GROUP_CATALOG||[])' in html)
     finally:
         undo()
 
