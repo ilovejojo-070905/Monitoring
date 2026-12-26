@@ -5928,7 +5928,8 @@ def test_switch_link_ports():
     check('SL2 화면: 포트 이름은 약칭까지 맞추고(Eth/Gi/Te/Po 등), 묶음 포트면 소속 실제 포트에도 표시',
           'function portNameKey(name)' in html and "ethernet:'et', eth:'et'" in html and "gigabitethernet:'gi'" in html
           and "portchannel:'po'" in html and "String(m.lag)===String(f.idx)) add(m, f.name)" in html
-          and 'if(l.endpoint) return;' in html)
+          and 'if(l.endpoint) return;' in html and 'function findIfaceByPortName(ifaces, name)' in html
+          and "s.replace(/\\.\\d+$/, '')" in html)
 
 
 def test_bulk_device_group():

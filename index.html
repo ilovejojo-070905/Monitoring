@@ -1585,15 +1585,22 @@ function portNameKey(name){
   else if(kind.length > 2 && !Object.values(PORT_KIND_ALIAS).includes(kind)) kind = kind.slice(0, 2);
   return kind + m[2];
 }
+// 포트 이름으로 포트 찾기: 그대로 -> 약칭 맞춤 -> Junos 논리 단위(".0") 뗀 이름
+// (Juniper MAC 표는 "ge-0/0/0.0"처럼 논리 단위로 알려주는데 포트맵은 실제 포트 "ge-0/0/0")
+function findIfaceByPortName(ifaces, name){
+  if(!name || !Array.isArray(ifaces)) return null;
+  const s = String(name);
+  const exact = ifaces.find(f=>String(f.name||'')===s);
+  if(exact) return exact;
+  const k = portNameKey(s);
+  const byKey = ifaces.find(f=>portNameKey(f.name)===k);
+  if(byKey) return byKey;
+  const base = s.replace(/\.\d+$/, '');
+  return base!==s ? (ifaces.find(f=>String(f.name||'')===base) || ifaces.find(f=>portNameKey(f.name)===portNameKey(base)) || null) : null;
+}
 // 이 장비의 포트(idx)별 연결된 다른 스위치 목록 + 포트를 못 찾은 연결
 function switchLinksForDevice(e, ifaces){
   const byPort = {}, unmatched = [];
-  const byName = new Map(), byKey = new Map();
-  (ifaces||[]).forEach(f=>{
-    byName.set(String(f.name||''), f);
-    const k = portNameKey(f.name);
-    if(!byKey.has(k)) byKey.set(k, f);
-  });
   (DEVICE_LLDP_LINKS||[]).forEach(l=>{
     if(l.endpoint) return;
     let mine, peerId, peerPort;
@@ -1604,7 +1611,7 @@ function switchLinksForDevice(e, ifaces){
     if(!peer) return;
     const info = {peerId, peerName: peer.name, peerPort: peerPort||'', myPort: mine||'',
                   source: l.source, confirmed: !!l.confirmed, stale: !!l.stale};
-    const f = mine ? (byName.get(String(mine)) || byKey.get(portNameKey(mine))) : null;
+    const f = mine ? findIfaceByPortName(ifaces, mine) : null;
     if(!f){ unmatched.push(info); return; }
     const add = (ff, viaLag) => { (byPort[ff.idx] = byPort[ff.idx] || []).push(viaLag ? {...info, viaLag} : info); };
     add(f);
@@ -1619,9 +1626,7 @@ function swLinkSrcText(l){
 function openPeerSwitchPort(peerId, peerPort){
   const peer = NETS.find(x=>x.id===peerId);
   if(!peer) return;
-  const pf = peerPort && Array.isArray(peer.interfaces)
-    ? (peer.interfaces.find(f=>String(f.name||'')===String(peerPort)) || peer.interfaces.find(f=>portNameKey(f.name)===portNameKey(peerPort)))
-    : null;
+  const pf = findIfaceByPortName(peer.interfaces, peerPort);
   if(pf) portMapSel = {deviceId: peerId, idx: pf.idx};
   openDrawerFor(peerId);
 }
