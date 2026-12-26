@@ -5916,6 +5916,21 @@ def _ac_devices():
     storage.create_device_group('본사', None)
 
 
+def test_switch_link_ports():
+    # 포트맵에 스위치끼리 연결된 포트 표시(2026-12-26) -- 토폴로지와 같은 연결 정보(topoLinks)를 쓰고,
+    # LLDP 약칭 포트 이름도 맞추며, 묶음 포트면 그 실제 포트들에 표시한다.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
+        html = f.read()
+    check('SL1 화면: 포트 칸 보라색 띠 + 연결 목록 + 포트 상세의 연결된 스위치/상대 장비 열기',
+          'function switchLinksForDevice(e, ifaces)' in html and 'class="pm-swlink-bar"' in html
+          and 'class="pm-link-chip"' in html and 'class="btn pm-open-peer"' in html
+          and 'function openPeerSwitchPort(peerId, peerPort)' in html and '보라색 띠 = 다른 스위치와 연결된 포트' in html)
+    check('SL2 화면: 포트 이름은 약칭까지 맞추고(Eth/Gi/Te/Po 등), 묶음 포트면 소속 실제 포트에도 표시',
+          'function portNameKey(name)' in html and "ethernet:'et', eth:'et'" in html and "gigabitethernet:'gi'" in html
+          and "portchannel:'po'" in html and "String(m.lag)===String(f.idx)) add(m, f.name)" in html
+          and 'if(l.endpoint) return;' in html)
+
+
 def test_bulk_device_group():
     """네트워크 화면 그룹 탭: 끌어 놓기 / "그룹 지정"이 부르는 /api/devices/bulk-group (2026-12-24)"""
     undo = _ac_env()
@@ -6740,7 +6755,7 @@ def main():
         test_cisco_syslog_ignores_unrelated_messages, test_device_access_log_merges_with_audit_log_history,
         test_device_access_log_unmatched_ip_falls_back_to_ip,
         test_junos_syslog_login_success, test_junos_syslog_login_failed, test_junos_syslog_ignores_unrelated_messages,
-        test_syslog_listener_tries_multiple_vendor_parsers, test_nxos_syslog,
+        test_syslog_listener_tries_multiple_vendor_parsers, test_nxos_syslog, test_switch_link_ports,
         test_cisco_syslog_config_changed_with_username, test_cisco_syslog_config_changed_without_username,
         test_comware_syslog_login_failed, test_comware_syslog_logout, test_comware_syslog_config_changed,
         test_comware_syslog_login_success, test_comware_syslog_logout_with_username,

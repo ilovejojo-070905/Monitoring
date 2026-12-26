@@ -1567,6 +1567,64 @@ function macQueryMatcher(q, minHex){
 }
 // 다른 화면(네트워크 검색 결과)에서 장비 상세를 열 때 포트맵 검색창에 미리 넣을 값
 const PORTMAP_MAC_PRESET = {};
+// 스위치끼리 연결된 포트 표시 (2026-12-26, "스위치 끼리 연결되어 있는 포트를 표시 할 수 있어?").
+// 연결 정보는 토폴로지와 같은 DEVICE_LLDP_LINKS(LLDP/CDP 우선, 없으면 MAC 표 추정)를 쓴다.
+// LLDP가 알려주는 포트 이름은 약칭일 때가 많아("Eth1/49" vs "Ethernet1/49", "Gi1/0/1" vs
+// "GigabitEthernet1/0/1") 종류 약칭 + 번호로 비교한다.
+const PORT_KIND_ALIAS = {
+  tengigabitethernet:'te', tengige:'te', xge:'te', fortygigabitethernet:'fo', fortygige:'fo', fge:'fo',
+  hundredgigabitethernet:'hu', hundredgige:'hu', hge:'hu', twentyfivegigabitethernet:'twe', twentyfivegige:'twe', wge:'twe',
+  gigabitethernet:'gi', ge:'gi', fastethernet:'fa', ethernet:'et', eth:'et', portchannel:'po', bridgeaggregation:'ba', bagg:'ba',
+};
+function portNameKey(name){
+  const s = String(name||'').trim().toLowerCase().replace(/\s+/g, '');
+  const m = s.match(/^([a-z][a-z-]*)?(\d[\d\/:.]*)$/);
+  if(!m) return s;
+  let kind = (m[1]||'').replace(/-/g, '');
+  if(PORT_KIND_ALIAS[kind]) kind = PORT_KIND_ALIAS[kind];
+  else if(kind.length > 2 && !Object.values(PORT_KIND_ALIAS).includes(kind)) kind = kind.slice(0, 2);
+  return kind + m[2];
+}
+// 이 장비의 포트(idx)별 연결된 다른 스위치 목록 + 포트를 못 찾은 연결
+function switchLinksForDevice(e, ifaces){
+  const byPort = {}, unmatched = [];
+  const byName = new Map(), byKey = new Map();
+  (ifaces||[]).forEach(f=>{
+    byName.set(String(f.name||''), f);
+    const k = portNameKey(f.name);
+    if(!byKey.has(k)) byKey.set(k, f);
+  });
+  (DEVICE_LLDP_LINKS||[]).forEach(l=>{
+    if(l.endpoint) return;
+    let mine, peerId, peerPort;
+    if(l.a===e.id){ mine = l.aPort; peerId = l.b; peerPort = l.bPort; }
+    else if(l.b===e.id){ mine = l.bPort; peerId = l.a; peerPort = l.aPort; }
+    else return;
+    const peer = NETS.find(x=>x.id===peerId);
+    if(!peer) return;
+    const info = {peerId, peerName: peer.name, peerPort: peerPort||'', myPort: mine||'',
+                  source: l.source, confirmed: !!l.confirmed, stale: !!l.stale};
+    const f = mine ? (byName.get(String(mine)) || byKey.get(portNameKey(mine))) : null;
+    if(!f){ unmatched.push(info); return; }
+    const add = (ff, viaLag) => { (byPort[ff.idx] = byPort[ff.idx] || []).push(viaLag ? {...info, viaLag} : info); };
+    add(f);
+    (ifaces||[]).forEach(m=>{ if(m.lag!=null && String(m.lag)===String(f.idx)) add(m, f.name); });
+  });
+  return {byPort, unmatched};
+}
+function swLinkSrcText(l){
+  return l.source==='lldp' ? (l.confirmed ? 'LLDP 양쪽 확인' : 'LLDP') : (l.confirmed ? 'MAC 표 추정(양쪽)' : 'MAC 표 추정');
+}
+// 상대 스위치 상세를 열면서 상대 쪽 포트를 바로 선택
+function openPeerSwitchPort(peerId, peerPort){
+  const peer = NETS.find(x=>x.id===peerId);
+  if(!peer) return;
+  const pf = peerPort && Array.isArray(peer.interfaces)
+    ? (peer.interfaces.find(f=>String(f.name||'')===String(peerPort)) || peer.interfaces.find(f=>portNameKey(f.name)===portNameKey(peerPort)))
+    : null;
+  if(pf) portMapSel = {deviceId: peerId, idx: pf.idx};
+  openDrawerFor(peerId);
+}
 
 // 사용자 요청("네트워크 등록 된 장비들 일정 기간을 지정해서 config 를
 // 자동으로 받을 수 있게 할수 있어?") -- 위 MAC_TABLE_CACHE와 같은
@@ -10452,6 +10510,8 @@ function drawPingDevice(e, catLabel){
     const lagMembersOf = {};
     ifaces.forEach(f=>{ if(f.lag) (lagMembersOf[f.lag] = lagMembersOf[f.lag] || []).push(f); });
     pmHits.forEach(m=>{ const k = String(m.if_index); pmHitIdx.add(k); (lagMembersOf[k]||[]).forEach(f=>pmHitIdx.add(String(f.idx))); });
+    const swLinks = e.category==='net' ? switchLinksForDevice(e, ifaces) : {byPort:{}, unmatched:[]};
+    const swLinkText = ls => ls.map(l=>`${l.peerName}${l.peerPort ? ' '+l.peerPort : ''}${l.viaLag ? ` (묶음 ${l.viaLag})` : ''}`).join(', ');
     const cell = (f, bottomRow) => {
       const selected = multi ? ifaceBulkSelection.has(f.idx) : (portMapSel && portMapSel.deviceId===e.id && portMapSel.idx===f.idx);
       const statusText = f.adminStatus==='down' ? '비활성화' : (f.status==='up' ? 'Up' : 'Down');
@@ -10461,7 +10521,9 @@ function drawPingDevice(e, catLabel){
       const poeText = f.poe ? ` · ${poeLabel(f.poe)}` : '';
       const macN = macEntriesForIface(e.id, f.idx).length;
       const errText = errNow(f) ? ` · ⚠ 최근 5분 에러/드랍 ${fmt0(f.errRecent)}개 증가` : '';
-      const title = `${f.name}${f.description ? ' · '+f.description : ''} · ${statusText}${speedText}${trafficText}${poeText}${macN ? ` · MAC ${macN}개` : ''}${errText}`;
+      const fLinks = swLinks.byPort[f.idx] || [];
+      const linkText = fLinks.length ? ` · ⇄ 스위치 연결: ${swLinkText(fLinks)}` : '';
+      const title = `${f.name}${f.description ? ' · '+f.description : ''} · ${statusText}${speedText}${trafficText}${poeText}${macN ? ` · MAC ${macN}개` : ''}${linkText}${errText}`;
       const boltColor = !f.poe ? '' : f.poe.status==='delivering' ? 'var(--poe)' : f.poe.status==='fault' ? 'var(--crit)' : '';
       // 48포트급(dense)은 칸이 좁아 예전엔 숫자를 생략했는데, 사용자 요청("Aruba2
       // 포트에 사용량 수치가 보이질 않아", 2930F-48G-4SFP)으로 dense에서도
@@ -10470,7 +10532,8 @@ function drawPingDevice(e, catLabel){
       const showUsage = f.status==='up' && f.adminStatus!=='down';
       const pmHit = pmMatch && pmHitIdx.has(String(f.idx));
       const pmLook = !pmMatch ? '' : pmHit ? 'outline:3px solid var(--info);outline-offset:2px;box-shadow:0 0 12px rgba(14,165,233,.9);' : 'opacity:.28;';
-      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${pmLook}${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
+      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${pmLook}${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}${fLinks.length ? `padding-top:${dense?6:7}px;` : ''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
+        ${fLinks.length ? `<span class="pm-swlink-bar" style="position:absolute;top:0;left:0;right:0;height:${dense?6:8}px;background:#8b5cf6;border-bottom:1px solid rgba(0,0,0,.45)"></span>` : ''}
         ${boltColor ? `<svg width="7" height="9" viewBox="0 0 8 10" style="position:absolute;top:2px;left:2px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="${boltColor}" stroke="rgba(0,0,0,.55)" stroke-width=".7"/></svg>` : ''}
         ${errNow(f) ? `<svg width="10" height="9" viewBox="0 0 10 9" style="position:absolute;bottom:1px;right:1px"><path d="M5 .6 9.5 8.4H.5z" fill="var(--warn)" stroke="rgba(0,0,0,.6)" stroke-width=".8" stroke-linejoin="round"/><path d="M5 3.3v2.4" stroke="#1a1a1a" stroke-width="1.2" stroke-linecap="round"/><circle cx="5" cy="7.1" r=".65" fill="#1a1a1a"/></svg>` : ''}
         ${multi && selected ? `<svg width="11" height="11" viewBox="0 0 12 12" style="position:absolute;top:1px;right:1px"><circle cx="6" cy="6" r="5.5" fill="var(--accent-2)" stroke="rgba(0,0,0,.45)" stroke-width=".8"/><path d="M3.3 6.2 5.2 8l3.5-4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}
@@ -10612,6 +10675,14 @@ function drawPingDevice(e, catLabel){
           <div class="kv" title="최근 5분 동안 늘어난 에러+드랍 개수"><span>5분 에러·드랍</span><b style="color:${errNow(f)?'var(--warn)':'inherit'}">${f.errRecent==null ? '측정 중' : `${errNow(f)?'⚠ ':''}${fmt0(f.errRecent)}개`}</b></div>
           <div class="kv" title="장비 부팅 이후 누적 에러 ${fmt0((f.inErrors||0)+(f.outErrors||0))} / 드랍 ${fmt0((f.inDiscards||0)+(f.outDiscards||0))}"><span>누적 에러/드랍</span><b style="color:var(--chrome-text-dim)">${compactN((f.inErrors||0)+(f.outErrors||0))} / ${compactN((f.inDiscards||0)+(f.outDiscards||0))}</b></div>
         </div>
+        ${(swLinks.byPort[f.idx]||[]).map(l=>`<div style="margin-top:10px;font-size:13px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:7px;background:rgba(167,139,250,.14);border:1px solid rgba(167,139,250,.45)">
+          <span style="color:#c4b5fd;font-weight:700">⇄ 연결된 스위치</span>
+          <b>${escapeHtml(l.peerName)}</b>${l.peerPort ? `<span class="mono">${escapeHtml(l.peerPort)}</span>` : ''}
+          ${l.viaLag ? `<span style="color:var(--chrome-text-faint)">· 묶음 포트 ${escapeHtml(l.viaLag)}로 연결</span>` : ''}
+          <span style="color:var(--chrome-text-faint)">· ${swLinkSrcText(l)}${l.stale ? ' · 최근 확인 안 됨' : ''}</span>
+          <span style="flex:1"></span>
+          <button type="button" class="btn pm-open-peer" data-peer="${escapeHtml(l.peerId)}" data-peer-port="${escapeHtml(l.peerPort)}" style="font-size:13px;padding:3px 10px">상대 장비 열기</button>
+        </div>`).join('')}
         <div style="margin-top:10px;font-size:13px">
           <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px">학습된 MAC 주소 ${Array.isArray(macState) ? `· ${macs.length}개` : ''}${macs.length && macs[0].viaLag ? ` <span style="font-weight:500;color:var(--chrome-text-faint)">· 이 포트가 속한 묶음 포트 <b class="mono" style="color:var(--chrome-text-dim)">${escapeHtml(macs[0].viaLag)}</b> 전체에서 학습된 MAC</span>` : ''}</div>
           ${!Array.isArray(macState) ? `<span style="color:var(--chrome-text-faint)">${macState==='loading' ? 'MAC 테이블 불러오는 중...' : '이 장비에서 MAC 테이블을 가져오지 못했습니다'}</span>`
@@ -10630,6 +10701,23 @@ function drawPingDevice(e, catLabel){
         <input type="text" id="portmap-mac-search" data-dev="${escapeHtml(e.id)}" value="${escapeHtml(pmQ)}" placeholder="MAC 주소 또는 IP로 포트 찾기 (예: 3c:52, 3c52.a1, 192.168.21.)" autocomplete="off" style="flex:1;min-width:220px;max-width:420px;padding:6px 10px;font-size:13px;border:1px solid var(--input-border);border-radius:7px;background:var(--surface);color:var(--text)">
         ${pmQ.trim() ? (pmMatch ? `<span style="font-size:13px;color:${pmHits.length?'var(--info)':'var(--text-faint)'};font-weight:600">${pmHits.length ? `MAC ${pmHits.length}개 · 포트 ${[...pmHitIdx].filter(k=>physIfaces.some(f=>String(f.idx)===k)).length}개` : '맞는 MAC이 없습니다'}</span>` : '<span style="font-size:13px;color:var(--text-faint)">MAC(16진수 2자 이상) 또는 IP를 입력하세요</span>') : ''}
       </div>
+      ${(()=>{
+        const rows = [];
+        physIfaces.forEach(f=>(swLinks.byPort[f.idx]||[]).forEach(l=>{ if(!l.viaLag) rows.push({f, l}); }));
+        ifaces.filter(f=>!physIfaces.includes(f)).forEach(f=>(swLinks.byPort[f.idx]||[]).forEach(l=>rows.push({f, l})));
+        if(!rows.length && !swLinks.unmatched.length) return '';
+        const chip = (txt, l, jumpIdx) => `<span class="pm-link-chip" ${jumpIdx!=null ? `data-pm-jump="${escapeHtml(jumpIdx)}"` : ''} title="${escapeHtml(swLinkSrcText(l) + (l.stale ? ' · 최근 확인 안 됨' : '') + (jumpIdx!=null ? ' · 눌러서 이 포트 보기' : ''))}" style="display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;border:1px solid rgba(167,139,250,.5);background:rgba(167,139,250,.12);${jumpIdx!=null?'cursor:pointer;':''}${l.stale?'opacity:.6;':''}white-space:nowrap">${txt}</span>`;
+        const members = f => ifaces.filter(m=>m.lag!=null && String(m.lag)===String(f.idx)).map(m=>m.name);
+        return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px;font-size:13px">
+          <span style="display:inline-flex;align-items:center;gap:5px;font-weight:700;color:#c4b5fd"><span style="display:inline-block;width:14px;height:6px;border-radius:2px;background:#8b5cf6"></span>스위치 연결 포트</span>
+          ${rows.map(({f, l})=>{
+            const ms = members(f);
+            const jump = physIfaces.includes(f) ? f : ifaces.find(m=>ms.includes(m.name) && physIfaces.includes(m));
+            return chip(`<b class="mono">${escapeHtml(f.name)}</b>${ms.length ? `<span style="color:var(--text-faint)">(${escapeHtml(ms.join(', '))})</span>` : ''} → ${escapeHtml(l.peerName)}${l.peerPort ? ` <span class="mono">${escapeHtml(l.peerPort)}</span>` : ''}`, l, jump ? jump.idx : null);
+          }).join('')}
+          ${swLinks.unmatched.map(l=>chip(`<span class="mono">${escapeHtml(l.myPort || '포트 모름')}</span> → ${escapeHtml(l.peerName)}${l.peerPort ? ` <span class="mono">${escapeHtml(l.peerPort)}</span>` : ''}`, l, null)).join('')}
+        </div>`;
+      })()}
       ${pmHits.length ? `<div data-scroll-key="portmap-mac-hits-${escapeHtml(e.id)}" style="max-height:150px;overflow-y:auto;margin:0 0 10px;border:1px solid var(--border);border-radius:8px;font-size:13px">
         ${pmHits.slice(0, 200).map(m=>{
           const k = String(m.if_index);
@@ -10649,6 +10737,7 @@ function drawPingDevice(e, catLabel){
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:var(--text-faint);opacity:.45;margin-right:5px;vertical-align:-1px"></span>미사용</span>
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:rgba(239,59,92,.45);border:1.5px dashed var(--crit);box-sizing:border-box;margin-right:5px;vertical-align:-1px"></span>비활성화</span>
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;border:2px solid var(--warn);box-sizing:border-box;margin-right:5px;vertical-align:-1px"></span>⚠ 최근 5분 에러/드랍 증가 (칸 색은 연결 상태 그대로)</span>
+        ${swLinks.byPort && Object.keys(swLinks.byPort).length ? `<span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:linear-gradient(#8b5cf6 0 45%, rgba(255,255,255,.18) 45%);margin-right:5px;vertical-align:-1px"></span>보라색 띠 = 다른 스위치와 연결된 포트</span>` : ''}
         ${poe ? `<span><svg width="8" height="10" viewBox="0 0 8 10" style="margin-right:5px;vertical-align:-1px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="var(--poe)"/></svg>PoE 공급중</span>
         <span><svg width="8" height="10" viewBox="0 0 8 10" style="margin-right:5px;vertical-align:-1px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="var(--crit)"/></svg>PoE 오류</span>` : ''}
         <span style="color:var(--text-faint)">칸 안 숫자 = 현재 사용량 Mbps (In+Out 합계)</span>
@@ -10829,6 +10918,11 @@ function drawPingDevice(e, catLabel){
       if(openDrawerId===e.id) redrawIfaceSection(findEntity(e.id) || e, catLabel);
     }
   }
+  $$('.pm-link-chip[data-pm-jump]', $('#drawerBody')).forEach(chip=> chip.addEventListener('click', ()=>{
+    portMapSel = {deviceId: e.id, idx: chip.dataset.pmJump};
+    redrawIfaceSection(findEntity(e.id) || e, catLabel);
+  }));
+  $$('.pm-open-peer', $('#drawerBody')).forEach(btn=> btn.addEventListener('click', ()=> openPeerSwitchPort(btn.dataset.peer, btn.dataset.peerPort)));
   const pmInput = document.getElementById('portmap-mac-search');
   if(pmInput){
     // 입력하자마자 강조가 바뀌게 바로 다시 그린다(1초 폴링을 기다리지 않음)
