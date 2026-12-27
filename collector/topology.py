@@ -127,35 +127,46 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
         x, y = pair
         ex, ey = (ev, rev) if a == x else (rev, ev)
         last = max(ev['lastSeen'], rev['lastSeen'] if rev else 0)
-        links[pair] = {'a': x, 'b': y, 'aPort': best_port(ex), 'bPort': best_port(ey), 'source': 'mac',
+        ap, bp = best_port(ex), best_port(ey)
+        links[pair] = {'a': x, 'b': y, 'aPort': ap, 'bPort': bp, 'pairs': [{'aPort': ap, 'bPort': bp}], 'source': 'mac',
                        'confirmed': rev is not None, 'endpoint': False, 'lastSeen': last}
 
     # 2) LLDP/CDP -- 같은 두 장비면 MAC 추정보다 우선
+    # 이중화(2026-12-27): 두 장비 사이 케이블이 여러 개면(스택 1번·2번에서 하나씩, STP가 한쪽을 막는
+    # 구성 등) LLDP가 포트마다 한 줄씩 알려 준다. 지도에는 선 하나만 그리되(aPort/bPort = 대표 포트),
+    # pairs에 모든 포트 짝을 담아 포트맵에서 대기 포트까지 연결 포트로 표시한다.
     lldp_seen = {}
-    for r in lldp_rows:
+    for r in sorted(lldp_rows, key=lambda r: (str(r.get('local_port') or ''), str(r.get('remote_port') or ''))):
         a, b = r.get('from_device_id'), r.get('to_device_id')
         if a not in dev or b not in dev or a == b:
             continue
-        lldp_seen[(a, b)] = r
+        lldp_seen.setdefault((a, b), []).append(r)
     for (a, b) in lldp_seen:
         x, y = pair = tuple(sorted((a, b)))
         if (links.get(pair) or {}).get('source') == 'lldp':
             continue
-        xy, yx = lldp_seen.get((x, y)) or {}, lldp_seen.get((y, x)) or {}
+        xy_rows, yx_rows = lldp_seen.get((x, y)) or [], lldp_seen.get((y, x)) or []
+        xy, yx = (xy_rows or [{}])[0], (yx_rows or [{}])[0]
         # 각 장비 쪽 포트: 그 장비가 직접 알려준 값(local_port)이 먼저, 없으면 상대가 본 값(remote_port)
         x_port = xy.get('local_port') or yx.get('remote_port') or ''
         y_port = yx.get('local_port') or xy.get('remote_port') or ''
-        links[pair] = {'a': x, 'b': y, 'aPort': x_port, 'bPort': y_port, 'source': 'lldp',
-                       'confirmed': bool(xy) and bool(yx), 'endpoint': False,
-                       'lastSeen': max(xy.get('discovered_at') or 0, yx.get('discovered_at') or 0)}
+        pairs = []
+        for xp, yp in ([(r.get('local_port') or '', r.get('remote_port') or '') for r in xy_rows]
+                       + [(r.get('remote_port') or '', r.get('local_port') or '') for r in yx_rows]):
+            if (xp or yp) and {'aPort': xp, 'bPort': yp} not in pairs:
+                pairs.append({'aPort': xp, 'bPort': yp})
+        links[pair] = {'a': x, 'b': y, 'aPort': x_port, 'bPort': y_port, 'pairs': pairs, 'source': 'lldp',
+                       'confirmed': bool(xy_rows) and bool(yx_rows), 'endpoint': False,
+                       'lastSeen': max([r.get('discovered_at') or 0 for r in xy_rows + yx_rows] or [0])}
 
     # 스위치끼리 잇는 포트(여기 보이는 MAC은 그 너머 장비라 서버 연결 판단에서 뺀다)
     trunk = set()
     for l in links.values():
-        if l['aPort']:
-            trunk.add((l['a'], l['aPort']))
-        if l['bPort']:
-            trunk.add((l['b'], l['bPort']))
+        for p in l.get('pairs') or [{'aPort': l['aPort'], 'bPort': l['bPort']}]:
+            if p['aPort']:
+                trunk.add((l['a'], p['aPort']))
+            if p['bPort']:
+                trunk.add((l['b'], p['bPort']))
 
     # 3) 서버·DB·설비 장비를 스위치에
     for did, d in dev.items():

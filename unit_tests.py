@@ -5924,7 +5924,7 @@ def test_switch_link_ports():
     check('SL1 화면: 연결 포트 칸 자체 보라색(연결 목록 칩은 없앰) + 포트 상세의 연결된 스위치/상대 장비 열기 + 네트워크 장비 IP 보라색',
           'function switchLinksForDevice(e, ifaces)' in html and 'pmSwLinkLook(f, errNow(f))' in html
           and 'class="pm-link-chip"' not in html and 'class="btn pm-open-peer"' in html
-          and 'netDeviceByIp(m.ip)' in html and 'border-left:4px solid #a78bfa' in html
+          and 'netDeviceByIp(m.ip)' in html and '(Array.isArray(l.pairs) && l.pairs.length) ? l.pairs' in html and 'border-left:4px solid #a78bfa' in html
           and 'function openPeerSwitchPort(peerId, peerPort)' in html and '보라색 = 다른 스위치와 연결된 포트' in html)
     check('SL2 화면: 포트 이름은 약칭까지 맞추고(Eth/Gi/Te/Po 등), 묶음 포트면 소속 실제 포트에도 표시',
           'function portNameKey(name)' in html and "ethernet:'et', eth:'et'" in html and "gigabitethernet:'gi'" in html
@@ -6505,6 +6505,16 @@ def test_topology_own_macs_without_lldp():
             OctetString(hexValue='00aabb012018')]
     check('OM3 SNMP 값 -> 자기 MAC: 0·멀티캐스트·빈 값 빼고 중복 없이',
           snmp_collector._own_macs_from(vals) == {'00:aa:bb:01:20:00', '00:aa:bb:01:20:18'})
+    # 이중화: 스택 1번·2번 포트에서 하나씩(STP가 한쪽을 막아도 LLDP는 둘 다 알려 줌)
+    lldp2 = [{'from_device_id': 'a', 'to_device_id': 'b', 'local_port': 'Gi1/0/48', 'remote_port': '25', 'discovered_at': now},
+             {'from_device_id': 'a', 'to_device_id': 'b', 'local_port': 'Gi2/0/48', 'remote_port': '26', 'discovered_at': now},
+             {'from_device_id': 'b', 'to_device_id': 'a', 'local_port': '25', 'remote_port': 'GigabitEthernet1/0/48', 'discovered_at': now}]
+    links = topology.compute_links(devices, macs, [], lldp2, ids, now_ms=now)
+    l = links[0] if len(links) == 1 else {}
+    check('OM5 이중화: 두 장비 사이 선은 하나, pairs에 대기 포트까지 모든 포트 짝',
+          l.get('source') == 'lldp' and l.get('confirmed') and l.get('aPort') == 'Gi1/0/48'
+          and {'aPort': 'Gi2/0/48', 'bPort': '26'} in l.get('pairs', []) and {'aPort': 'Gi1/0/48', 'bPort': '25'} in l.get('pairs', [])
+          and {'aPort': 'GigabitEthernet1/0/48', 'bPort': '25'} in l.get('pairs', []), links)
     storage.save_device_identity('om-dev', own_macs=['00:AA:BB:01:20:18', '00:aa:bb:01:20:00'])
     storage.save_device_identity('om-dev', sys_name='sw-om')
     got = storage.load_device_identities().get('om-dev') or {}

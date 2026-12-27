@@ -1603,19 +1603,33 @@ function switchLinksForDevice(e, ifaces){
   const byPort = {}, unmatched = [];
   (DEVICE_LLDP_LINKS||[]).forEach(l=>{
     if(l.endpoint) return;
-    let mine, peerId, peerPort;
-    if(l.a===e.id){ mine = l.aPort; peerId = l.b; peerPort = l.bPort; }
-    else if(l.b===e.id){ mine = l.bPort; peerId = l.a; peerPort = l.aPort; }
-    else return;
+    const isA = l.a===e.id;
+    if(!isA && l.b!==e.id) return;
+    const peerId = isA ? l.b : l.a;
     const peer = NETS.find(x=>x.id===peerId);
     if(!peer) return;
-    const info = {peerId, peerName: peer.name, peerPort: peerPort||'', myPort: mine||'',
-                  source: l.source, confirmed: !!l.confirmed, stale: !!l.stale};
-    const f = mine ? findIfaceByPortName(ifaces, mine) : null;
-    if(!f){ unmatched.push(info); return; }
-    const add = (ff, viaLag) => { (byPort[ff.idx] = byPort[ff.idx] || []).push(viaLag ? {...info, viaLag} : info); };
-    add(f);
-    (ifaces||[]).forEach(m=>{ if(m.lag!=null && String(m.lag)===String(f.idx)) add(m, f.name); });
+    // 이중화(케이블 여러 개)면 pairs에 포트 짝이 여러 개 -- 대기 포트까지 모두 연결 포트로 표시.
+    // 같은 케이블을 양쪽 장비가 서로 다른 이름(Gi1/0/48, GigabitEthernet1/0/48)으로 알려 줘도
+    // 같은 포트로 찾아지면 한 번만 넣는다(상대 포트 이름이 있는 쪽을 남김).
+    const pairs = (Array.isArray(l.pairs) && l.pairs.length) ? l.pairs : [{aPort: l.aPort, bPort: l.bPort}];
+    pairs.forEach(p=>{
+      const mine = isA ? p.aPort : p.bPort, peerPort = isA ? p.bPort : p.aPort;
+      const info = {peerId, peerName: peer.name, peerPort: peerPort||'', myPort: mine||'',
+                    source: l.source, confirmed: !!l.confirmed, stale: !!l.stale};
+      const f = mine ? findIfaceByPortName(ifaces, mine) : null;
+      if(!f){
+        if(!unmatched.some(u=>u.peerId===peerId && u.myPort===info.myPort && u.peerPort===info.peerPort)) unmatched.push(info);
+        return;
+      }
+      const add = (ff, viaLag) => {
+        const list = byPort[ff.idx] = byPort[ff.idx] || [];
+        const i = list.findIndex(x=>x.peerId===peerId && !!x.viaLag===!!viaLag);
+        const item = viaLag ? {...info, viaLag} : info;
+        if(i<0) list.push(item); else if(!list[i].peerPort && item.peerPort) list[i] = item;
+      };
+      add(f);
+      (ifaces||[]).forEach(m=>{ if(m.lag!=null && String(m.lag)===String(f.idx)) add(m, f.name); });
+    });
   });
   return {byPort, unmatched};
 }
