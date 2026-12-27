@@ -3982,8 +3982,22 @@ def api_device_mac_table(device_id):
     # 붙여서, 포트맵 상세의 "학습된 MAC 주소" 옆에 IP도 보이게 한다.
     entries = storage.load_mac_table(device_id)
     ip_map = storage.load_mac_ip_map()
+    # 2026-12-27(현장 "맥주소, ip가 보이는데 달라"): 연결된 스위치(Nexus 등)의 VLAN 인터페이스 MAC은
+    # IP가 장비 관리 IP와 달라서 네트워크 장비로 표시되지 않았다 -- MAC으로도 장비를 찾고(netDevice),
+    # HSRP/VRRP/GLBP 게이트웨이 가상 MAC은 따로 표시(gw).
+    from collector import topology as _topo
+    try:
+        owners = _topo.net_mac_owners(storage.load_net_devices_brief(), ip_map, storage.load_device_identities())
+    except Exception:
+        owners = {}
     for e in entries:
         e['ip'] = ip_map.get(e['mac'])
+        owner = owners.get(str(e['mac'] or '').lower())
+        if owner and owner != device_id:
+            e['netDevice'] = owner
+        gw = _topo.virtual_gateway_kind(e['mac'])
+        if gw:
+            e['gw'] = gw
     return jsonify({'entries': entries})
 
 

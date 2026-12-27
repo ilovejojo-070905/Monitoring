@@ -57,6 +57,36 @@ def _ident_macs(ident):
     return out
 
 
+# 게이트웨이 이중화 가상 MAC(2026-12-27): 포트 상세 MAC 목록에서 "게이트웨이 가상 주소"로 표시.
+_VIRTUAL_GW = ((re.compile(r'^00:00:0c:07:ac:'), 'HSRP'), (re.compile(r'^00:00:0c:9f:f'), 'HSRP'),
+               (re.compile(r'^00:00:5e:00:0[12]:'), 'VRRP'), (re.compile(r'^00:07:b4:00:'), 'GLBP'))
+
+
+def virtual_gateway_kind(mac):
+    m = _norm_mac(mac)
+    return next((kind for rx, kind in _VIRTUAL_GW if m and rx.match(m)), None)
+
+
+def net_mac_owners(net_devices, mac_ip, identities):
+    """MAC -> 네트워크 장비 id. 장비가 알려준 자기 MAC(LLDP/표준 SNMP)과 장비 관리 IP의 ARP MAC.
+    두 장비가 같은 MAC을 가지면(가상 MAC 등) 헷갈리므로 넣지 않는다. 정확히 같은 MAC만(범위 추정 안 함)."""
+    ip_mac = {}
+    for mac, ip in (mac_ip or {}).items():
+        m = _norm_mac(mac)
+        if m and ip:
+            ip_mac[ip] = m
+    owners = {}
+    for d in net_devices:
+        own = _ident_macs(identities.get(d['id']))
+        if d.get('ip') in ip_mac:
+            own.add(ip_mac[d['ip']])
+        for m in own:
+            if virtual_gateway_kind(m):
+                continue
+            owners[m] = d['id'] if owners.get(m, d['id']) == d['id'] else None
+    return {m: did for m, did in owners.items() if did}
+
+
 def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=None):
     """자료만 받아 연결 목록을 만든다(시험하기 쉽게 DB를 직접 읽지 않음).
 

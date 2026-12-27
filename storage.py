@@ -4432,6 +4432,14 @@ def prune_pc_data(now_ms=None):
         conn.close()
 
 
+def load_net_devices_brief():
+    conn = get_db()
+    try:
+        return [dict(r) for r in conn.execute("SELECT id, name, ip FROM devices WHERE category='net'").fetchall()]
+    finally:
+        conn.close()
+
+
 def load_mac_ip_map():
     """MAC -> 가장 최근 IP (모든 장비의 ARP 합침) -- 포트맵의 학습된 MAC 옆에 IP를
     붙여 보여주는 데 쓴다."""

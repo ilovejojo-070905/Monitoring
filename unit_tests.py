@@ -5924,7 +5924,8 @@ def test_switch_link_ports():
     check('SL1 화면: 연결 포트 칸 자체 보라색(연결 목록 칩은 없앰) + 포트 상세의 연결된 스위치/상대 장비 열기 + 네트워크 장비 IP 보라색',
           'function switchLinksForDevice(e, ifaces)' in html and 'pmSwLinkLook(f, errNow(f))' in html
           and 'class="pm-link-chip"' not in html and 'class="btn pm-open-peer"' in html
-          and 'netDeviceByIp(m.ip)' in html and '(Array.isArray(l.pairs) && l.pairs.length) ? l.pairs' in html and 'border-left:4px solid #a78bfa' in html
+          and 'netDeviceByIp(m.ip)' in html and '(Array.isArray(l.pairs) && l.pairs.length) ? l.pairs' in html
+          and "m.netDevice ? NETS.find(n=>n.id===m.netDevice)" in html and '게이트웨이(가상)' in html and 'border-left:4px solid #a78bfa' in html
           and 'function openPeerSwitchPort(peerId, peerPort)' in html and '보라색 = 다른 스위치와 연결된 포트' in html)
     check('SL2 화면: 포트 이름은 약칭까지 맞추고(Eth/Gi/Te/Po 등), 묶음 포트면 소속 실제 포트에도 표시',
           'function portNameKey(name)' in html and "ethernet:'et', eth:'et'" in html and "gigabitethernet:'gi'" in html
@@ -6515,6 +6516,15 @@ def test_topology_own_macs_without_lldp():
           l.get('source') == 'lldp' and l.get('confirmed') and l.get('aPort') == 'Gi1/0/48'
           and {'aPort': 'Gi2/0/48', 'bPort': '26'} in l.get('pairs', []) and {'aPort': 'Gi1/0/48', 'bPort': '25'} in l.get('pairs', [])
           and {'aPort': 'GigabitEthernet1/0/48', 'bPort': '25'} in l.get('pairs', []), links)
+    owners = topology.net_mac_owners(
+        [{'id': 'a', 'ip': '10.9.0.1'}, {'id': 'b', 'ip': '10.9.0.2'}, {'id': 'c', 'ip': '10.9.0.3'}],
+        {'00:aa:bb:03:00:01': '10.9.0.3', '00:aa:bb:02:10:41': '192.168.41.252'},
+        {'a': {'own_macs': '00:aa:bb:01:20:18,00:00:0c:07:ac:05'}, 'b': {'own_macs': '00:aa:bb:02:10:41,00:aa:bb:01:20:18'}})
+    check('OM6 MAC -> 네트워크 장비: 자기 MAC·관리 IP의 ARP MAC, 두 장비가 같이 가진 MAC과 게이트웨이 가상 MAC은 제외',
+          owners == {'00:aa:bb:02:10:41': 'b', '00:aa:bb:03:00:01': 'c'}, owners)
+    check('OM7 게이트웨이 가상 MAC 종류(HSRP v1/v2, VRRP, GLBP)',
+          [topology.virtual_gateway_kind(x) for x in ('00:00:0C:07:AC:05', '0000.0c9f.f001', '00:00:5e:00:01:0a', '00:07:b4:00:01:02', '00:aa:bb:00:00:01')]
+          == ['HSRP', 'HSRP', 'VRRP', 'GLBP', None])
     storage.save_device_identity('om-dev', own_macs=['00:AA:BB:01:20:18', '00:aa:bb:01:20:00'])
     storage.save_device_identity('om-dev', sys_name='sw-om')
     got = storage.load_device_identities().get('om-dev') or {}
