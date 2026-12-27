@@ -5924,7 +5924,7 @@ def test_switch_link_ports():
     check('SL1 화면: 연결 포트 칸 자체 보라색(연결 목록 칩은 없앰) + 포트 상세의 연결된 스위치/상대 장비 열기 + 네트워크 장비 IP 보라색',
           'function switchLinksForDevice(e, ifaces)' in html and 'pmSwLinkLook(f, errNow(f))' in html
           and 'class="pm-link-chip"' not in html and 'class="btn pm-open-peer"' in html
-          and 'netDeviceByIp(m.ip)' in html
+          and 'netDeviceByIp(m.ip)' in html and 'border-left:4px solid #a78bfa' in html
           and 'function openPeerSwitchPort(peerId, peerPort)' in html and '보라색 = 다른 스위치와 연결된 포트' in html)
     check('SL2 화면: 포트 이름은 약칭까지 맞추고(Eth/Gi/Te/Po 등), 묶음 포트면 소속 실제 포트에도 표시',
           'function portNameKey(name)' in html and "ethernet:'et', eth:'et'" in html and "gigabitethernet:'gi'" in html
