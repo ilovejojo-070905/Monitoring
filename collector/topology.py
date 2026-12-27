@@ -46,6 +46,17 @@ def _block(mac):
     return mac[:14] if mac else None
 
 
+def _ident_macs(ident):
+    """장비가 알려준 자기 MAC들: LLDP chassis MAC + 표준 SNMP로 읽은 브리지/인터페이스 MAC."""
+    ident = ident or {}
+    out = set()
+    for raw in [ident.get('chassis_mac')] + str(ident.get('own_macs') or '').split(','):
+        m = _norm_mac(raw)
+        if m:
+            out.add(m)
+    return out
+
+
 def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=None):
     """자료만 받아 연결 목록을 만든다(시험하기 쉽게 DB를 직접 읽지 않음).
 
@@ -63,11 +74,7 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
             ip_mac[r['ip']] = m
 
     def own_macs(did):
-        out = set()
-        ident = identities.get(did) or {}
-        m = _norm_mac(ident.get('chassis_mac'))
-        if m:
-            out.add(m)
+        out = _ident_macs(identities.get(did))
         ip = (dev.get(did) or {}).get('ip')
         if ip and ip in ip_mac:
             out.add(ip_mac[ip])
@@ -195,9 +202,7 @@ def compute_switch_pcs(devices, mac_rows, arp_rows, links, identities, pcs, pc_s
     device_macs, switch_blocks = set(), set()
     for d in devices:
         own = {ip_mac[d['ip']]} if d.get('ip') in ip_mac else set()
-        m = _norm_mac((identities.get(d['id']) or {}).get('chassis_mac'))
-        if m:
-            own.add(m)
+        own |= _ident_macs(identities.get(d['id']))
         device_macs |= own
         if d['id'] in net_ids:
             switch_blocks |= {_block(x) for x in own}

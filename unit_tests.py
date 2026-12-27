@@ -6480,6 +6480,38 @@ def test_topology_compute_links():
     check('TP8 no links from empty data', topology.compute_links([], [], [], [], {}, now_ms=now) == [])
 
 
+def test_topology_own_macs_without_lldp():
+    """2026-12-27: LLDP가 꺼진 현장 -- LLDP chassis MAC도, 장비 IP의 ARP도 없을 때 표준 SNMP로 읽은
+    자기 MAC(브리지 MAC + 인터페이스 MAC)만으로 스위치끼리 연결을 찾는지. 예시값만 씀."""
+    from collector import topology, snmp_collector
+    from pysnmp.proto.rfc1902 import OctetString
+    now = 1_800_000_000_000
+    devices = [{'id': 'a', 'category': 'net', 'name': 'a', 'ip': '10.9.0.1'},
+               {'id': 'b', 'category': 'net', 'name': 'b', 'ip': '10.9.0.2'}]
+    m = lambda dev, port, mac: {'device_id': dev, 'if_name': port, 'mac': mac, 'last_seen': now}
+    # b의 VLAN 인터페이스 MAC이 a의 Gi1/0/24에, a의 포트 MAC이 b의 25번에 보임
+    macs = [m('a', 'Gi1/0/24', '00:aa:bb:02:10:41'), m('a', 'Gi1/0/5', 'cc:00:00:00:00:01'),
+            m('b', '25', '00:aa:bb:01:20:18')]
+    check('OM1 LLDP·ARP 없이 chassis MAC만 없으면 예전엔 연결을 못 찾음',
+          topology.compute_links(devices, macs, [], [], {}, now_ms=now) == [])
+    ids = {'a': {'chassis_mac': None, 'own_macs': '00:aa:bb:01:20:00,00:aa:bb:01:20:18'},
+           'b': {'own_macs': '00:aa:bb:02:10:41'}}
+    links = topology.compute_links(devices, macs, [], [], ids, now_ms=now)
+    l = links[0] if len(links) == 1 else None
+    check('OM2 표준 SNMP 자기 MAC으로 양쪽 확인 연결 + 양쪽 포트',
+          l and l['source'] == 'mac' and l['confirmed'] and l['aPort'] == 'Gi1/0/24' and l['bPort'] == '25', links)
+    vals = [OctetString(hexValue='00aabb012000'), OctetString(hexValue='000000000000'),
+            OctetString(hexValue='0180c2000000'), OctetString(''), OctetString(hexValue='00aabb012000'),
+            OctetString(hexValue='00aabb012018')]
+    check('OM3 SNMP 값 -> 자기 MAC: 0·멀티캐스트·빈 값 빼고 중복 없이',
+          snmp_collector._own_macs_from(vals) == {'00:aa:bb:01:20:00', '00:aa:bb:01:20:18'})
+    storage.save_device_identity('om-dev', own_macs=['00:AA:BB:01:20:18', '00:aa:bb:01:20:00'])
+    storage.save_device_identity('om-dev', sys_name='sw-om')
+    got = storage.load_device_identities().get('om-dev') or {}
+    check('OM4 자기 MAC 저장(소문자·정렬), 이름만 다시 저장해도 MAC 목록 유지',
+          got.get('own_macs') == '00:aa:bb:01:20:00,00:aa:bb:01:20:18' and got.get('sys_name') == 'sw-om', got)
+
+
 def test_topology_neighbor_matching():
     """토플로지 1단계: LLDP/CDP 이웃을 등록 장비와 IP -> MAC -> 이름(도메인·대소문자 무시) 순으로 맞추는지."""
     from collector import lldp as lldp_mod
@@ -6738,7 +6770,7 @@ def main():
         test_top_level_module_indices, test_replace_lldp_links,
         test_lldp_bidirectional_confirmation, test_lldp_walk_distinguishes_failure_from_confirmed_empty,
         test_sample_snmp_lldp_gate_respects_confirmed_flag, test_snmp_cpu_budget_and_if_cache, test_loadstats_summary, test_topology_layout_persistence,
-        test_topology_compute_links, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
+        test_topology_compute_links, test_topology_own_macs_without_lldp, test_topology_neighbor_matching, test_lldp_walk_reads_ports_ips_and_cdp,
         test_topology_state_api, test_topology_switch_pcs, test_topology_plans_api, test_pc_install_code, test_agent_check_ui_rows, test_private_python,
         test_device_delete_cleans_links,
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,

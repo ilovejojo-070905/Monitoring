@@ -825,6 +825,11 @@ def init_db():
         sys_name TEXT,
         updated_at INTEGER NOT NULL
     )''')
+    # 2026-12-27: LLDP를 안 켠 장비도 자기 MAC을 알 수 있게 표준 SNMP(BRIDGE-MIB 브리지 MAC +
+    # IF-MIB 포트·VLAN 인터페이스 MAC)로 읽은 목록(쉼표로 구분). 이게 없으면 LLDP가 꺼진 현장에서는
+    # 스위치끼리 연결을 MAC 표로도 못 찾아 포트맵 연결 포트가 보라색이 안 됐다.
+    if 'own_macs' not in {r['name'] for r in conn.execute('PRAGMA table_info(device_identity)').fetchall()}:
+        conn.execute('ALTER TABLE device_identity ADD COLUMN own_macs TEXT')
     # 토플로지 도면(2026-12-21): 층·건물 도면 그림을 올리고 그 위에 장비를 놓는다.
     # positions = {장비 id: {x, y}} (그림 픽셀 좌표). 그림은 DB에 둬서 백업에 같이 들어간다.
     conn.execute('''CREATE TABLE IF NOT EXISTS topo_plans(
@@ -3803,17 +3808,21 @@ def _norm_sys_name(name):
     return s
 
 
-def save_device_identity(device_id, chassis_mac=None, sys_name=None):
-    """장비가 스스로 알려준 자기 MAC/이름을 저장(값이 없으면 이전 값 유지)."""
-    if not chassis_mac and not sys_name:
+def save_device_identity(device_id, chassis_mac=None, sys_name=None, own_macs=None):
+    """장비가 스스로 알려준 자기 MAC/이름을 저장(값이 없으면 이전 값 유지).
+    own_macs: 표준 SNMP로 읽은 장비 자신의 MAC 목록(브리지 MAC, 인터페이스 MAC)."""
+    own = ','.join(sorted({str(m).lower() for m in (own_macs or []) if m})) or None
+    if not chassis_mac and not sys_name and not own:
         return
     conn = get_db()
     try:
         conn.execute(
-            'INSERT INTO device_identity(device_id, chassis_mac, sys_name, updated_at) VALUES (?,?,?,?) '
+            'INSERT INTO device_identity(device_id, chassis_mac, sys_name, own_macs, updated_at) VALUES (?,?,?,?,?) '
             'ON CONFLICT(device_id) DO UPDATE SET chassis_mac=COALESCE(excluded.chassis_mac, chassis_mac), '
-            'sys_name=COALESCE(excluded.sys_name, sys_name), updated_at=excluded.updated_at',
-            (device_id, chassis_mac or None, (str(sys_name).strip() or None) if sys_name else None, int(time.time() * 1000)))
+            'sys_name=COALESCE(excluded.sys_name, sys_name), own_macs=COALESCE(excluded.own_macs, own_macs), '
+            'updated_at=excluded.updated_at',
+            (device_id, chassis_mac or None, (str(sys_name).strip() or None) if sys_name else None, own,
+             int(time.time() * 1000)))
         conn.commit()
     finally:
         conn.close()

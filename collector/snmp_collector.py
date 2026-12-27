@@ -618,6 +618,10 @@ async def _snmp_poll(ip, auth_data, port, category, timeout, vendor_profile, lld
                     engine, ip, auth_data, port, result.get('ifDescr') or {}, timeout=timeout)
             except Exception:
                 pass
+            try:
+                result['ownMacs'] = await _collect_own_macs(engine, ip, auth_data, port, timeout=timeout)
+            except Exception:
+                pass
     elif category in ('server', 'db'):
         profile_srv = snmp_profiles.resolve_profile(vendor_profile, result['sysDescr'])
         cpu_oid = profile_srv['cpu_oid'] or snmp_profiles.OID_HR_PROCESSOR_LOAD
@@ -1098,6 +1102,38 @@ def _cisco_fru_env(fan_raw, power_raw):
 # 2026-11-16 운영 장비 실측: Cisco/HPE 5500/Arbua/주니퍼 모두 ipNetToMediaTable 응답.
 OID_ARP_MEDIA_PHYS = '1.3.6.1.2.1.4.22.1.2'
 OID_ARP_MEDIA_TYPE = '1.3.6.1.2.1.4.22.1.4'
+# 장비 자기 MAC(2026-12-27): LLDP가 꺼져 있어도 표준 MIB로 읽힌다. 다른 스위치 MAC 표에서 이 MAC이
+# 보이는 포트를 찾아 스위치끼리 연결을 추정한다(collector/topology.py). 읽기 전용, LLDP와 같은 5분 주기.
+OID_DOT1D_BASE_BRIDGE_ADDRESS = '1.3.6.1.2.1.17.1.1'
+OID_IF_PHYS_ADDRESS = '1.3.6.1.2.1.2.2.1.6'
+OWN_MACS_MAX = 512
+
+
+def _own_macs_from(values):
+    """SNMP 값들 -> 장비 자기 MAC 집합(6바이트, 0 아님, 멀티캐스트 아님)."""
+    out = set()
+    for v in values:
+        m = _mac_from_octets(v)
+        if m and not (int(m[:2], 16) & 1):
+            out.add(m)
+            if len(out) >= OWN_MACS_MAX:
+                break
+    return out
+
+
+async def _collect_own_macs(engine, ip, auth_data, port, timeout=1.5):
+    vals = []
+    try:
+        vals += list((await _snmp_walk(engine, ip, auth_data, port, OID_DOT1D_BASE_BRIDGE_ADDRESS,
+                                       timeout=timeout, max_rows=2)).values())
+    except Exception:
+        pass
+    try:
+        vals += list((await _snmp_walk(engine, ip, auth_data, port, OID_IF_PHYS_ADDRESS,
+                                       timeout=timeout, max_rows=100)).values())
+    except Exception:
+        pass
+    return sorted(_own_macs_from(vals))
 OID_ARP_PHYSICAL_PHYS = '1.3.6.1.2.1.4.35.1.4'
 ARP_TYPE_INVALID = '2'
 
@@ -1568,12 +1604,12 @@ def sample_snmp(entity, device_row):
     # 상관없이 똑같이 건너뛰어서, 장비가 "이웃 0개"라고 확실히 응답한
     # 경우조차 끊어진 링크가 영원히 안 지워졌음).
     lldp_result = result.get('lldp')
-    if lldp_result is not None:
+    if lldp_result is not None or result.get('ownMacs'):
         # 토플로지 1단계: 장비가 알려준 자기 MAC/이름 -- 다른 장비의 LLDP 이웃·MAC 표와
-        # 맞춰 연결을 찾는 데 쓴다(collector/topology.py).
+        # 맞춰 연결을 찾는 데 쓴다(collector/topology.py). ownMacs는 LLDP 없이 읽은 자기 MAC.
         try:
-            storage.save_device_identity(device_id, chassis_mac=lldp_result.get('localChassisMac'),
-                                         sys_name=result.get('sysName'))
+            storage.save_device_identity(device_id, chassis_mac=(lldp_result or {}).get('localChassisMac'),
+                                         sys_name=result.get('sysName'), own_macs=result.get('ownMacs'))
         except Exception:
             pass
     if lldp_result is not None and lldp_result.get('confirmed'):
