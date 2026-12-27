@@ -1619,6 +1619,18 @@ function switchLinksForDevice(e, ifaces){
   });
   return {byPort, unmatched};
 }
+// 포트맵에서 다른 스위치와 연결된 포트 칸 색(사용자 요청: "스위치 연결된 포트 자체를
+// 보라색으로"). 칸 안 숫자(검은 글씨)가 읽히도록 밝은 보라. 에러 증가(주황 테두리)와
+// 비활성화(붉은 점선 테두리) 표시는 테두리로 그대로 남긴다.
+function pmSwLinkLook(f, err){
+  if(err || f.adminStatus==='down') return 'background:#a78bfa;';
+  return 'background:#a78bfa;border-color:#a78bfa;box-shadow:0 0 8px rgba(167,139,250,.65);';
+}
+// 포트 상세의 학습된 MAC 목록에서 IP가 등록된 네트워크 장비면 보라색으로 표시.
+function netDeviceByIp(ip){
+  const k = String(ip||'').trim();
+  return k ? (NETS.find(n=>String(n.ip||'').trim()===k) || null) : null;
+}
 function swLinkSrcText(l){
   return l.source==='lldp' ? (l.confirmed ? 'LLDP 양쪽 확인' : 'LLDP') : (l.confirmed ? 'MAC 표 추정(양쪽)' : 'MAC 표 추정');
 }
@@ -10537,8 +10549,7 @@ function drawPingDevice(e, catLabel){
       const showUsage = f.status==='up' && f.adminStatus!=='down';
       const pmHit = pmMatch && pmHitIdx.has(String(f.idx));
       const pmLook = !pmMatch ? '' : pmHit ? 'outline:3px solid var(--info);outline-offset:2px;box-shadow:0 0 12px rgba(14,165,233,.9);' : 'opacity:.28;';
-      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${pmLook}${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}${fLinks.length ? `padding-top:${dense?6:7}px;` : ''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
-        ${fLinks.length ? `<span class="pm-swlink-bar" style="position:absolute;top:0;left:0;right:0;height:${dense?6:8}px;background:#8b5cf6;border-bottom:1px solid rgba(0,0,0,.45)"></span>` : ''}
+      const box = `<div class="portmap-cell" data-idx="${escapeHtml(f.idx)}" title="${escapeHtml(title)}" style="position:relative;width:100%;height:${dense?26:36}px;border-radius:4px;border:1.5px solid transparent;${cellLook(f)};${fLinks.length ? pmSwLinkLook(f, errNow(f)) : ''}${pmLook}${selected?'outline:2px solid var(--accent-2);outline-offset:2px;':''}display:flex;align-items:center;justify-content:center;box-sizing:border-box;cursor:pointer;overflow:hidden">
         ${boltColor ? `<svg width="7" height="9" viewBox="0 0 8 10" style="position:absolute;top:2px;left:2px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="${boltColor}" stroke="rgba(0,0,0,.55)" stroke-width=".7"/></svg>` : ''}
         ${errNow(f) ? `<svg width="10" height="9" viewBox="0 0 10 9" style="position:absolute;bottom:1px;right:1px"><path d="M5 .6 9.5 8.4H.5z" fill="var(--warn)" stroke="rgba(0,0,0,.6)" stroke-width=".8" stroke-linejoin="round"/><path d="M5 3.3v2.4" stroke="#1a1a1a" stroke-width="1.2" stroke-linecap="round"/><circle cx="5" cy="7.1" r=".65" fill="#1a1a1a"/></svg>` : ''}
         ${multi && selected ? `<svg width="11" height="11" viewBox="0 0 12 12" style="position:absolute;top:1px;right:1px"><circle cx="6" cy="6" r="5.5" fill="var(--accent-2)" stroke="rgba(0,0,0,.45)" stroke-width=".8"/><path d="M3.3 6.2 5.2 8l3.5-4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}
@@ -10693,7 +10704,7 @@ function drawPingDevice(e, catLabel){
           ${!Array.isArray(macState) ? `<span style="color:var(--chrome-text-faint)">${macState==='loading' ? 'MAC 테이블 불러오는 중...' : '이 장비에서 MAC 테이블을 가져오지 못했습니다'}</span>`
             : !macs.length ? `<span style="color:var(--chrome-text-faint)">이 포트에서 학습된 MAC 주소가 없습니다${f.lagName ? ` (묶음 포트 ${escapeHtml(f.lagName)} 소속)` : ''}</span>`
             : `<div data-scroll-key="portmap-mac-${escapeHtml(e.id)}-${escapeHtml(f.idx)}" style="max-height:132px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:2px 14px">
-                ${macs.map(m=>`<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08)"><span class="mono">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:var(--info)">${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`).join('')}
+                ${macs.map(m=>{ const nd = m.ip ? netDeviceByIp(m.ip) : null; return `<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08)"><span class="mono">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:${nd ? '#c4b5fd;font-weight:700' : 'var(--info)'}"${nd ? ` title="${escapeHtml('네트워크 장비: '+nd.name)}"` : ''}>${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`; }).join('')}
               </div>`}
         </div>
         ${!canControl && e.category==='net' ? '<div style="margin-top:8px;font-size:13px;color:var(--chrome-text-faint)">포트 활성화/비활성화는 관리자(ADMIN) 계정에서만 할 수 있습니다.</div>' : ''}
@@ -10706,23 +10717,6 @@ function drawPingDevice(e, catLabel){
         <input type="text" id="portmap-mac-search" data-dev="${escapeHtml(e.id)}" value="${escapeHtml(pmQ)}" placeholder="MAC 주소 또는 IP로 포트 찾기 (예: 3c:52, 3c52.a1, 192.168.21.)" autocomplete="off" style="flex:1;min-width:220px;max-width:420px;padding:6px 10px;font-size:13px;border:1px solid var(--input-border);border-radius:7px;background:var(--surface);color:var(--text)">
         ${pmQ.trim() ? (pmMatch ? `<span style="font-size:13px;color:${pmHits.length?'var(--info)':'var(--text-faint)'};font-weight:600">${pmHits.length ? `MAC ${pmHits.length}개 · 포트 ${[...pmHitIdx].filter(k=>physIfaces.some(f=>String(f.idx)===k)).length}개` : '맞는 MAC이 없습니다'}</span>` : '<span style="font-size:13px;color:var(--text-faint)">MAC(16진수 2자 이상) 또는 IP를 입력하세요</span>') : ''}
       </div>
-      ${(()=>{
-        const rows = [];
-        physIfaces.forEach(f=>(swLinks.byPort[f.idx]||[]).forEach(l=>{ if(!l.viaLag) rows.push({f, l}); }));
-        ifaces.filter(f=>!physIfaces.includes(f)).forEach(f=>(swLinks.byPort[f.idx]||[]).forEach(l=>rows.push({f, l})));
-        if(!rows.length && !swLinks.unmatched.length) return '';
-        const chip = (txt, l, jumpIdx) => `<span class="pm-link-chip" ${jumpIdx!=null ? `data-pm-jump="${escapeHtml(jumpIdx)}"` : ''} title="${escapeHtml(swLinkSrcText(l) + (l.stale ? ' · 최근 확인 안 됨' : '') + (jumpIdx!=null ? ' · 눌러서 이 포트 보기' : ''))}" style="display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;border:1px solid rgba(167,139,250,.5);background:rgba(167,139,250,.12);${jumpIdx!=null?'cursor:pointer;':''}${l.stale?'opacity:.6;':''}white-space:nowrap">${txt}</span>`;
-        const members = f => ifaces.filter(m=>m.lag!=null && String(m.lag)===String(f.idx)).map(m=>m.name);
-        return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px;font-size:13px">
-          <span style="display:inline-flex;align-items:center;gap:5px;font-weight:700;color:#c4b5fd"><span style="display:inline-block;width:14px;height:6px;border-radius:2px;background:#8b5cf6"></span>스위치 연결 포트</span>
-          ${rows.map(({f, l})=>{
-            const ms = members(f);
-            const jump = physIfaces.includes(f) ? f : ifaces.find(m=>ms.includes(m.name) && physIfaces.includes(m));
-            return chip(`<b class="mono">${escapeHtml(f.name)}</b>${ms.length ? `<span style="color:var(--text-faint)">(${escapeHtml(ms.join(', '))})</span>` : ''} → ${escapeHtml(l.peerName)}${l.peerPort ? ` <span class="mono">${escapeHtml(l.peerPort)}</span>` : ''}`, l, jump ? jump.idx : null);
-          }).join('')}
-          ${swLinks.unmatched.map(l=>chip(`<span class="mono">${escapeHtml(l.myPort || '포트 모름')}</span> → ${escapeHtml(l.peerName)}${l.peerPort ? ` <span class="mono">${escapeHtml(l.peerPort)}</span>` : ''}`, l, null)).join('')}
-        </div>`;
-      })()}
       ${pmHits.length ? `<div data-scroll-key="portmap-mac-hits-${escapeHtml(e.id)}" style="max-height:150px;overflow-y:auto;margin:0 0 10px;border:1px solid var(--border);border-radius:8px;font-size:13px">
         ${pmHits.slice(0, 200).map(m=>{
           const k = String(m.if_index);
@@ -10742,7 +10736,7 @@ function drawPingDevice(e, catLabel){
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:var(--text-faint);opacity:.45;margin-right:5px;vertical-align:-1px"></span>미사용</span>
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:rgba(239,59,92,.45);border:1.5px dashed var(--crit);box-sizing:border-box;margin-right:5px;vertical-align:-1px"></span>비활성화</span>
         <span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;border:2px solid var(--warn);box-sizing:border-box;margin-right:5px;vertical-align:-1px"></span>⚠ 최근 5분 에러/드랍 증가 (칸 색은 연결 상태 그대로)</span>
-        ${swLinks.byPort && Object.keys(swLinks.byPort).length ? `<span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:linear-gradient(#8b5cf6 0 45%, rgba(255,255,255,.18) 45%);margin-right:5px;vertical-align:-1px"></span>보라색 띠 = 다른 스위치와 연결된 포트</span>` : ''}
+        ${swLinks.byPort && Object.keys(swLinks.byPort).length ? `<span><span style="display:inline-block;width:12px;height:9px;border-radius:2px;background:#a78bfa;margin-right:5px;vertical-align:-1px"></span>보라색 = 다른 스위치와 연결된 포트</span>` : ''}
         ${poe ? `<span><svg width="8" height="10" viewBox="0 0 8 10" style="margin-right:5px;vertical-align:-1px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="var(--poe)"/></svg>PoE 공급중</span>
         <span><svg width="8" height="10" viewBox="0 0 8 10" style="margin-right:5px;vertical-align:-1px"><path d="M5 0 0 6h3l-1 4 6-6H5l1-4z" fill="var(--crit)"/></svg>PoE 오류</span>` : ''}
         <span style="color:var(--text-faint)">칸 안 숫자 = 현재 사용량 Mbps (In+Out 합계)</span>
@@ -10923,10 +10917,6 @@ function drawPingDevice(e, catLabel){
       if(openDrawerId===e.id) redrawIfaceSection(findEntity(e.id) || e, catLabel);
     }
   }
-  $$('.pm-link-chip[data-pm-jump]', $('#drawerBody')).forEach(chip=> chip.addEventListener('click', ()=>{
-    portMapSel = {deviceId: e.id, idx: chip.dataset.pmJump};
-    redrawIfaceSection(findEntity(e.id) || e, catLabel);
-  }));
   $$('.pm-open-peer', $('#drawerBody')).forEach(btn=> btn.addEventListener('click', ()=> openPeerSwitchPort(btn.dataset.peer, btn.dataset.peerPort)));
   const pmInput = document.getElementById('portmap-mac-search');
   if(pmInput){
