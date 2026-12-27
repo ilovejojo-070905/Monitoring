@@ -314,7 +314,7 @@
   .pcf-pc{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left}
   .pcf-pc b{font-size:13px;color:var(--text)}
   .pcf-pc span{font-size:12px;color:var(--text-faint)}
-  .pcf-meters{display:grid;grid-template-columns:repeat(3,56px);gap:0 8px;justify-content:center;font-size:12px}
+  .pcf-meters{display:grid;grid-template-columns:repeat(3,56px);gap:0 20px;justify-content:center;font-size:12px}
   .pcf-meter{display:flex;flex-direction:column;gap:3px;min-width:0}
   .pcf-meter > div{display:flex;justify-content:space-between;align-items:baseline;gap:4px;line-height:1.1}
   .pcf-meter > div > span{color:var(--text-faint)}
@@ -4782,9 +4782,9 @@ function renderPcfList(){
       <td><div class="pcf-meters">${meter('CPU', x.cpu, x.cpu, x.cpu!=null && x.cpu>=90)}${meter('메모리', x.mem, x.mem, x.mem!=null && x.mem>=90)}${meter('C:', x.diskFreePct, x.diskFreePct==null ? 0 : 100 - x.diskFreePct, x.diskFreePct!=null && x.diskFreePct<10)}</div></td>
       <td style="white-space:nowrap">${x.wireless ? `📶 무선 ${x.wifiSignal!=null ? `<span style="color:${x.wifiSignal<40?'var(--warn)':'inherit'};font-weight:${x.wifiSignal<40?800:500}">${fmt0(x.wifiSignal)}%</span>` : ''}` : (x.linkMbps ? `🔌 유선 <span style="color:${x.linkMbps<=100?'var(--warn)':'inherit'};font-weight:${x.linkMbps<=100?800:500}">${x.linkMbps>=1000 ? fmt0(x.linkMbps/1000)+'G' : fmt0(x.linkMbps)+'M'}</span>` : dash)}</td>
       <td style="white-space:nowrap">${x.gwLoss ? `<span style="color:var(--warn);font-weight:800">손실 ${fmt0(x.gwLoss)}%</span>` : (x.gwMs!=null ? `<span style="color:${x.gwMs>50?'var(--warn)':'inherit'};font-weight:${x.gwMs>50?800:500}">${fmt1(x.gwMs)}ms</span>` : dash)}</td>
-      <td style="max-width:260px">${!x.online ? '<span style="color:var(--text-faint);font-size:12px">보고 없음</span>' : issues.length ? issues.map(t=>`<span class="pcf-badge">${escapeHtml(t)}</span>`).join('') : '<span class="pcf-ok">✓ 정상</span>'}${x.events24h ? `<div style="font-size:12px;color:var(--text-faint);margin-top:2px">24시간 동안 느려짐 ${x.events24h}회</div>` : ''}</td>
+      <td style="max-width:260px;min-width:130px;white-space:normal">${!x.online ? '<span style="color:var(--text-faint);font-size:12px">보고 없음</span>' : issues.length ? issues.map(t=>`<span class="pcf-badge">${escapeHtml(t)}</span>`).join('') : '<span class="pcf-ok">✓ 정상</span>'}${x.events24h ? `<div style="font-size:12px;color:var(--text-faint);margin-top:2px">24시간 동안 느려짐 ${x.events24h}회</div>` : ''}</td>
       <td style="white-space:nowrap;color:var(--text-dim)">${x.lastSeen ? timeAgo(new Date(x.lastSeen)) : '-'}</td>
-      ${CURRENT_ROLE === 'ADMIN' ? `<td><button type="button" class="btn" data-pcf-del="${escapeHtml(x.id)}" data-pcf-name="${escapeHtml(x.hostname||'')}" title="PC 목록에서 삭제" style="font-size:12px;padding:3px 8px;color:#ff6b84;border-color:rgba(239,59,92,.55)">삭제</button></td>` : ''}</tr>`;
+      ${CURRENT_ROLE === 'ADMIN' ? `<td><button type="button" class="btn" data-pcf-del="${escapeHtml(x.id)}" data-pcf-name="${escapeHtml(x.hostname||'')}" title="PC 목록에서 삭제" style="font-size:12px;padding:3px 6px;color:#ff6b84;border-color:rgba(239,59,92,.55)">삭제</button></td>` : ''}</tr>`;
     }).join('')}
   </tbody></table>`;
   box.querySelectorAll('button[data-pcf-del]').forEach(b=>b.addEventListener('click', ev=>{ ev.stopPropagation(); pcfDeletePc(b.dataset.pcfDel, b.dataset.pcfName); }));
