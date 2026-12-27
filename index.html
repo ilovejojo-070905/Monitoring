@@ -306,14 +306,15 @@
   .chip-btn.pcf-stat.active{background:color-mix(in srgb, var(--pcf-c) 12%, var(--surface-2));border-color:var(--pcf-c);box-shadow:0 3px 12px color-mix(in srgb, var(--pcf-c) 25%, transparent)}
   .pcf-stat-n{font:800 24px/1.1 var(--font-mono);color:var(--pcf-c)}
   .pcf-stat-l{font-size:13px;font-weight:700;color:var(--text-dim)}
-  table.data.pcf-list-table tbody td{padding-top:7px;padding-bottom:7px;vertical-align:middle}
+  table.data.pcf-list-table tbody td{padding:7px 8px;vertical-align:middle}
+  table.data.pcf-list-table thead th{padding-left:8px;padding-right:8px}
   table.data.pcf-list-table tbody tr{cursor:pointer}
   table.data.pcf-list-table tbody tr.pcf-issue td:first-child{box-shadow:inset 4px 0 0 var(--warn)}
   table.data.pcf-list-table tbody tr.pcf-off{opacity:.55}
   .pcf-pc{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left}
   .pcf-pc b{font-size:13px;color:var(--text)}
   .pcf-pc span{font-size:12px;color:var(--text-faint)}
-  .pcf-meters{display:grid;grid-template-columns:repeat(3,62px);gap:0 10px;justify-content:center;font-size:12px}
+  .pcf-meters{display:grid;grid-template-columns:repeat(3,56px);gap:0 8px;justify-content:center;font-size:12px}
   .pcf-meter{display:flex;flex-direction:column;gap:3px;min-width:0}
   .pcf-meter > div{display:flex;justify-content:space-between;align-items:baseline;gap:4px;line-height:1.1}
   .pcf-meter > div > span{color:var(--text-faint)}
@@ -821,7 +822,7 @@
     </button>
     <button class="nav-item" data-view="pcfinder">
       <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8"><rect x="3" y="4" width="14" height="10" rx="1.5"/><path d="M7 18h6M10 14v4"/><circle cx="18" cy="16" r="3"/><path d="m20.2 18.2 1.8 1.8"/></svg>
-      PC 찾기 (사용자 PC 진단)
+      <span style="display:flex;flex-direction:column;line-height:1.3">PC 찾기<span>(사용자 PC 진단)</span></span>
     </button>
     </div></div>
 
@@ -4645,7 +4646,7 @@ function renderPcFinderSkeleton(){
         <div style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <select id="pcf-list-group" title="부서·위치 그룹으로 거르기 (PC 그룹 메뉴에서 만든 그룹)" style="max-width:240px;display:none"><option value="">전체 그룹</option></select>
           <div class="search-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-            <input id="pcf-list-q" placeholder="PC 이름 / 사용자 / IP / 그룹"></div>
+            <input id="pcf-list-q" placeholder="PC 이름·사용자·IP·그룹·운영체제" style="min-width:250px"></div>
         </div>
       </div>
       <div class="pcf-stats" id="pcf-list-filter">
@@ -4709,6 +4710,10 @@ function pcfHasIssue(x){
     || !!x.gwLoss || (x.gwMs!=null && x.gwMs>50)
     || (x.wireless && x.wifiSignal!=null && x.wifiSignal<40) || (!x.wireless && x.linkMbps && x.linkMbps<=100);
 }
+// 운영체제 표시: 에이전트가 보낸 이름(예: "Windows 11", "Microsoft Windows 10 Pro")에서 "Microsoft "만 뗀다.
+function pcfOsText(os){
+  return String(os||'').replace(/^Microsoft\s+/i, '').trim() || '-';
+}
 // 목록의 "점검 결과" 배지 -- pcfHasIssue와 같은 기준을 사람이 읽는 말로.
 function pcfIssueList(x){
   if(!x.online) return [];
@@ -4747,7 +4752,7 @@ function renderPcfList(){
   $$('#pcf-list-filter .chip-btn').forEach(b=>{ b.innerHTML = `<span class="pcf-stat-n">${fmt0(cnt[b.dataset.f])}</span><span class="pcf-stat-l">${label[b.dataset.f]}${b.dataset.f==='all' ? ' PC' : ''}</span>`; });
   const pass = {all:()=>true, online:x=>x.online, offline:x=>!x.online, issue:pcfHasIssue}[PCF_FILTER] || (()=>true);
   // 이상 있는 PC → 온라인 → 이름 순
-  const items = all.filter(pass).filter(x=>!q || [x.hostname,x.user,x.ip,x.group].some(v=>String(v||'').toLowerCase().includes(q)))
+  const items = all.filter(pass).filter(x=>!q || [x.hostname,x.user,x.ip,x.group,x.os].some(v=>String(v||'').toLowerCase().includes(q)))
     .sort((a,b)=> (pcfHasIssue(b)-pcfHasIssue(a)) || ((b.online?1:0)-(a.online?1:0)) || String(a.hostname||'').localeCompare(String(b.hostname||''), 'ko'));
   $('#pcf-list-sub').textContent = `${PCF_LIST.total}대 중 ${PCF_LIST.online}대 온라인 · 1분마다 보고 · 행을 누르면 진단 결과 창이 열립니다`;
   const pager = $('#pcf-list-pager'); if(pager) pager.innerHTML = '';
@@ -4767,12 +4772,13 @@ function renderPcfList(){
   // 자원: 작은 막대 3줄(CPU·메모리 = 사용률, C: = 여유 공간이라 막대는 쓴 만큼). 기준 넘으면 주황.
   const meter = (label, val, used, bad) => `<div class="pcf-meter"><div><span>${label}</span>${val==null ? '<em style="color:var(--text-faint)">-</em>'
     : `<em style="color:${bad ? 'var(--warn)' : 'inherit'};font-weight:${bad ? 800 : 500}">${fmt0(val)}%</em>`}</div><i>${val==null ? '' : `<b style="width:${Math.max(2, Math.min(100, used))}%;background:${bad ? 'var(--warn)' : 'var(--good)'}"></b>`}</i></div>`;
-  box.innerHTML = `<table class="data pcf-table pcf-list-table" style="width:100%;font-size:13px"><thead><tr><th style="text-align:left;padding-left:18px">PC 이름 / 사용자</th><th>IP</th><th>CPU · 메모리 · C: 여유</th><th>연결</th><th>게이트웨이</th><th>점검 결과</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
+  box.innerHTML = `<table class="data pcf-table pcf-list-table" style="width:100%;font-size:13px"><thead><tr><th style="text-align:left;padding-left:18px">PC 이름 / 사용자</th><th>IP</th><th>운영체제</th><th>CPU · 메모리 · C: 여유</th><th>연결</th><th>게이트웨이</th><th>점검 결과</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
     ${shown.map(x=>{
       const issues = pcfIssueList(x);
       return `<tr data-pcf-q="${escapeHtml(x.ip||x.hostname||'')}" class="${issues.length ? 'pcf-issue' : ''}${x.online ? '' : ' pcf-off'}" title="누르면 진단 결과 창이 열립니다">
       <td style="padding-left:18px"><div class="pcf-pc-row"><span class="pcf-dot" title="${x.online ? '온라인' : '오프라인'}" style="background:${x.online ? 'var(--good)' : 'var(--text-faint)'}"></span><div class="pcf-pc"><b>${escapeHtml(x.hostname||'-')}</b><span>${escapeHtml([x.user, pcfShowGroup ? x.group : ''].filter(Boolean).join(' · ') || '-')}${x.online ? '' : ' · 오프라인'}</span></div></div></td>
       <td class="mono">${escapeHtml(x.ip||'-')}</td>
+      <td style="white-space:nowrap" title="${escapeHtml(x.os||'')}">${x.os ? escapeHtml(pcfOsText(x.os)) : dash}</td>
       <td><div class="pcf-meters">${meter('CPU', x.cpu, x.cpu, x.cpu!=null && x.cpu>=90)}${meter('메모리', x.mem, x.mem, x.mem!=null && x.mem>=90)}${meter('C:', x.diskFreePct, x.diskFreePct==null ? 0 : 100 - x.diskFreePct, x.diskFreePct!=null && x.diskFreePct<10)}</div></td>
       <td style="white-space:nowrap">${x.wireless ? `📶 무선 ${x.wifiSignal!=null ? `<span style="color:${x.wifiSignal<40?'var(--warn)':'inherit'};font-weight:${x.wifiSignal<40?800:500}">${fmt0(x.wifiSignal)}%</span>` : ''}` : (x.linkMbps ? `🔌 유선 <span style="color:${x.linkMbps<=100?'var(--warn)':'inherit'};font-weight:${x.linkMbps<=100?800:500}">${x.linkMbps>=1000 ? fmt0(x.linkMbps/1000)+'G' : fmt0(x.linkMbps)+'M'}</span>` : dash)}</td>
       <td style="white-space:nowrap">${x.gwLoss ? `<span style="color:var(--warn);font-weight:800">손실 ${fmt0(x.gwLoss)}%</span>` : (x.gwMs!=null ? `<span style="color:${x.gwMs>50?'var(--warn)':'inherit'};font-weight:${x.gwMs>50?800:500}">${fmt1(x.gwMs)}ms</span>` : dash)}</td>
