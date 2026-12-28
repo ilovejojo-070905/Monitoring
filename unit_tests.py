@@ -5932,7 +5932,8 @@ def test_switch_link_ports():
           and "portchannel:'po'" in html and "String(m.lag)===String(f.idx)) add(m, f.name)" in html
           and 'if(l.endpoint) return;' in html and 'function findIfaceByPortName(ifaces, name)' in html
           and "s.replace(/\\.\\d+$/, '')" in html
-          and "if(found && found.physical!==false) return found;" in html and "String(u.name||'').startsWith(f.name+'.')" in html)
+          and "if(found && found.physical!==false) return found;" in html and "String(u.name||'').startsWith(f.name+'.')" in html
+          and "escapeHtml(m.ip || nd.ip)" in html and "(NETS.find(n=>n.id===l.peerId)||{}).ip" in html)
 
 
 def test_bulk_device_group():
