@@ -7333,13 +7333,13 @@ async function renderLogins(force){
   const html = `
     ${d.pending.map(p=>`<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px 14px;margin-bottom:10px;border:1px solid var(--warn);border-radius:8px;background:var(--warn-soft)">
       <div style="text-align:center"><div style="font-size:13px;color:var(--text-dim)">확인 번호</div><b class="mono" style="font-size:22px">${escapeHtml(p.code)}</b></div>
-      <div style="flex:1;min-width:200px;font-size:13px;line-height:1.6"><b>${escapeHtml(p.username)}</b> (${escapeHtml(p.role)}) 계정이 로그인 승인을 기다립니다<br>
+      <div style="flex:1;min-width:200px;font-size:13px;line-height:1.6"><b>${escapeHtml(p.username)}</b> 계정(권한: ${escapeHtml(ROLE_LABEL[p.role]||p.role)})이 로그인 승인을 기다립니다<br>
         <span class="mono">${escapeHtml(p.ip)}</span> · ${escapeHtml(p.client)} · ${fmtWhen(p.createdAt)}<br>이유: ${p.reasons.map(escapeHtml).join(', ')}<br>
         <b>본인에게 직접 연락해 상대 화면의 번호가 같은지 확인한 뒤 승인하세요.</b></div>
       <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-login-act="approve" data-id="${escapeHtml(p.id)}">승인</button>
         <button type="button" class="btn" data-login-act="deny" data-id="${escapeHtml(p.id)}">거절</button></div></div>`).join('')}
-    <div class="table-wrap"><table class="data"><thead><tr><th>계정</th><th>위치(IP)</th><th>PC 보안</th><th>브라우저</th><th>확인 방법</th><th>로그인</th><th>마지막 사용</th><th></th></tr></thead><tbody>${d.sessions.map(s=>`
-      <tr><td>${escapeHtml(s.username)} <span style="font-size:13px;color:var(--text-dim)">${escapeHtml(s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td style="font-size:13px">${devPill(s.device)}</td><td>${escapeHtml(s.client||'-')}</td>
+    <div class="table-wrap"><table class="data"><thead><tr><th>계정</th><th>권한</th><th>위치(IP)</th><th>PC 보안</th><th>브라우저</th><th>확인 방법</th><th>로그인</th><th>마지막 사용</th><th></th></tr></thead><tbody>${d.sessions.map(s=>`
+      <tr><td><b>${escapeHtml(s.username)}</b></td><td><span class="pill neutral">${escapeHtml(ROLE_LABEL[s.role]||s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td style="font-size:13px">${devPill(s.device)}</td><td>${escapeHtml(s.client||'-')}</td>
         <td style="font-size:13px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:13px">${fmtWhen(s.createdAt)}</td><td style="font-size:13px">${ago(s.lastSeen)}</td>
         <td>${s.id===d.current ? '<span class="pill good">지금 이 화면</span>' : `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-login-act="end" data-id="${escapeHtml(s.id)}" data-who="${escapeHtml(s.username)} (${escapeHtml(s.ip||'-')})">종료</button>`}</td></tr>`).join('')}</tbody></table></div>`;
   if(html === loginsShown || uiPointerActive) return;
