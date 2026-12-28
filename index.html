@@ -1585,6 +1585,11 @@ function macEntriesForIface(deviceId, ifIdx){
   const ent = typeof findEntity === 'function' ? findEntity(deviceId) : null;
   const f = ent && Array.isArray(ent.interfaces) ? ent.interfaces.find(i=>String(i.idx)===String(ifIdx)) : null;
   if(f && f.lag) return entries.filter(x=> String(x.if_index)===String(f.lag)).map(x=>({...x, viaLag: f.lagName || x.if_name || f.lag}));
+  // Juniper 등: MAC을 물리 포트(ge-0/0/0)가 아니라 그 논리 단위(ge-0/0/0.0)로 학습한다 -- 그 단위들의 MAC을 물리 포트에 보여준다.
+  if(f && f.name && Array.isArray(ent.interfaces)){
+    const units = new Set(ent.interfaces.filter(u=>u.physical===false && String(u.name||'').startsWith(f.name+'.') && /^\d+$/.test(String(u.name).slice(f.name.length+1))).map(u=>String(u.idx)));
+    if(units.size) return entries.filter(x=> units.has(String(x.if_index)));
+  }
   return direct;
 }
 // MAC 검색어 -> 판정 함수 (포트맵 검색과 네트워크 화면 검색이 같이 쓴다). 구분자는 아무거나
@@ -1623,13 +1628,18 @@ function portNameKey(name){
 function findIfaceByPortName(ifaces, name){
   if(!name || !Array.isArray(ifaces)) return null;
   const s = String(name);
-  const exact = ifaces.find(f=>String(f.name||'')===s);
-  if(exact) return exact;
   const k = portNameKey(s);
-  const byKey = ifaces.find(f=>portNameKey(f.name)===k);
-  if(byKey) return byKey;
+  const found = ifaces.find(f=>String(f.name||'')===s) || ifaces.find(f=>portNameKey(f.name)===k) || null;
+  // Juniper 등은 논리 단위(ge-0/0/0.0)가 인터페이스 목록에 따로 있다(물리 포트가 아님). 그걸 찾으면
+  // 포트맵 칸(물리 포트 ge-0/0/0)에 표시가 안 되므로, 같은 이름의 물리 포트가 있으면 그쪽으로
+  // (2026-12-28 "주니퍼는 스위치랑 연결된 포트가 보이질 않아").
+  if(found && found.physical!==false) return found;
   const base = s.replace(/\.\d+$/, '');
-  return base!==s ? (ifaces.find(f=>String(f.name||'')===base) || ifaces.find(f=>portNameKey(f.name)===portNameKey(base)) || null) : null;
+  if(base!==s){
+    const phys = ifaces.find(f=>String(f.name||'')===base) || ifaces.find(f=>portNameKey(f.name)===portNameKey(base));
+    if(phys) return phys;
+  }
+  return found;
 }
 // 이 장비의 포트(idx)별 연결된 다른 스위치 목록 + 포트를 못 찾은 연결
 function switchLinksForDevice(e, ifaces){
@@ -10803,7 +10813,7 @@ function drawPingDevice(e, catLabel){
           const k = String(m.if_index);
           const own = ifaces.find(f=>String(f.idx)===k);
           const members = (lagMembersOf[k]||[]).filter(f=>physIfaces.includes(f));
-          const jump = physIfaces.find(f=>String(f.idx)===k) || members[0] || own;
+          const jump = physIfaces.find(f=>String(f.idx)===k) || members[0] || (own && own.physical===false && physIfaces.find(f=>String(own.name||'').startsWith(f.name+'.'))) || own;
           const portTxt = members.length ? `${m.if_name||k} (${members.map(f=>f.name).join(', ')})` : (m.if_name || (own && own.name) || k || '-');
           return `<div class="pm-hit-row" ${jump ? `data-pm-jump="${escapeHtml(jump.idx)}"` : ''} style="display:grid;grid-template-columns:150px 110px 70px 1fr;gap:8px;padding:5px 10px;border-bottom:1px solid var(--border);${jump?'cursor:pointer':''}" title="${jump ? '눌러서 이 포트 상세 보기' : ''}">
             <span class="mono">${escapeHtml(m.mac)}</span><span class="mono" style="color:var(--info)">${escapeHtml(m.ip||'')}</span><span style="color:var(--text-dim)">${m.vlan_id!=null ? 'VLAN '+escapeHtml(m.vlan_id) : ''}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(portTxt)}</span></div>`;
