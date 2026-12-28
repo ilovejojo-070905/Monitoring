@@ -274,6 +274,9 @@
   /* PC 찾기 표(사용자 요청 2026-12-10): 머리글 흰색·조금 크게, 머리글·내용 가운데 정렬 */
   table.data.pcf-table thead th{color:#fff;font-size:13px;font-weight:700;text-transform:none;letter-spacing:0;text-align:center}
   table.data.pcf-table tbody td{text-align:center}
+  /* 로그인 승인·세션 표(2026-12-28 "메뉴랑 admin, 관리자 ... 정렬이 맞지 않아"): 권한·PC 보안 배지 글자가 머리글보다
+     안쪽에서 시작해 어긋나 보였다 -- 머리글·내용 모두 가운데 정렬 */
+  table.data.logins-table thead th, table.data.logins-table tbody td{text-align:center}
   /* PC 찾기 진단 결과 상세창 -- 결과를 화면 아래에 붙이지 않고 띄운다(PC 수백 대 목록과 섞이지 않게) */
   #pcfDetailModal{width:min(1180px,95vw);height:min(900px,92vh);padding:0;z-index:58;display:flex;flex-direction:column;overflow:hidden;
     background:var(--bg-elevated);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.14);box-shadow:0 30px 70px rgba(0,0,0,.35)}
@@ -7361,7 +7364,7 @@ async function renderLogins(force){
         <b>본인에게 직접 연락해 상대 화면의 번호가 같은지 확인한 뒤 승인하세요.</b></div>
       <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-login-act="approve" data-id="${escapeHtml(p.id)}">승인</button>
         <button type="button" class="btn" data-login-act="deny" data-id="${escapeHtml(p.id)}">거절</button></div></div>`).join('')}
-    <div class="table-wrap"><table class="data"><thead><tr>${[['user','계정'],['role','권한'],['ip','위치(IP)'],['sec','PC 보안'],['client','브라우저'],['how','확인 방법'],['login','로그인'],['last','마지막 사용']].map(([k,t])=>
+    <div class="table-wrap"><table class="data logins-table"><thead><tr>${[['user','계정'],['role','권한'],['ip','위치(IP)'],['sec','PC 보안'],['client','브라우저'],['how','확인 방법'],['login','로그인'],['last','마지막 사용']].map(([k,t])=>
       `<th data-lsort="${k}" style="cursor:pointer;user-select:none" title="눌러서 정렬">${t}<span class="sort-arrow">${LOGINS_SORT.col===k ? (LOGINS_SORT.dir===1 ? ' ▲' : ' ▼') : ''}</span></th>`).join('')}<th></th></tr></thead><tbody id="logins-tbody">${sortLogins(d.sessions, how).map(s=>`
       <tr><td><b>${escapeHtml(s.username)}</b></td><td><span class="pill neutral">${escapeHtml(ROLE_LABEL[s.role]||s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td style="font-size:13px">${devPill(s.device)}</td><td>${escapeHtml(s.client||'-')}</td>
         <td style="font-size:13px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:13px">${fmtWhen(s.createdAt)}</td><td style="font-size:13px">${ago(s.lastSeen)}</td>
