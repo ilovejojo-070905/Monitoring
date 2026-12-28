@@ -7317,6 +7317,29 @@ function devPill(d){
 /* 의심 로그인 대응: 승인 대기 + 접속 중인 세션 (2026-12-20). 실시간 갱신이 1초마다 부르므로 5초에 한 번만 읽고,
    승인 대기 수가 바뀌면 바로 읽는다. 내용이 같으면 다시 그리지 않는다(누르는 순간 버튼이 바뀌지 않게). */
 let PENDING_LOGINS = 0, loginsSeenAt = 0, loginsSeenCount = -1, loginsShown = '';
+// 접속 중인 세션 정렬(2026-12-28 "네트워크 장비 상태·장비명 정렬하듯이"): 머리글을 누르면 오름/내림차순.
+const LOGINS_SORT = {col:null, dir:1};
+function loginsSortKey(s, col, how){
+  switch(col){
+    case 'user': return String(s.username||'').toLowerCase();
+    case 'role': return ({ADMIN:0, OPERATOR:1, VIEWER:2})[s.role] ?? 9;
+    case 'ip': return (s.ip||'').split('.').map(Number).reduce((n,p,i)=> isNaN(p) ? n : n + p*Math.pow(1000,3-i), 0);
+    case 'sec': return ({crit:0, warn:1, unknown:2, good:3, server:4})[(s.device||{}).state] ?? 9;
+    case 'client': return String(s.client||'').toLowerCase();
+    case 'how': return String(how[s.method]||s.method||'');
+    case 'login': return s.createdAt||0;
+    case 'last': return s.lastSeen||0;
+  }
+  return '';
+}
+function sortLogins(list, how){
+  const {col, dir} = LOGINS_SORT;
+  if(!col) return list;
+  return [...list].sort((a,b)=>{
+    const x = loginsSortKey(a, col, how), y = loginsSortKey(b, col, how);
+    return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y), 'ko')) * dir;
+  });
+}
 async function renderLogins(force){
   const card = $('#logins-card'); if(!card) return;
   if(!force && Date.now() - loginsSeenAt < 5000 && loginsSeenCount === PENDING_LOGINS) return;
@@ -7338,13 +7361,19 @@ async function renderLogins(force){
         <b>본인에게 직접 연락해 상대 화면의 번호가 같은지 확인한 뒤 승인하세요.</b></div>
       <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-login-act="approve" data-id="${escapeHtml(p.id)}">승인</button>
         <button type="button" class="btn" data-login-act="deny" data-id="${escapeHtml(p.id)}">거절</button></div></div>`).join('')}
-    <div class="table-wrap"><table class="data"><thead><tr><th>계정</th><th>권한</th><th>위치(IP)</th><th>PC 보안</th><th>브라우저</th><th>확인 방법</th><th>로그인</th><th>마지막 사용</th><th></th></tr></thead><tbody>${d.sessions.map(s=>`
+    <div class="table-wrap"><table class="data"><thead><tr>${[['user','계정'],['role','권한'],['ip','위치(IP)'],['sec','PC 보안'],['client','브라우저'],['how','확인 방법'],['login','로그인'],['last','마지막 사용']].map(([k,t])=>
+      `<th data-lsort="${k}" style="cursor:pointer;user-select:none" title="눌러서 정렬">${t}<span class="sort-arrow">${LOGINS_SORT.col===k ? (LOGINS_SORT.dir===1 ? ' ▲' : ' ▼') : ''}</span></th>`).join('')}<th></th></tr></thead><tbody id="logins-tbody">${sortLogins(d.sessions, how).map(s=>`
       <tr><td><b>${escapeHtml(s.username)}</b></td><td><span class="pill neutral">${escapeHtml(ROLE_LABEL[s.role]||s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td style="font-size:13px">${devPill(s.device)}</td><td>${escapeHtml(s.client||'-')}</td>
         <td style="font-size:13px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:13px">${fmtWhen(s.createdAt)}</td><td style="font-size:13px">${ago(s.lastSeen)}</td>
         <td>${s.id===d.current ? '<span class="pill good">지금 이 화면</span>' : `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-login-act="end" data-id="${escapeHtml(s.id)}" data-who="${escapeHtml(s.username)} (${escapeHtml(s.ip||'-')})">종료</button>`}</td></tr>`).join('')}</tbody></table></div>`;
   if(html === loginsShown || uiPointerActive) return;
   loginsShown = html;
   $('#logins-body').innerHTML = html;
+  $$('#logins-body th[data-lsort]').forEach(th=> th.addEventListener('click', ()=>{
+    const k = th.dataset.lsort;
+    if(LOGINS_SORT.col===k) LOGINS_SORT.dir *= -1; else { LOGINS_SORT.col = k; LOGINS_SORT.dir = 1; }
+    renderLogins(true).then(()=> flashTbody('logins-tbody'));
+  }));
   $$('#logins-body [data-login-act]').forEach(b=> b.addEventListener('click', async ()=>{
     const act = b.dataset.loginAct, msg = $('#logins-msg');
     if(act === 'end' && !confirm(`${b.dataset.who} 세션을 종료할까요?\n그 화면은 바로 로그인 창으로 돌아갑니다.`)) return;
