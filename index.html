@@ -306,16 +306,19 @@
   .chip-btn.pcf-stat.active{background:color-mix(in srgb, var(--pcf-c) 12%, var(--surface-2));border-color:var(--pcf-c);box-shadow:0 3px 12px color-mix(in srgb, var(--pcf-c) 25%, transparent)}
   .pcf-stat-n{font:800 24px/1.1 var(--font-mono);color:var(--pcf-c)}
   .pcf-stat-l{font-size:13px;font-weight:700;color:var(--text-dim)}
-  table.data.pcf-list-table tbody td{padding:7px 8px;vertical-align:middle}
-  table.data.pcf-list-table thead th{padding-left:8px;padding-right:8px}
+  table.data.pcf-list-table tbody td{padding:7px 6px;vertical-align:middle}
+  table.data.pcf-list-table thead th{padding-left:6px;padding-right:6px}
   table.data.pcf-list-table tbody tr{cursor:pointer}
   table.data.pcf-list-table tbody tr.pcf-issue td:first-child{box-shadow:inset 4px 0 0 var(--warn)}
   table.data.pcf-list-table tbody tr.pcf-off{opacity:.55}
   .pcf-pc{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left}
   .pcf-pc b{font-size:13px;color:var(--text)}
   .pcf-pc span{font-size:12px;color:var(--text-faint)}
-  .pcf-meters{display:grid;grid-template-columns:repeat(3,56px);gap:0 20px;justify-content:center;font-size:12px}
-  .pcf-meter{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .pcf-meters{display:grid;grid-template-columns:repeat(3,94px);gap:0;justify-content:center;font-size:12px}
+  /* 사용자 요청(2026-12-28 "간격이 좁아 조금 더"): "메모리 58%"가 칸(56px)보다 길어 붙어 보였다 --
+     칸을 넓히고 칸 사이에 옅은 세로줄 + 양쪽 여백 */
+  .pcf-meter{display:flex;flex-direction:column;gap:3px;min-width:0;padding:0 12px}
+  .pcf-meter + .pcf-meter{border-left:1px solid color-mix(in srgb, var(--text-faint) 35%, transparent)}
   .pcf-meter > div{display:flex;justify-content:space-between;align-items:baseline;gap:4px;line-height:1.1}
   .pcf-meter > div > span{color:var(--text-faint)}
   .pcf-meter > div > em{font-style:normal;font-family:var(--font-mono)}
