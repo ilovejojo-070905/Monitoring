@@ -67,6 +67,41 @@ def virtual_gateway_kind(mac):
     return next((kind for rx, kind in _VIRTUAL_GW if m and rx.match(m)), None)
 
 
+_PORT_SUFFIX_RE = re.compile(r'\s+interface$', re.I)
+_JUNOS_UNIT_RE = re.compile(r'^((?:ge|xe|et|mge|fe)-\d+/\d+/\d+)\.\d+$')
+
+
+def lldp_port_name(p):
+    """LLDP가 알려준 포트 이름 정리: HPE Comware는 포트 설명 "GigabitEthernet1/0/3 Interface"를
+    보내서(2026-12-28 현장) 포트맵 포트 이름(GigabitEthernet1/0/3)과 맞지 않았다."""
+    return _PORT_SUFFIX_RE.sub('', str(p or '').strip())
+
+
+def phys_port_name(p):
+    """Junos 논리 단위(ge-0/0/0.0) -> 실제 포트(ge-0/0/0). 지도·포트맵 표시용."""
+    m = _JUNOS_UNIT_RE.match(str(p or ''))
+    return m.group(1) if m else (p or '')
+
+
+def drop_relayed_lldp(rows):
+    """한 포트에 LLDP 이웃이 여럿이고 그중 하나는 서로 확인(양쪽 다 봄)됐으면, 한쪽만 본 나머지는
+    가운데 스위치가 LLDP를 그대로 넘겨준 것(그 너머 장비)이라 뺀다.
+    2026-12-28 현장: Arbua 1번 포트에 HPE(서로 확인)와 cisco(한쪽만)가 함께 보여 Arbua-cisco 직결로
+    잘못 그려졌다(실제는 cisco 23 - HPE 1, HPE 3 - Arbua 1)."""
+    pairs = {(r.get('from_device_id'), r.get('to_device_id')) for r in rows}
+    two_way = {p for p in pairs if (p[1], p[0]) in pairs}
+    by_port = {}
+    for r in rows:
+        by_port.setdefault((r.get('from_device_id'), r.get('local_port') or ''), set()).add(r.get('to_device_id'))
+    out = []
+    for r in rows:
+        a, b, lp = r.get('from_device_id'), r.get('to_device_id'), r.get('local_port') or ''
+        if lp and (a, b) not in two_way and any((a, c) in two_way for c in by_port.get((a, lp), ()) if c != b):
+            continue
+        out.append(r)
+    return out
+
+
 def net_mac_owners(net_devices, mac_ip, identities):
     """MAC -> 네트워크 장비 id. 장비가 알려준 자기 MAC(LLDP/표준 SNMP)과 장비 관리 IP의 ARP MAC.
     두 장비가 같은 MAC을 가지면(가상 MAC 등) 헷갈리므로 넣지 않는다. 정확히 같은 MAC만(범위 추정 안 함)."""
@@ -165,6 +200,8 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
     # 이중화(2026-12-27): 두 장비 사이 케이블이 여러 개면(스택 1번·2번에서 하나씩, STP가 한쪽을 막는
     # 구성 등) LLDP가 포트마다 한 줄씩 알려 준다. 지도에는 선 하나만 그리되(aPort/bPort = 대표 포트),
     # pairs에 모든 포트 짝을 담아 포트맵에서 대기 포트까지 연결 포트로 표시한다.
+    lldp_rows = drop_relayed_lldp([dict(r, local_port=lldp_port_name(r.get('local_port')),
+                                        remote_port=lldp_port_name(r.get('remote_port'))) for r in lldp_rows])
     lldp_seen = {}
     for r in sorted(lldp_rows, key=lambda r: (str(r.get('local_port') or ''), str(r.get('remote_port') or ''))):
         a, b = r.get('from_device_id'), r.get('to_device_id')
@@ -197,6 +234,12 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
                 trunk.add((l['a'], p['aPort']))
             if p['bPort']:
                 trunk.add((l['b'], p['bPort']))
+
+    # 지도·포트맵에는 실제 포트 이름으로(Junos ge-0/0/0.0 -> ge-0/0/0). trunk는 위에서 원래 이름으로 이미 만듦.
+    for l in links.values():
+        l['aPort'], l['bPort'] = phys_port_name(l['aPort']), phys_port_name(l['bPort'])
+        if l.get('pairs'):
+            l['pairs'] = [{'aPort': phys_port_name(p['aPort']), 'bPort': phys_port_name(p['bPort'])} for p in l['pairs']]
 
     # 3) 서버·DB·설비 장비를 스위치에
     for did, d in dev.items():

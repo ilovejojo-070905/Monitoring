@@ -6527,6 +6527,18 @@ def test_topology_own_macs_without_lldp():
     check('OM7 게이트웨이 가상 MAC 종류(HSRP v1/v2, VRRP, GLBP)',
           [topology.virtual_gateway_kind(x) for x in ('00:00:0C:07:AC:05', '0000.0c9f.f001', '00:00:5e:00:01:0a', '00:07:b4:00:01:02', '00:aa:bb:00:00:01')]
           == ['HSRP', 'HSRP', 'VRRP', 'GLBP', None])
+    # OM8 (2026-12-28 현장): cisco 23 - HPE 1, HPE 3 - Arbua 1 구성에서 HPE가 cisco LLDP를 넘겨줘 Arbua 1번에
+    # cisco도 보였다 -> Arbua-cisco 직결로 그리지 않는다. HPE 포트 이름 " Interface" 꼬리, Junos ".0" 단위 정리.
+    devs = [{'id': i, 'category': 'net', 'name': i, 'ip': ''} for i in ('cs', 'hp', 'ar', 'jn')]
+    lldp = [{'from_device_id': 'hp', 'to_device_id': 'ar', 'local_port': 'GigabitEthernet1/0/3 Interface', 'remote_port': '1'},
+            {'from_device_id': 'ar', 'to_device_id': 'hp', 'local_port': '1', 'remote_port': 'GigabitEthernet1/0/3 Interface'},
+            {'from_device_id': 'ar', 'to_device_id': 'cs', 'local_port': '1', 'remote_port': 'GigabitEthernet1/0/23'}]
+    idents = {'cs': {'own_macs': '00:cc:00:00:00:17'}, 'jn': {'own_macs': '00:dd:00:00:00:41'}}
+    macs = [{'device_id': 'jn', 'mac': '00:cc:00:00:00:17', 'if_name': 'ge-0/0/0.0', 'last_seen': 1},
+            {'device_id': 'cs', 'mac': '00:dd:00:00:00:41', 'if_name': 'GigabitEthernet1/0/15', 'last_seen': 1}]
+    got = {(l['a'], l['aPort'], l['b'], l['bPort']) for l in topology.compute_links(devs, macs, [], lldp, idents) if not l['endpoint']}
+    check('OM8 넘겨받은 LLDP 이웃 제외 + HPE "Interface" 꼬리·Junos 논리 단위 이름 정리',
+          got == {('ar', '1', 'hp', 'GigabitEthernet1/0/3'), ('cs', 'GigabitEthernet1/0/15', 'jn', 'ge-0/0/0')}, got)
     storage.save_device_identity('om-dev', own_macs=['00:AA:BB:01:20:18', '00:aa:bb:01:20:00'])
     storage.save_device_identity('om-dev', sys_name='sw-om')
     got = storage.load_device_identities().get('om-dev') or {}
