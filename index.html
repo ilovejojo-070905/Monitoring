@@ -2691,10 +2691,10 @@ async function loadOverviewPc(){
 }
 // PC 보안 현황을 지정한 상태/검색어로 걸러서 연다 (다른 거르기 조건은 푼다).
 function openPcSecurity(filter, query){
+  switchView('pcsecurity');   // 화면에 들어올 때 검색어를 비우므로 먼저 연 다음 조건을 넣는다
   pcSecFilter = filter; pcSecQuery = (query||'').toLowerCase(); pcSecIssue = null; pcSecGroup = ''; pcSecPage = 0;
   const q = $('#pcsec-q'); if(q) q.value = query||'';
   const g = $('#pcsec-group'); if(g) g.value = '';
-  switchView('pcsecurity');
   if(PCSEC) renderPcSecList();
 }
 function renderOverview(){
@@ -7739,7 +7739,7 @@ function renderPcSecSkeleton(){
       <div id="pcsec-policy"></div>
     </div>`;
   $('#pcsec-refresh-btn').addEventListener('click', ()=>{ pcSecLoadedAt = 0; renderPcSec(); });
-  $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ pcSecFilter = b.dataset.f; pcSecPage = 0; renderPcSecList(); }));
+  $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ pcSecFilter = b.dataset.f; clearPcSecSearch(); renderPcSecList(); }));
   $('#pcsec-q').addEventListener('input', e=>{ pcSecQuery = e.target.value.trim().toLowerCase(); pcSecPage = 0; renderPcSecList(); });
   $('#pcsec-group').addEventListener('change', e=>{ pcSecGroup = e.target.value; pcSecPage = 0; renderPcSecList(); });
   const nb = $('#pcgrp-new'); if(nb) nb.addEventListener('click', ()=>pcGroupForm(null));
@@ -7750,6 +7750,8 @@ let PCGROUPS = null;
 const PCSEC_PAGE = LIST_PAGE_SIZE;
 const PCSEC_ISSUE_LABEL = {'av:crit':'백신 꺼짐', 'fw:crit':'방화벽 꺼짐', 'forbidden:crit':'금지 프로그램', 'avsig:warn':'백신 업데이트 오래됨',
   'fw:warn':'방화벽 일부 꺼짐', 'update:warn':'Windows 업데이트 오래됨', 'os:warn':'지원 종료 OS', 'bitlocker:warn':'BitLocker 미적용'};
+// 전체/위험/주의/… 이나 문제 항목 버튼을 누르거나 다른 화면에 갔다 오면 검색어를 비운다 -- 이벤트/장애와 같게(2026-12-29)
+function clearPcSecSearch(){ pcSecQuery = ''; pcSecPage = 0; const q = $('#pcsec-q'); if(q) q.value = ''; }
 const pcSecIssueKeys = p => (p.findings||[]).filter(f=>f.level!=='info').map(f=>`${f.key}:${f.level}`);
 function pcSecFiltered(){
   const pcs = (PCSEC && PCSEC.pcs) || [];
@@ -7776,7 +7778,7 @@ function renderPcSecIssues(){
   box.innerHTML = '<span style="font-size:13px;color:var(--text-dim);align-self:center">문제 항목별:</span>' + keys.map(k=>`<button type="button" class="chip-btn ${pcSecIssue===k?'active':''}" data-issue="${escapeHtml(k)}" title="눌러서 이 문제가 있는 PC만 보기">
       <span class="pill ${k.endsWith(':crit')?'crit':'warn'}" style="font-size:13px;padding:0 6px;margin-right:4px">${k.endsWith(':crit')?'위험':'주의'}</span>${escapeHtml(PCSEC_ISSUE_LABEL[k]||k)} <b>${cnt[k]}대</b></button>`).join('')
     + (pcSecIssue ? ' <button type="button" class="chip-btn" data-issue="">✕ 묶음 해제</button>' : '');
-  box.querySelectorAll('[data-issue]').forEach(b=>b.addEventListener('click', ()=>{ pcSecIssue = (b.dataset.issue && pcSecIssue!==b.dataset.issue) ? b.dataset.issue : null; pcSecPage = 0; renderPcSecList(); }));
+  box.querySelectorAll('[data-issue]').forEach(b=>b.addEventListener('click', ()=>{ pcSecIssue = (b.dataset.issue && pcSecIssue!==b.dataset.issue) ? b.dataset.issue : null; clearPcSecSearch(); renderPcSecList(); }));
 }
 async function renderPcSec(forcePolicy){
   if(!forcePolicy && Date.now() - pcSecLoadedAt < 60000) return;
@@ -11774,6 +11776,7 @@ function switchView(name){
   // 다시 들어왔을 때 빈 검색어로 새로 불러오게 한다. 안 그러면 검색창만
   // 비워진 채 이전 검색 결과가 그대로 남아있게 된다.
   if(name==='pcfinder' && currentView!==name && typeof pcfResetView==='function') pcfResetView();
+  if(name==='pcsecurity' && currentView!==name && pcSecQuery){ clearPcSecSearch(); if(PCSEC) renderPcSecList(); }
   if(name==='incidents' && currentView!==name){
     const hs = $('#dev-history-search'); if(hs) hs.value = '';
     incHistoryActive = false;
