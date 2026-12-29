@@ -242,6 +242,15 @@
   .kpi-label{font-size:16px;color:var(--text);font-weight:600}
   .kpi-value{font-size:22px;font-weight:700;font-family:var(--font-mono);letter-spacing:-.02em}
   .kpi-sub{display:flex;flex-direction:row;flex-wrap:wrap;gap:3px 10px;font-size:13px;font-family:var(--font-mono);white-space:nowrap}
+  /* 전체 현황 맨 위 칸(전체 장비·정상·주의·장애·미수집) 작게(2026-12-29): 이름과 숫자를 한 줄에, 보조 글자는 그 아래 */
+  #ov-kpis .kpi-card{gap:10px;padding:8px 12px}
+  #ov-kpis .kpi-icon{width:28px;height:28px;border-radius:7px}
+  #ov-kpis .kpi-icon svg{width:15px;height:15px}
+  #ov-kpis .kpi-body{flex:1;flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:0 8px}
+  #ov-kpis .kpi-label{font-size:13px;flex:1;white-space:nowrap}
+  #ov-kpis .kpi-value{font-size:17px;white-space:nowrap}
+  #ov-kpis .kpi-value span{font-size:11px !important}
+  #ov-kpis .kpi-sub{font-size:11px;font-family:inherit;flex-basis:100%;gap:0 5px}
   .kpi-sub .g{color:var(--good)} .kpi-sub .w{color:var(--warn)} .kpi-sub .c{color:var(--crit)}
 
   .pill{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;padding:3px 9px;border-radius:20px;white-space:nowrap}
@@ -1647,7 +1656,9 @@ function fitPageRows(){
     const table = wrap.querySelector('table'), tbody = table && table.tBodies[0], card = wrap.closest('.card'), main = wrap.closest('.main');
     if(!tbody || !card || !main) return;
     const ms = getComputedStyle(main);
-    const outer = (topbar ? topbar.offsetHeight : 0) + parseFloat(ms.paddingTop) + parseFloat(ms.paddingBottom);
+    // 카드 위에 화면 탭(네트워크 보안)이 있으면 그 높이도 뺀다(10 = .view 간격)
+    const tabs = wrap.closest('.view').querySelector(':scope > .subtabs');
+    const outer = (topbar ? topbar.offsetHeight : 0) + parseFloat(ms.paddingTop) + parseFloat(ms.paddingBottom) + (tabs ? tabs.offsetHeight + 10 : 0);
     // "N개 선택됨" 막대는 빼고 잰다 -- 체크할 때마다 줄 높이가 바뀌면 마우스 밑의 줄이 달라진다
     const selBar = card.querySelector('.select-bar');
     const selH = selBar && selBar.offsetHeight ? selBar.offsetHeight + 20 : 0;
@@ -5612,7 +5623,7 @@ const DEVICE_HISTORY_ACTION_LABEL = {
 // 어느 쪽인지 구분할 수 있어야 한다.
 const DEVICE_HISTORY_SRC_LABEL = {audit: 'InfraSight', syslog: '장비 직접접속'};
 let devHistoryPage = 1;
-const DEV_HISTORY_PAGE_SIZE = 50;
+const DEV_HISTORY_PAGE_SIZE = LIST_PAGE_SIZE;
 async function renderDeviceHistory(){
   const body = $('#dev-history-body');
   const pagEl = $('#dev-history-pagination');
@@ -5659,19 +5670,19 @@ async function renderDeviceHistory(){
     }
     return `
     <tr>
-      <td style="white-space:nowrap">${fmtWhen(h.ts)}</td>
+      <td title="${fmtWhen(h.ts)}">${fmtWhenShort(h.ts, true)}</td>
       <td class="mono">${escapeHtml(DEVICE_HISTORY_SRC_LABEL[h.src]||h.src)}</td>
       <td class="mono">${escapeHtml(h.username||'-')}</td>
       <td class="mono">${escapeHtml(h.source_ip||'-')}</td>
       <td class="name">${escapeHtml(h.device_name || h.device_id || '-')}</td>
       <td class="mono"${h.action==='LOGIN_FAILED'?' style="color:var(--crit)"':''}>${escapeHtml(DEVICE_HISTORY_ACTION_LABEL[h.action]||h.action)}</td>
-      <td${detailsTitle?` title="${escapeHtml(detailsTitle)}"`:''}>${escapeHtml(detailsDisplay)}</td>
+      <td title="${escapeHtml(detailsTitle || detailsDisplay)}">${escapeHtml(detailsDisplay)}</td>
     </tr>`;
   }).join('');
-  body.innerHTML = `<div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+  body.innerHTML = `<div class="table-wrap fit20"><table class="data reg-device-table fixed-cols-table dev-list">
     <colgroup>
-      <col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:11%">
-      <col style="width:14%"><col style="width:12%"><col style="width:31%">
+      <col style="width:13%"><col style="width:10%"><col style="width:9%"><col style="width:12%">
+      <col style="width:14%"><col style="width:15%"><col style="width:27%">
     </colgroup>
     <thead><tr><th>시각</th><th>경로</th><th>사용자</th><th>IP</th><th>대상 장비</th><th>작업</th><th>상세</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table></div>`;
@@ -5679,6 +5690,7 @@ async function renderDeviceHistory(){
   // 해줘")으로 ts 커서 기반 "더 보기" 대신 번호 페이지네이션으로 전환.
   const totalPages = Math.max(1, Math.ceil(total / DEV_HISTORY_PAGE_SIZE));
   renderPagination(pagEl, devHistoryPage, totalPages, (p)=>{ devHistoryPage = p; renderDeviceHistory(); });
+  fitPageRows();
 }
 function renderIncidents(){
   // ADMIN에게만 "접속/설정 이력" 탭을 보여주는 전환은 로그인 후 role을
@@ -8010,23 +8022,28 @@ const NAC_LABEL = {new:'미등록', approved:'허용', quarantined:'격리 중'}
 const NAC_PILL = {new:'warn', approved:'good', quarantined:'crit'};
 function renderNetSecSkeleton(){
   $('#view-netsec').innerHTML = `
-    <div class="card">
+    <div class="subtabs" id="netsec-tabs" role="tablist" aria-label="네트워크 보안" style="margin-bottom:0">
+      <button type="button" class="subtab" role="tab" data-tab="main">요약 · 격리</button>
+      <button type="button" class="subtab" role="tab" data-tab="devices">네트워크에 연결된 기기 <span class="tab-badge" id="netsec-tab-new" title="미등록 기기 수"></span></button>
+      <button type="button" class="subtab" role="tab" data-tab="snmp">장비 SNMP 보안 <span class="tab-badge" id="netsec-tab-snmp" title="위험·주의 장비 수"></span></button>
+    </div>
+    <div class="card" data-netsec-tab="main">
       <div class="card-head"><div><h3>요약</h3><span class="sub">스위치 MAC 표(5분마다 SNMP 수집)에 처음 보이는 기기를 기록합니다. 허용하지 않은 기기가 새로 연결되면 이벤트/장애("SECURITY")에 기록되고 알림이 나갑니다.</span></div>
         <button type="button" class="btn" id="netsec-refresh-btn" style="margin-left:auto">새로고침</button></div>
       <div id="netsec-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
       <div id="netsec-learn" style="margin-top:10px;font-size:13px"></div>
     </div>
-    <div class="card">
+    <div class="card" data-netsec-tab="main">
       <div class="card-head"><div><h3>격리 제안</h3><span class="sub">PC 보안 점검이 "위험"인 채로 해결되지 않는 PC를 찾아 격리를 제안합니다. 관리자가 승인하기 전에는 포트를 끄지 않습니다.</span></div></div>
       <div id="netsec-prop-msg" style="font-size:13px"></div>
       <div id="netsec-prop"><div class="empty-note">불러오는 중…</div></div>
       <div id="netsec-prop-settings"></div>
     </div>
-    <div class="card">
+    <div class="card" data-netsec-tab="main">
       <div class="card-head"><div><h3>격리</h3><span class="sub">격리하면 그 기기가 꽂힌 스위치 포트를 끕니다(장비 화면의 포트 차단과 같음, 장비에 SSH 계정 필요). 다른 기기도 같이 끊기는 포트(업링크·허브·무선AP 아래)는 격리할 수 없습니다.</span></div></div>
       <div id="netsec-quarantine"><div class="empty-note">불러오는 중…</div></div>
     </div>
-    <div class="card" id="netsec-devices-card">
+    <div class="card" id="netsec-devices-card" data-netsec-tab="devices">
       <div class="card-head"><div><h3>네트워크에 연결된 기기</h3><span class="sub">PC 에이전트가 설치된 PC, 등록된 장비, InfraSight 서버는 자동 허용됩니다.</span></div>
         <div id="netsec-bulk" style="margin-left:auto"></div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
@@ -8040,17 +8057,28 @@ function renderNetSecSkeleton(){
       </div>
       <div id="netsec-list"><div class="empty-note">불러오는 중…</div></div>
     </div>
-    <div class="card">
+    <div class="card" data-netsec-tab="snmp">
       <div class="card-head"><div><h3>장비 SNMP 보안</h3><span class="sub">평문 SNMP(v1/v2c)는 community와 수집 데이터가 암호화 없이 오갑니다. 장비에 SNMPv3 사용자를 만든 뒤, 장비 목록 → 편집에서 SNMP 버전을 v3로 바꾸세요. 행을 누르면 벤더별 설정 예시가 보입니다.</span></div></div>
       <div id="netsec-snmp"><div class="empty-note">불러오는 중…</div></div>
     </div>
-    <div class="card" id="netsec-settings-card" style="display:none">
+    <div class="card" id="netsec-settings-card" data-netsec-tab="main" style="display:none">
       <div class="card-head"><div><h3>미등록 기기 탐지 설정</h3><span class="sub">관리자만 변경할 수 있습니다.</span></div></div>
       <div id="netsec-settings"></div>
     </div>`;
+  $$('#netsec-tabs .subtab').forEach(b=>b.addEventListener('click', ()=>{ netSecTab = b.dataset.tab; showNetSecTab(); window.scrollTo(0, 0); }));
+  showNetSecTab();
   $('#netsec-refresh-btn').addEventListener('click', ()=>{ netSecLoadedAt = 0; renderNetSec(); });
   $('#netsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ netSecFilter = b.dataset.f; renderNetSecList(); }));
   $('#netsec-search').addEventListener('input', e=>{ netSecSearch = e.target.value.trim().toLowerCase(); renderNetSecList(); });
+}
+let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안)
+function showNetSecTab(){
+  $$('#netsec-tabs .subtab').forEach(b=>{ const on = b.dataset.tab === netSecTab; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
+  $$('#view-netsec [data-netsec-tab]').forEach(c=>{
+    // 탐지 설정 카드는 관리자에게만 -- 역할을 모르는 로그인 전에는 숨긴 채로 둔다
+    c.style.display = c.dataset.netsecTab === netSecTab && (c.id !== 'netsec-settings-card' || CURRENT_ROLE === 'ADMIN') ? '' : 'none';
+  });
+  fitPageRows();
 }
 async function renderNetSec(force){
   if(!force && Date.now() - netSecLoadedAt < 30000 && qpSeenCount === QUARANTINE_PROPOSALS) return;
@@ -8068,6 +8096,8 @@ async function renderNetSec(force){
       <span style="font-size:13px;color:var(--text-dim);white-space:nowrap">${label}</span><b style="font-size:16px;color:${color}">${val||0}</b></div>`;
   $('#netsec-kpis').innerHTML = kpi('미등록 기기', c.new, 'var(--warn)') + kpi('격리 중', c.quarantined, 'var(--crit)') +
     kpi('허용된 기기', c.approved, 'var(--good)') + kpi('SNMP 위험 장비', sc.crit, 'var(--crit)') + kpi('SNMP 주의 장비', sc.warn, 'var(--warn)');
+  const badge = (id, n, bad)=>{ const b = $(id); b.textContent = n; b.classList.toggle('show', n > 0); b.style.background = bad ? 'var(--crit)' : ''; };
+  badge('#netsec-tab-new', c.new||0); badge('#netsec-tab-snmp', (sc.crit||0) + (sc.warn||0), sc.crit > 0);
   const st = NETSEC.settings || {};
   $('#netsec-learn').innerHTML = !st.enabled ? '<span style="color:var(--text-dim)">미등록 기기 탐지가 꺼져 있습니다.</span>'
     : !NETSEC.started ? '<span style="color:var(--text-dim)">아직 스위치 MAC 표가 수집되지 않았습니다. 스위치 SNMP 응답이 들어오면 그때부터 학습 기간이 시작됩니다.</span>'
@@ -8075,7 +8105,8 @@ async function renderNetSec(force){
     : '<span class="pill good" style="font-size:13px">감시 중</span> 허용 목록에 없는 기기가 새로 보이면 알립니다.';
   renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp();
   const card = $('#netsec-settings-card');
-  if(CURRENT_ROLE==='ADMIN'){ card.style.display = ''; if(force || !card.dataset.rendered){ renderNetSecSettings(); card.dataset.rendered = '1'; } }
+  if(CURRENT_ROLE==='ADMIN' && (force || !card.dataset.rendered)){ renderNetSecSettings(); card.dataset.rendered = '1'; }
+  showNetSecTab();
 }
 /* 위험 PC 격리 제안 (collector/quarantine_proposals.py, 2026-12-20) */
 let QUARANTINE_PROPOSALS = 0, qpSeenCount = 0, netSecNavCount = null;
@@ -8134,7 +8165,7 @@ function renderQuarantineProposals(d){
 }
 function renderNetSecQuarantine(){
   const el = $('#netsec-quarantine');
-  if(!NETSEC_Q.length){ el.innerHTML = '<div class="empty-note">격리 기록이 없습니다. 아래 기기 목록이나 PC 보안 현황에서 [격리]를 누르면 됩니다.</div>'; return; }
+  if(!NETSEC_Q.length){ el.innerHTML = '<div class="empty-note">격리 기록이 없습니다. "네트워크에 연결된 기기" 탭이나 PC 보안 현황에서 [격리]를 누르면 됩니다.</div>'; return; }
   const admin = CURRENT_ROLE==='ADMIN';
   el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>기기</th><th>MAC</th><th>스위치 / 포트</th><th>사유</th><th>격리</th><th>해제</th><th></th></tr></thead><tbody>
     ${NETSEC_Q.map(q=>`<tr>
@@ -10236,7 +10267,7 @@ let openDrawerId = null;
 function collectionStateLabel(cs){ return {good:'정상', warn:'주의', crit:'장애', nodata:'미수집', unknown:'알 수 없음'}[cs] || '알 수 없음'; }
 function collectionStatePillClass(cs){ return {good:'good', warn:'warn', crit:'crit', nodata:'neutral', unknown:'info'}[cs] || 'neutral'; }
 function fmtWhen(ms){ return ms ? new Date(ms).toLocaleString('ko-KR') : '-'; }
-function fmtWhenShort(ms){ return ms ? new Date(ms).toLocaleString('ko-KR', {year:'2-digit', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false}) : '-'; }
+function fmtWhenShort(ms, sec){ return ms ? new Date(ms).toLocaleString('ko-KR', {year:'2-digit', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', ...(sec ? {second:'2-digit'} : {}), hour12:false}) : '-'; }
 function collectionStateBlock(e){
   const cs = e.collectionState || 'nodata';
   return `
