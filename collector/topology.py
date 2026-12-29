@@ -166,11 +166,26 @@ def compute_links(devices, mac_rows, arp_rows, lldp_rows, identities, now_ms=Non
         port_count[key] = port_count.get(key, 0) + 1
         rows.append((r['device_id'], key[1], m, r.get('last_seen') or 0))
 
+    # LLDP로 양쪽 다 확인된 포트(2026-12-29): 그 포트에 보이는 다른 스위치 MAC은 LLDP 상대 너머라
+    # MAC 추정 후보에서 뺀다. 현장: Arbua 1번(HPE와 LLDP 양쪽 확인)에 cisco MAC이 보여 MAC 수만으로
+    # Arbua-cisco 직결로 추정됐다(실제는 cisco 23 - HPE 1, HPE 3 - Arbua 1).
+    lldp_named = drop_relayed_lldp([dict(r, local_port=lldp_port_name(r.get('local_port')))
+                                    for r in lldp_rows])
+    lldp_pairs = {(r.get('from_device_id'), r.get('to_device_id')) for r in lldp_named}
+    lldp_port_peers = {}
+    for r in lldp_named:
+        a, b, lp = r.get('from_device_id'), r.get('to_device_id'), r.get('local_port') or ''
+        if lp and (b, a) in lldp_pairs:
+            lldp_port_peers.setdefault((a, lp), set()).add(b)
+
     # 1) MAC 표로 스위치끼리 연결 추정
     by_mac = {}
     for a, port, m, seen in rows:
         owner = block_owner.get(_block(m))
         if owner and owner != a:
+            lp = lldp_port_peers.get((a, port))
+            if lp and owner not in lp:
+                continue
             by_mac.setdefault(m, []).append((port_count[(a, port)], -seen, a, port, owner, seen))
     seen_from = {}   # (a, b) -> {port: [가장 가까운 횟수], lastSeen}
     for m, cands in by_mac.items():
@@ -332,6 +347,73 @@ def compute_switch_pcs(devices, mac_rows, arp_rows, links, identities, pcs, pc_s
     for o in out.values():
         o['ports'] = len(o['ports'])
     return out
+
+
+def classify_port_macs(device_id, entries, devices, mac_rows, links, owners):
+    """포트맵 "직접 연결만"(2026-12-29 현장 "포트맵에서 스위치 맥, ip 여러개가 보이는데 물리적인 연결된
+    장비만 볼수 있게"): 스위치 MAC 표는 "이 포트에 꽂힌 장비"가 아니라 "이 포트 쪽에서 들어온 모든
+    장비"라서, 스위치끼리 잇는 포트에는 상대 스위치 너머의 장비가 모두 쌓인다. 각 MAC에 그 포트 너머에
+    있는지(beyond)를 붙여 화면이 기본으로 숨기고 "전체 보기"로만 펼치게 한다(지우지 않음).
+
+    - 스위치끼리 잇는 포트(LLDP 또는 MAC 표 추정 연결): 연결된 상대 스위치 자신의 MAC만 직접, 나머지는
+      beyond={'via': [상대 장비 id...]}.
+    - 다른 네트워크 장비의 MAC인데 이 포트로 그 장비와 이어진 연결이 없으면(그 장비는 다른 스위치에 더
+      가깝게 붙어 있음) beyond={}.
+    - 그 밖의 MAC: 같은 MAC이 다른 스위치의 (스위치끼리 잇지 않는) 포트에서 MAC 수가 더 적게(더 가깝게)
+      보이면 beyond={'dev': 그 장비 id, 'port': 그 포트}. 같으면 어느 쪽인지 모르므로 숨기지 않는다.
+    entries를 직접 고친다. owners: net_mac_owners() 결과."""
+    net_ids = {d['id'] for d in devices if d.get('category') == 'net'}
+    trunk, linked = {}, {}
+    for l in links or []:
+        if l.get('endpoint'):
+            continue
+        for p in l.get('pairs') or [{'aPort': l.get('aPort'), 'bPort': l.get('bPort')}]:
+            for me, peer, port in ((l['a'], l['b'], p.get('aPort')), (l['b'], l['a'], p.get('bPort'))):
+                port = phys_port_name(port or '')
+                linked.setdefault(me, {}).setdefault(peer, set()).add(port)
+                if port:
+                    trunk.setdefault((me, port), set()).add(peer)
+    port_count, rows = {}, []
+    for r in mac_rows or []:
+        m = _norm_mac(r.get('mac'))
+        if not m or r.get('device_id') not in net_ids:
+            continue
+        key = (r['device_id'], phys_port_name(str(r.get('if_name') or '')))
+        port_count[key] = port_count.get(key, 0) + 1
+        rows.append((key, m))
+    best = {}
+    for key, m in rows:
+        if key in trunk:
+            continue
+        cand = (port_count[key], key)
+        if m not in best or cand < best[m]:
+            best[m] = cand
+    for e in entries:
+        m = _norm_mac(e.get('mac'))
+        key = (device_id, phys_port_name(str(e.get('if_name') or '')))
+        peers = trunk.get(key)
+        owner = (owners or {}).get(m) if m else None
+        if owner and owner != device_id:
+            sides = linked.get(device_id, {}).get(owner)
+            # 이 포트로 이어진 연결이 있거나, 이쪽 포트를 모르는 연결이면서 이 포트가 다른 스위치로 가는
+            # 포트도 아니면 직접 연결로 본다
+            if sides is not None and (key[1] in sides or ('' in sides and not (peers or set()) - {owner})):
+                continue
+            e['beyond'] = {'via': sorted(peers)} if peers else {}
+        elif peers:
+            e['beyond'] = {'via': sorted(peers)}
+        elif m in best:
+            cnt, (bdev, bport) = best[m]
+            if (bdev, bport) != key and cnt < port_count.get(key, 0):
+                e['beyond'] = {'dev': bdev, 'port': bport}
+    return entries
+
+
+def classify_device_macs(device_id, entries, owners):
+    """API용: 저장된 자료와 60초 재사용 연결 목록으로 classify_port_macs."""
+    import storage
+    devices, macs, _arps, _lldp, _ids = storage.load_topology_sources()
+    return classify_port_macs(device_id, entries, devices, macs, discovered_links(), owners)
 
 
 def _pc_inputs():

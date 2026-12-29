@@ -255,6 +255,7 @@
 
   .bar{height:6px;border-radius:6px;background:var(--surface-2);overflow:hidden;position:relative}
   .bar > i{display:block;height:100%;border-radius:6px}
+  [data-pm-beyond]{opacity:.5}
   .bar.good > i{background:var(--good)} .bar.warn > i{background:var(--warn)} .bar.crit > i{background:var(--crit)}
   /* 목록의 CPU·메모리·디스크 막대와 트래픽 (2026-12-29 "작은 모니터에서 CPU·메모리·트래픽이 잘린다"):
      칸이 넉넉하면 막대와 숫자를 한 줄로, 좁으면(작은 화면에서 % 폭 칸) 숫자를 위에·막대를 아래 칸 폭 전체로.
@@ -1605,6 +1606,22 @@ let SERVER_INFO = { lanIp: location.hostname || 'localhost', port: location.port
 // 드로어가 열려있는 동안 매초 도는 refreshOpenDrawer() 폴링을 그대로 타고
 // 자연스럽게 반영되므로 별도 재렌더 호출 없이 fire-and-forget으로 둔다.
 let MAC_TABLE_CACHE = {};
+// 포트맵 "직접 연결만"(2026-12-29 "포트맵에서 스위치 맥, ip 여러개가 보이는데 물리적인 연결된 장비만"):
+// 서버가 다른 스위치 너머의 MAC에 beyond를 붙여 준다(collector/topology.classify_port_macs). 포트 상세는
+// 기본으로 직접 연결만 보여주고, "전체 보기"를 누른 포트(장비id|포트idx)만 너머 MAC까지 펼친다.
+let PM_MAC_ALL = '';
+function pmBeyondText(m){
+  const b = m && m.beyond; if(!b) return '';
+  const nm = id => (NETS.find(n=>n.id===id)||{}).name || id;
+  if(Array.isArray(b.via) && b.via.length) return `${b.via.map(nm).join(', ')} 너머의 장비`;
+  if(b.dev) return `${nm(b.dev)} ${b.port||''} 포트에 더 가까이 연결된 장비`.replace(/\s+포트/, ' 포트');
+  return '다른 스위치 너머의 장비';
+}
+// "전체 보기"에서 너머 MAC 줄은 흐리게 + 툴팁으로 어디 너머인지
+function pmMarkBeyond(m, html){
+  if(!m.beyond) return html;
+  return html.replace(/^<div /, `<div data-pm-beyond="1" title="${escapeHtml(pmBeyondText(m)+' -- 이 포트에 직접 꽂힌 장비가 아닙니다')}" `);
+}
 // 처음엔 한 번 받으면 페이지를 새로고침할 때까지 다시 안 받았는데, 포트맵
 // 상세 패널에 학습된 MAC을 상시 보여주게 되면서(2026-11-15) 오래된 목록이
 // 그대로 남는 게 문제가 돼 60초마다 다시 받는다. 다시 받는 동안에도 기존
@@ -10720,11 +10737,11 @@ function drawPingDevice(e, catLabel){
       const usage = (f.inMbps||0)+(f.outMbps||0);
       const trafficText = f.status==='up' ? ` · ${fmtMbps(usage)}Mbps 사용중` : '';
       const poeText = f.poe ? ` · ${poeLabel(f.poe)}` : '';
-      const macN = macEntriesForIface(e.id, f.idx).length;
+      const macL = macEntriesForIface(e.id, f.idx), macN = macL.length, macBN = macL.filter(m=>m.beyond).length;
       const errText = errNow(f) ? ` · ⚠ 최근 5분 에러/드랍 ${fmt0(f.errRecent)}개 증가` : '';
       const fLinks = swLinks.byPort[f.idx] || [];
       const linkText = fLinks.length ? ` · ⇄ 스위치 연결: ${swLinkText(fLinks)}` : '';
-      const title = `${f.name}${f.description ? ' · '+f.description : ''} · ${statusText}${speedText}${trafficText}${poeText}${macN ? ` · MAC ${macN}개` : ''}${linkText}${errText}`;
+      const title = `${f.name}${f.description ? ' · '+f.description : ''} · ${statusText}${speedText}${trafficText}${poeText}${macN ? ` · MAC ${macN}개${macBN ? ` (직접 ${macN-macBN}개 · 다른 스위치 너머 ${macBN}개)` : ''}` : ''}${linkText}${errText}`;
       const boltColor = !f.poe ? '' : f.poe.status==='delivering' ? 'var(--poe)' : f.poe.status==='fault' ? 'var(--crit)' : '';
       // 48포트급(dense)은 칸이 좁아 예전엔 숫자를 생략했는데, 사용자 요청("Aruba2
       // 포트에 사용량 수치가 보이질 않아", 2930F-48G-4SFP)으로 dense에서도
@@ -10846,7 +10863,13 @@ function drawPingDevice(e, catLabel){
       </div>` : '';
     const portPanel = selF ? (()=>{
       const f = selF;
-      const macs = macEntriesForIface(e.id, f.idx);
+      const macsAll = macEntriesForIface(e.id, f.idx);
+      const macsDirect = macsAll.filter(m=>!m.beyond);
+      const macBeyondN = macsAll.length - macsDirect.length;
+      const macShowAll = macBeyondN > 0 && PM_MAC_ALL === e.id+'|'+f.idx;
+      const macs = macShowAll ? macsAll : macsDirect;
+      const macTrunk = (swLinks.byPort[f.idx]||[]).length > 0;
+      const macHubN = !macTrunk && macsDirect.filter(m=>!m.gw).length > 4 ? macsDirect.filter(m=>!m.gw).length : 0;
       const macState = MAC_TABLE_CACHE[e.id];
       const inflight = PORTMAP_INFLIGHT.has(e.id+'|'+f.idx);
       const canControl = CURRENT_ROLE==='ADMIN' && e.category==='net';
@@ -10884,12 +10907,13 @@ function drawPingDevice(e, catLabel){
           <button type="button" class="btn pm-open-peer" data-peer="${escapeHtml(l.peerId)}" data-peer-port="${escapeHtml(l.peerPort)}" style="font-size:13px;padding:3px 10px">상대 장비 열기</button>
         </div>`).join('')}
         <div style="margin-top:10px;font-size:13px">
-          <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px">학습된 MAC 주소 ${Array.isArray(macState) ? `· ${macs.length}개` : ''}${macs.length && macs[0].viaLag ? ` <span style="font-weight:500;color:var(--chrome-text-faint)">· 이 포트가 속한 묶음 포트 <b class="mono" style="color:var(--chrome-text-dim)">${escapeHtml(macs[0].viaLag)}</b> 전체에서 학습된 MAC</span>` : ''}</div>
+          <div style="color:var(--chrome-text-dim);font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span>${macBeyondN && !macShowAll ? '직접 연결된 장비 MAC' : '학습된 MAC 주소'} ${Array.isArray(macState) ? `· ${macs.length}개` : ''}</span>${macBeyondN ? `<button type="button" class="btn" id="portmap-mac-all-btn" style="font-size:12px;padding:2px 8px;font-weight:600" title="스위치는 이 포트 쪽에서 들어온 모든 장비의 MAC을 기억합니다 -- 다른 스위치 너머의 장비 MAC까지 보려면 누르세요">${macShowAll ? '직접 연결만 보기' : `전체 보기 (다른 스위치 너머 ${macBeyondN}개 더)`}</button>` : ''}${macs.length && macs[0].viaLag ? ` <span style="font-weight:500;color:var(--chrome-text-faint)">· 이 포트가 속한 묶음 포트 <b class="mono" style="color:var(--chrome-text-dim)">${escapeHtml(macs[0].viaLag)}</b> 전체에서 학습된 MAC</span>` : ''}</div>
           ${!Array.isArray(macState) ? `<span style="color:var(--chrome-text-faint)">${macState==='loading' ? 'MAC 테이블 불러오는 중...' : '이 장비에서 MAC 테이블을 가져오지 못했습니다'}</span>`
+            : !macs.length && macBeyondN ? `<span style="color:var(--chrome-text-faint)">${macTrunk ? '위의 "연결된 스위치"가 이 포트에 직접 꽂힌 장비입니다' : '이 포트에 직접 꽂힌 장비의 MAC은 보이지 않습니다'} -- 여기 보이는 MAC ${macBeyondN}개는 모두 다른 스위치 너머의 장비라 숨겼습니다("전체 보기").</span>`
             : !macs.length ? `<span style="color:var(--chrome-text-faint)">이 포트에서 학습된 MAC 주소가 없습니다${f.lagName ? ` (묶음 포트 ${escapeHtml(f.lagName)} 소속)` : ''}</span>`
             : `<div data-scroll-key="portmap-mac-${escapeHtml(e.id)}-${escapeHtml(f.idx)}" style="max-height:132px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:2px 14px">
                 ${macs.map(m=>({m, nd: (m.ip ? netDeviceByIp(m.ip) : null) || (m.netDevice ? NETS.find(n=>n.id===m.netDevice) || null : null)}))
-                  .sort((x,y)=> ((y.nd?2:0) + (y.m.gw?1:0)) - ((x.nd?2:0) + (x.m.gw?1:0))).map(({m, nd})=> nd
+                  .sort((x,y)=> ((y.m.beyond?0:4) + (y.nd?2:0) + (y.m.gw?1:0)) - ((x.m.beyond?0:4) + (x.nd?2:0) + (x.m.gw?1:0))).map(({m, nd})=> pmMarkBeyond(m, nd
                   // 네트워크 장비는 사용자 요청("보라색이 잘 구분이 안돼")으로 줄 전체를 보라 바탕 + 왼쪽 굵은 띠 +
                   // 흰 글씨 IP 배지 + 장비 이름으로, 목록 맨 위에 한 줄 전체 폭으로. IP가 장비 관리 IP와 달라도
                   // (Nexus VLAN 인터페이스 등) 서버가 MAC으로 찾은 장비(m.netDevice)면 같은 모양("맥주소, ip가 보이는데 달라").
@@ -10899,8 +10923,9 @@ function drawPingDevice(e, catLabel){
                   : m.gw
                   // HSRP/VRRP/GLBP 게이트웨이 가상 MAC: 장비 한 대의 MAC이 아니라 이중화된 게이트웨이 주소라 따로 표시.
                   ? `<div title="${escapeHtml(m.gw+' 게이트웨이 가상 MAC -- 이중화된 라우터/스위치가 함께 쓰는 게이트웨이 주소')}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 6px;border-bottom:1px solid rgba(255,255,255,.08);background:rgba(139,92,246,.12);border-left:4px dashed #a78bfa;border-radius:3px;min-width:0;grid-column:1/-1"><span class="mono" style="display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap">${escapeHtml(m.mac)}${m.ip ? `<span style="color:#ddd6fe;font-weight:700">${escapeHtml(m.ip)}</span>` : ''}<span style="font-family:var(--font-sans,inherit);border:1px solid #a78bfa;color:#ddd6fe;font-weight:700;padding:0 6px;border-radius:4px;white-space:nowrap">${escapeHtml(m.gw)} 게이트웨이(가상)</span></span><span style="color:var(--chrome-text-faint);white-space:nowrap">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`
-                  : `<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08);white-space:nowrap;min-width:0"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:var(--info)">${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`).join('')}
+                  : `<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(255,255,255,.08);white-space:nowrap;min-width:0"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${escapeHtml(m.mac)}${m.ip ? ` <span style="color:var(--info)">${escapeHtml(m.ip)}</span>` : ''}</span><span style="color:var(--chrome-text-faint)">${m.vlan_id!=null ? `VLAN ${escapeHtml(m.vlan_id)}` : ''}</span></div>`)).join('')}
               </div>`}
+          ${macHubN ? `<div style="margin-top:6px;color:var(--chrome-text-faint)">이 포트에 장비 ${macHubN}대가 직접 연결된 것으로 보입니다 -- 사이에 허브·공유기·무선 AP 같은 등록되지 않은 장비가 있으면 그 뒤 장비들이 모두 여기 보여서, 실제로 꽂힌 장비 하나만 가려낼 수 없습니다.</div>` : ''}
         </div>
         ${!canControl && e.category==='net' ? '<div style="margin-top:8px;font-size:13px;color:var(--chrome-text-faint)">포트 활성화/비활성화는 관리자(ADMIN) 계정에서만 할 수 있습니다.</div>' : ''}
       </div>`;
@@ -11037,6 +11062,12 @@ function drawPingDevice(e, catLabel){
   const portBulkUpBtn = document.getElementById('portmap-bulk-up-btn');
   if(portBulkDownBtn) portBulkDownBtn.addEventListener('click', ()=>runBulkIfaceAction(true));
   if(portBulkUpBtn) portBulkUpBtn.addEventListener('click', ()=>runBulkIfaceAction(false));
+  const pmMacAllBtn = document.getElementById('portmap-mac-all-btn');
+  if(pmMacAllBtn) pmMacAllBtn.addEventListener('click', ()=>{
+    const k = portMapSel ? e.id+'|'+portMapSel.idx : '';
+    PM_MAC_ALL = PM_MAC_ALL === k ? '' : k;
+    redrawIfaceSection(e, catLabel);
+  });
   const portCloseBtn = document.getElementById('portmap-close-btn');
   if(portCloseBtn) portCloseBtn.addEventListener('click', ()=>{ portMapSel = null; redrawIfaceSection(e, catLabel); });
   const portChartBtn = document.getElementById('portmap-chart-btn');

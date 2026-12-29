@@ -4019,6 +4019,11 @@ def api_device_mac_table(device_id):
         gw = _topo.virtual_gateway_kind(e['mac'])
         if gw:
             e['gw'] = gw
+    # 2026-12-29: 포트 너머(다른 스위치 뒤)의 MAC 표시 -- 포트맵이 기본으로 "직접 연결만" 보여준다
+    try:
+        _topo.classify_device_macs(device_id, entries, owners)
+    except Exception:
+        pass
     return jsonify({'entries': entries})
 
 

@@ -6563,6 +6563,38 @@ def test_topology_own_macs_without_lldp():
     got = {(l['a'], l['aPort'], l['b'], l['bPort']) for l in topology.compute_links(devs, macs, [], lldp, idents) if not l['endpoint']}
     check('OM8 넘겨받은 LLDP 이웃 제외 + HPE "Interface" 꼬리·Junos 논리 단위 이름 정리',
           got == {('ar', '1', 'hp', 'GigabitEthernet1/0/3'), ('cs', 'GigabitEthernet1/0/15', 'jn', 'ge-0/0/0')}, got)
+    # PM1~PM5 (2026-12-29 포트맵 "직접 연결만"): cisco 23 - HPE 1, HPE 3 - Arbua 1(LLDP 양쪽), cisco 24에 PC 5대,
+    # Aruba 47은 PC들이 지나가는(더 먼) 포트, Aruba 48/cisco 2는 MAC 수가 같아 어느 쪽인지 모르는 포트.
+    devs = [{'id': i, 'category': 'net', 'name': i, 'ip': ''} for i in ('cs', 'hp', 'ar', 'ab')]
+    idents = {'cs': {'own_macs': '00:cc:00:00:00:17'}, 'hp': {'own_macs': '00:ee:00:00:00:01'}, 'ar': {'own_macs': '00:ab:00:00:00:01'}}
+    lldp = [{'from_device_id': 'hp', 'to_device_id': 'ar', 'local_port': 'GigabitEthernet1/0/3', 'remote_port': '1'},
+            {'from_device_id': 'ar', 'to_device_id': 'hp', 'local_port': '1', 'remote_port': 'GigabitEthernet1/0/3'}]
+    CS, HP, AR = '00:cc:00:00:00:17', '00:ee:00:00:00:01', '00:ab:00:00:00:01'
+    pc = ['00:11:00:00:00:%02x' % i for i in range(10)]
+    place = {('cs', 'GigabitEthernet1/0/23'): [HP, pc[9]], ('cs', 'GigabitEthernet1/0/24'): pc[1:6],
+             ('hp', 'GigabitEthernet1/0/1'): [CS] + pc[1:6], ('hp', 'GigabitEthernet1/0/3'): [AR], ('hp', 'GigabitEthernet1/0/5'): [pc[9]],
+             ('ar', '1'): [HP, CS, pc[1], pc[2], pc[9]], ('ab', '47'): pc[1:7], ('ab', '48'): pc[7:9], ('cs', 'GigabitEthernet1/0/2'): pc[7:9]}
+    macs = [{'device_id': d, 'mac': m, 'if_name': p, 'last_seen': 1} for (d, p), L in place.items() for m in L]
+    links = topology.compute_links(devs, macs, [], lldp, idents)
+    got = {(l['a'], l['aPort'], l['b'], l['bPort']) for l in links if not l['endpoint']}
+    check('PM1 LLDP 양쪽 확인 포트(Arbua 1)에 보인 다른 스위치 MAC으로는 직결을 추정하지 않는다',
+          got == {('ar', '1', 'hp', 'GigabitEthernet1/0/3'), ('cs', 'GigabitEthernet1/0/23', 'hp', 'GigabitEthernet1/0/1')}, got)
+    owners = topology.net_mac_owners(devs, {}, idents)
+    def cls(did):
+        ents = [{'mac': m, 'if_name': p} for (d, p), L in place.items() if d == did for m in L]
+        topology.classify_port_macs(did, ents, devs, macs, links, owners)
+        return {(e['if_name'], e['mac']): e.get('beyond') for e in ents}
+    ar, hp, cs, ab = cls('ar'), cls('hp'), cls('cs'), cls('ab')
+    check('PM2 스위치끼리 잇는 포트: 상대 스위치 자신만 직접, 나머지는 상대 너머',
+          ar[('1', HP)] is None and ar[('1', CS)] == {'via': ['hp']} and ar[('1', pc[1])] == {'via': ['hp']}
+          and cs[('GigabitEthernet1/0/23', HP)] is None and cs[('GigabitEthernet1/0/23', pc[9])] == {'via': ['hp']}
+          and hp[('GigabitEthernet1/0/1', CS)] is None and hp[('GigabitEthernet1/0/1', pc[2])] == {'via': ['cs']}, (ar, cs, hp))
+    check('PM3 PC 쪽 포트: 그 MAC이 가장 가깝게 보이는 포트에서는 직접',
+          all(cs[('GigabitEthernet1/0/24', m)] is None for m in pc[1:6]) and hp[('GigabitEthernet1/0/5', pc[9])] is None, cs)
+    check('PM4 더 가까운 포트가 다른 스위치에 있으면 너머(어디인지 함께), 그곳에만 보이는 MAC은 직접',
+          ab[('47', pc[1])] == {'dev': 'cs', 'port': 'GigabitEthernet1/0/24'} and ab[('47', pc[6])] is None, ab)
+    check('PM5 MAC 수가 같아 어느 쪽인지 모르면 숨기지 않는다',
+          ab[('48', pc[7])] is None and cs[('GigabitEthernet1/0/2', pc[7])] is None, (ab, cs))
     storage.save_device_identity('om-dev', own_macs=['00:AA:BB:01:20:18', '00:aa:bb:01:20:00'])
     storage.save_device_identity('om-dev', sys_name='sw-om')
     got = storage.load_device_identities().get('om-dev') or {}
