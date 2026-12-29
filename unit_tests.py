@@ -5980,8 +5980,9 @@ def test_bulk_device_group():
         check('NG3 여러 대를 한 번에 옮긴다(앞뒤 공백 제거)', r.status_code == 200 and j['movedCount'] == 2
               and grp('d1') == '코어' and grp('d3') == '코어' and grp('d2') == '지점', j)
         j = move(op, ['d1', 'd2', 'nope', storage.LOCAL_ID], '코어').get_json()
-        check('NG4 이미 그 그룹인 장비·없는 장비·서버 자신은 건너뛴다', j['movedIds'] == ['d2'] and j['unchangedIds'] == ['d1']
-              and set(j['skippedIds']) == {'nope', storage.LOCAL_ID}, j)
+        check('NG4 이미 그 그룹인 장비·없는 장비는 건너뛰고, 서버 자신도 그룹에 넣을 수 있다', j['unchangedIds'] == ['d1']
+              and j['movedIds'] == ['d2', storage.LOCAL_ID] and j['skippedIds'] == ['nope'] and grp(storage.LOCAL_ID) == '코어', j)
+        move(op, [storage.LOCAL_ID], '')
         r = move(op, ['d2'], '')
         check('NG5 빈 이름이면 그룹을 뺀다(미지정)', r.status_code == 200 and 'group' not in storage.load_device('d2')['fields'], r.get_json())
         bad = [move(op, ['d1'], 'a&b').status_code, move(op, ['d1'], 'x' * 61).status_code,
@@ -5995,9 +5996,9 @@ def test_bulk_device_group():
         ups = [x for x in rows if x['action'] == 'UPDATE_DEVICE']
         bulks = [x for x in rows if x['action'] == 'BULK_SET_DEVICE_GROUP']
         check('NG7 장비마다 바뀐 그룹을 감사 기록에 남기고 묶음 기록도 남긴다',
-              len(ups) == 4 and any(x['target'] == 'd1' and "'본사'->'코어'" in x['details'] for x in ups)
+              len(ups) == 6 and any(x['target'] == 'd1' and "'본사'->'코어'" in x['details'] for x in ups)
               and any(x['target'] == 'd2' and "'코어'->None" in x['details'] for x in ups)
-              and len(bulks) == 3 and '그룹 없음' in bulks[-1]['details'], rows)
+              and len(bulks) == 4 and '그룹 없음' in bulks[-1]['details'], rows)
         cat = lambda: {x['name'] for x in storage.load_device_groups()}
         j = move(op, ['d3'], '신규층').get_json()
         j2 = move(op, ['d2'], '본사').get_json()
@@ -6013,12 +6014,12 @@ def test_bulk_device_group():
         check('NG9 화면: 그룹 탭, 손잡이, 끌기 중 다시 그리기 멈춤, 그룹 지정 버튼이 같은 API를 쓴다',
               'id="net-group-tabs"' in html and 'class="drag-handle" data-id=' in html
               and 'if(NET_DRAG_IDS) return;' in html and "apiFetch('/api/devices/bulk-group'" in html
-              and 'id="net-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
+              and 'id="${prefix}-bulk-group-btn"' in html and 'id="net-group-filter"' not in html)
         check('NG12 화면: "+ 새 그룹"만 눌러도 그룹 관리에 빈 그룹을 만들고, 그룹 관리 목록을 탭에도 쓴다',
-              'async function netCreateGroup(name)' in html and "ids.length ? netMoveGroup(ids, name) : netCreateGroup(name)" in html
+              'async function netCreateGroup(v, name)' in html and "ids.length ? netMoveGroup(v, ids, name) : netCreateGroup(v, name)" in html
               and 'setNetGroupCatalog(j.groups, j.netGroupOrder);' in html and 'const emptyManaged = (NET_GROUP_CATALOG||[])' in html)
         check('NG13 화면: 줄 전체 끌기 + 체크 칸 훑어 여러 대 선택(Shift 범위/Ctrl 추가), 훑는 중엔 선택 막대를 띄우지 않음(표가 안 밀리게)',
-              "${edit ? ' draggable=\"true\"' : ''}" in html and 'function wireNetMultiSelect(tbody)' in html
+              "${edit ? ' draggable=\"true\"' : ''}" in html and 'function wireNetMultiSelect(tbody, v)' in html
               and "e.target.closest('tr[data-id]');\n    if(!h || !netCanEditGroup())" in html
               and "if(!NET_PAINT) updateSelectBar('net');" in html and 'net-drag-hint' not in html)
         # 그룹 탭 순서 (탭을 끌어 바꿈) -- 서버에 저장, 모든 사용자 공통
@@ -6038,6 +6039,12 @@ def test_bulk_device_group():
         check('NG17 화면: 그룹 탭을 끌어 순서 변경(전체·미지정은 고정), 순서대로 탭 정렬',
               "movable = edit && t.k!=='' && t.k!==NET_GRP_NONE" in html and "apiFetch('/api/net-group-order'" in html
               and 'rk(a) - rk(b) ||' in html and 'setNetGroupCatalog(j.groups, j.netGroupOrder);' in html)
+        srv = html[html.index('function renderServersSkeleton()'):html.index('function groupFilterOptionsHtml()')]
+        check('NG18 화면: 서버 목록도 네트워크 목록과 같은 그룹 탭·끌기·그룹 지정을 쓴다(그룹 고르는 칸은 없앰)',
+              'id="srv-group-tabs"' in srv and "wireNetGroupTabs('srv');" in srv and "renderNetGroupTabs('srv');" in srv
+              and 'if(NET_DRAG_IDS) return;' in srv and 'netInGroupTab(s, srvGroupFilter)' in srv
+              and 'id="srv-group-filter"' not in html and "wireRowCheckboxes('srv-tbody', 'srv', 1);" in srv
+              and "srv: {what:'서버', list:()=>SERVERS" in html)
     finally:
         undo()
 

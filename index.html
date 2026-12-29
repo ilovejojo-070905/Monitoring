@@ -483,10 +483,10 @@
   .drag-handle:hover{color:var(--text);background:#e6ebf4}
   .drag-handle:active{cursor:grabbing}
   tr.drag-src td{opacity:.45}
-  #net-tbody tr.row-checked td{background:var(--accent-soft)}
-  #net-tbody tr[draggable="true"]{cursor:grab}
-  #net-tbody tr[draggable="true"]:active{cursor:grabbing}
-  #net-tbody td.select-col{cursor:pointer;user-select:none}
+  :is(#net-tbody,#srv-tbody) tr.row-checked td{background:var(--accent-soft)}
+  :is(#net-tbody,#srv-tbody) tr[draggable="true"]{cursor:grab}
+  :is(#net-tbody,#srv-tbody) tr[draggable="true"]:active{cursor:grabbing}
+  :is(#net-tbody,#srv-tbody) td.select-col{cursor:pointer;user-select:none}
   .net-group-tabs{gap:5px}
   .net-group-tabs .subtab{font-size:13px;padding:3px 10px;gap:5px;border-radius:5px}
   .net-group-tabs .subtab .grp-cnt{font-size:11px;padding:0 6px;line-height:16px}
@@ -3861,18 +3861,21 @@ function renderServersSkeleton(){
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>서버 목록</h3><span class="sub">클릭 시 상세 성능 정보를 확인할 수 있습니다</span></div>
         ${statusFilterRow('srv-filters', srvFilter)}
-        <select id="srv-group-filter" class="group-filter-select"></select>
         <div class="search-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="srv-search" placeholder="서버명 / IP / 그룹 / 태그 검색"></div>
       </div>
+      <div class="subtabs net-group-tabs" id="srv-group-tabs" role="tablist" aria-label="서버 그룹"></div>
+      <div class="net-group-msg" id="srv-group-msg" aria-live="polite"></div>
       ${selectBarHtml('srv')}
       <div class="table-wrap fit20 like-net"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
+          <col id="srv-drag-col" style="width:30px;display:none">
           <col style="width:4%"><col style="width:7%"><col style="width:17%"><col style="width:12%">
           <col style="width:10%"><col style="width:9%"><col style="width:6%"><col style="width:6%">
           <col style="width:6%"><col style="width:6%"><col style="width:7%"><col style="width:10%">
         </colgroup>
         <thead><tr>
+          <th id="srv-drag-th" style="display:none" title="서버 줄을 끌어 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 서버는 함께 옮겨집니다)"></th>
           <th>${selectAllHeaderHtml('srv')}</th>
           <th data-sort-col="status">상태<span class="sort-arrow" id="srv-sort-status"></span></th>
           <th data-sort-col="name">서버명<span class="sort-arrow" id="srv-sort-name"></span></th>
@@ -3888,20 +3891,22 @@ function renderServersSkeleton(){
   `;
   $('#srv-search').addEventListener('input', renderServers);
   wireStatusFilter('srv-filters', v=>srvFilter=v, renderServers);
-  $('#srv-group-filter').addEventListener('change', ()=>{ srvGroupFilter = $('#srv-group-filter').value; renderServers(); });
   wireSelectBar('srv', renderServers);
+  wireNetGroupTabs('srv');
   wireSelectAll('srv', 'srv-tbody', renderServers);
   wireSortableHeaders('#view-servers thead', 'srv-tbody', srvSort, renderServers);
 }
 function renderServers(){
+  if(NET_DRAG_IDS) return;   // 서버를 끄는 중에는 다시 그리지 않는다(네트워크 목록과 같음)
   const q = ($('#srv-search')?.value||'').toLowerCase();
-  const groupSel = $('#srv-group-filter');
-  if(groupSel){ groupSel.innerHTML = groupFilterOptionsHtml(); groupSel.value = srvGroupFilter; }
+  renderNetGroupTabs('srv');
+  const edit = netCanEditGroup();
   const rows = applySort(applyStatusFilter(SERVERS, srvFilter)
-    .filter(s=> matchesEntitySearch(s, q) && (!srvGroupFilter || s.group===srvGroupFilter)), srvSort);
+    .filter(s=> matchesEntitySearch(s, q) && netInGroupTab(s, srvGroupFilter)), srvSort);
   $('#srv-tbody').innerHTML = pageSlice('srv', rows, [q, srvFilter, srvGroupFilter, srvSort.col, srvSort.dir].join('|')).map(s=>`
-    <tr data-id="${s.id}">
-      <td class="select-col">${selectColHtml(s.id)}</td>
+    <tr data-id="${s.id}" class="${selectedDeviceIds.has(s.id)?'row-checked':''}"${edit ? ' draggable="true"' : ''}>
+      ${edit ? `<td class="drag-col"><span class="drag-handle" data-id="${escapeHtml(s.id)}" title="줄을 끌어서 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 서버는 함께 옮겨집니다)"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.8"/><circle cx="15" cy="5" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="19" r="1.8"/><circle cx="15" cy="19" r="1.8"/></svg></span></td>` : ''}
+      <td class="select-col">${selectColHtml(s.id, 1)}</td>
       <td><span class="pill ${s.status}"><span class="dot"></span>${statusLabel(s.status)}</span></td>
       <td class="name">${escapeHtml(s.name)}${regTag(s)}${maintTag(s)}</td>
       <td class="mono">${s.ip||'-'}</td>
@@ -3913,11 +3918,16 @@ function renderServers(){
       <td class="mono">${s.reachable!==false && typeof s.load==='number' ? fmt1(s.load) : '—'}</td>
       <td class="mono">${s.reachable!==false && typeof s.uptime==='number' ? s.uptime+'d' : '—'}</td>
       <td>${osLabel(s.os)}</td>
-    </tr>`).join('') || `<tr><td colspan="12"><div class="empty-note">검색 결과가 없습니다</div></td></tr>`;
+    </tr>`).join('') || `<tr><td colspan="${edit ? 13 : 12}"><div class="empty-note">${srvGroupFilter && srvGroupFilter!==NET_GRP_NONE && !SERVERS.some(x=>x.group===srvGroupFilter) ? `"${escapeHtml(srvGroupFilter)}" 그룹에는 아직 서버가 없습니다.${edit ? ' "전체"나 다른 탭에서 서버 줄을 끌어 이 탭에 놓으세요.' : ''}` : '검색 결과가 없습니다'}</div></td></tr>`;
+  $$('#srv-tbody td.drag-col').forEach(td=> td.addEventListener('click', e=> e.stopPropagation()));
   $$('#srv-tbody tr[data-id]').forEach(tr=> tr.addEventListener('click', ()=> openDrawerFor(tr.dataset.id)));
-  wireRowCheckboxes('srv-tbody', 'srv');
-  updateSelectBar('srv');
-  updateSelectAll('srv', 'srv-tbody');
+  wireRowCheckboxes('srv-tbody', 'srv', 1);
+  if(!NET_PAINT) updateSelectBar('srv');   // 체크 칸을 훑는 중에는 표가 밀리지 않게 막대를 띄우지 않는다
+  updateSelectAll('srv', 'srv-tbody', 1);
+  // 선택 삭제는 ADMIN만, 그룹 지정은 OPERATOR부터 (네트워크 목록과 같음)
+  $('#srv-bulk-delete-btn').style.display = CURRENT_ROLE==='ADMIN' ? '' : 'none';
+  $('#srv-bulk-group-btn').style.display = edit ? '' : 'none';
+  ['#srv-drag-th', '#srv-drag-col'].forEach(id=>{ $(id).style.display = edit ? '' : 'none'; });
   updateSortArrows('srv', srvSort, ['status','name','ip','role','group']);
   renderListPager('#srv-pager', 'srv', renderServers);
   fitPageRows();
@@ -4066,7 +4076,7 @@ function selectBarHtml(prefix){
   return `<div class="select-bar" id="${prefix}-selectbar" style="display:none;align-items:center;gap:10px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:var(--radius-sm);padding:8px 12px;margin:10px 0;font-size:13px">
     <span><b id="${prefix}-select-count">0</b>개 선택됨</span>
     <button type="button" class="btn" id="${prefix}-select-clear-btn">선택 해제</button>
-    ${prefix==='net' ? `<button type="button" class="btn" id="net-bulk-group-btn" title="고른 장비를 한 그룹으로 옮깁니다 (선택한 줄을 끌어 위쪽 그룹 탭에 놓아도 됩니다)">그룹 지정</button><span id="net-sel-drag-tip" style="color:var(--text-dim)">선택한 줄 아무거나 끌어 그룹 탭에 놓으면 함께 옮겨집니다</span>` : ''}
+    ${GROUP_VIEWS[prefix] ? `<button type="button" class="btn" id="${prefix}-bulk-group-btn" title="고른 장비를 한 그룹으로 옮깁니다 (선택한 줄을 끌어 위쪽 그룹 탭에 놓아도 됩니다)">그룹 지정</button><span style="color:var(--text-dim)">선택한 줄 아무거나 끌어 그룹 탭에 놓으면 함께 옮겨집니다</span>` : ''}
     <button type="button" class="btn" id="${prefix}-bulk-delete-btn" style="color:var(--crit)">선택 삭제</button>
   </div>`;
 }
@@ -4279,7 +4289,7 @@ function renderNetworkSkeleton(){
   $('#net-search').addEventListener('input', ()=>{ renderNetwork(); scheduleNetMacSearch(); });
   wireStatusFilter('net-filters', v=>netFilter=v, ()=>{ renderNetwork(); scheduleNetMacSearch(); });
   wireSelectBar('net', renderNetwork);
-  wireNetGroupTabs();
+  wireNetGroupTabs('net');
   wireSelectAll('net', 'net-tbody', renderNetwork);
   wireSortableHeaders('#view-network thead', 'net-tbody', netSort, renderNetwork);
 }
@@ -4300,7 +4310,7 @@ function renderNetwork(){
   // 장비를 끄는 중에는 표를 다시 그리지 않는다 -- 1초 폴링이 끌고 있는 줄을 지워버리면 끌기가 끊긴다
   if(NET_DRAG_IDS) return;
   const q = ($('#net-search')?.value||'').toLowerCase();
-  renderNetGroupTabs();
+  renderNetGroupTabs('net');
   const edit = netCanEditGroup();
   const macHitDevs = NET_MAC_SEARCH.q && NET_MAC_SEARCH.q === q.trim() ? new Set((NET_MAC_SEARCH.rows||[]).map(r=>r.device_id)) : null;
   const netRows = applySort(applyStatusFilter(NETS, netFilter)
@@ -4367,7 +4377,15 @@ function renderNetwork(){
    2026-12-24 추가 요청("새 그룹에 그룹을 만들 수 있게, 장비 그룹이랑 호환되게"): "+ 새 그룹"만 눌러도 빈 그룹을
    그룹 관리(/api/groups)에 만들고, 그룹 관리에서 만들거나 이름을 바꾸거나 지운 그룹이 탭에도 그대로 반영된다. */
 const NET_GRP_NONE = '__none__', NET_GRP_NEW = '__new__';
-let NET_DRAG_IDS = null, NET_GROUP_MSG_TIMER = null;
+let NET_DRAG_IDS = null, NET_DRAG_V = 'net';
+// 그룹 탭을 쓰는 목록(2026-12-29 "네트워크 장비처럼 서버 목록도 그룹 만들 수 있게") -- net/srv는 화면 요소 id의 앞글자.
+// 그룹 이름과 탭 순서는 네 종류 장비가 함께 쓰고(장비 등록 > 그룹 관리), 탭에는 그 종류 장비가 있는 그룹 + 빈 그룹만 나온다.
+const GROUP_VIEWS = {
+  net: {what:'네트워크 장비', list:()=>NETS, others:()=>[...SERVERS, ...DBS, ...FACS], cur:()=>netGroupFilter, set:k=>{ netGroupFilter = k; },
+    render:()=>renderNetwork(), clearSearch(){ $('#net-search').value = ''; scheduleNetMacSearch(); }},
+  srv: {what:'서버', list:()=>SERVERS, others:()=>[...DBS, ...NETS, ...FACS], cur:()=>srvGroupFilter, set:k=>{ srvGroupFilter = k; },
+    render:()=>renderServers(), clearSearch(){ $('#srv-search').value = ''; }},
+};
 // 그룹 관리의 정식 그룹 이름 목록. 1초 폴링마다 부르지 않고 1분에 한 번(또는 그룹을 바꾼 직후)만 새로 받는다.
 let NET_GROUP_CATALOG = null, NET_GROUP_CATALOG_AT = 0, NET_GROUP_CATALOG_BUSY = false;
 let NET_GROUP_ORDER = [], NET_TAB_DRAG = null;
@@ -4386,50 +4404,52 @@ async function refreshNetGroupCatalog(){
     if(r.ok){
       setNetGroupCatalog(j.groups, j.netGroupOrder);
       REG_GROUP_NAMES = (j.groups||[]).map(g=>g.name).filter(Boolean);
-      if(currentView === 'network') renderNetwork();
+      if(currentView === 'network') renderNetwork(); else if(currentView === 'servers') renderServers();
     }
   }catch{ /* 다음 주기에 다시 */ }
   finally{ NET_GROUP_CATALOG_BUSY = false; }
 }
 function netCanEditGroup(){ return CURRENT_ROLE_RANK >= 1; }
 function netInGroupTab(n, key){ return !key || (key===NET_GRP_NONE ? !n.group : n.group===key); }
-function renderNetGroupTabs(){
-  const bar = $('#net-group-tabs'); if(!bar) return;
+function renderNetGroupTabs(v){
+  const G = GROUP_VIEWS[v], bar = $(`#${v}-group-tabs`); if(!bar) return;
+  let cur = G.cur();
   if(NET_TAB_DRAG) return;   // 탭 순서를 끄는 중엔 다시 그리지 않는다(끌기가 끊김)
   if(Date.now() - NET_GROUP_CATALOG_AT > 60000) refreshNetGroupCatalog();
-  const netNames = new Set(NETS.map(n=>n.group).filter(Boolean));
-  const otherNames = new Set([...SERVERS, ...DBS, ...FACS].map(e=>e.group).filter(Boolean));
+  const L0 = G.list();
+  const netNames = new Set(L0.map(n=>n.group).filter(Boolean));
+  const otherNames = new Set(G.others().map(e=>e.group).filter(Boolean));
   const emptyManaged = (NET_GROUP_CATALOG||[]).filter(g=> !netNames.has(g) && !otherNames.has(g));
   // 순서: 탭을 끌어 정한 순서(NET_GROUP_ORDER, 서버 저장) -> 거기 없는 그룹은 뒤에 가나다순
   const rank = new Map(NET_GROUP_ORDER.map((n, i)=>[n, i]));
   const rk = n=> rank.has(n) ? rank.get(n) : 1e9;
   const names = [...new Set([...netNames, ...emptyManaged])].sort((a, b)=> rk(a) - rk(b) || a.localeCompare(b, 'ko'));
-  const hasNone = NETS.some(n=>!n.group);
-  if(netGroupFilter===NET_GRP_NONE ? !hasNone : (netGroupFilter && !names.includes(netGroupFilter))) netGroupFilter = '';
+  const hasNone = L0.some(n=>!n.group);
+  if(cur===NET_GRP_NONE ? !hasNone : (cur && !names.includes(cur))) G.set(cur = '');
   const keys = ['', ...names, ...(hasNone ? [NET_GRP_NONE] : [])];
   const edit = netCanEditGroup();
   const tabs = keys.map(k=>{
-    const L = NETS.filter(n=>netInGroupTab(n, k));
+    const L = L0.filter(n=>netInGroupTab(n, k));
     const crit = L.filter(n=>n.status==='crit').length, warn = L.filter(n=>n.status==='warn').length;
     return {k, label: k==='' ? '전체' : k===NET_GRP_NONE ? '미지정' : k, cnt: L.length, crit, warn};
   });
   // 1초마다 불리므로 바뀐 게 있을 때만 다시 그린다 (마우스를 올린 탭이 깜빡이지 않게)
-  const sig = JSON.stringify([netGroupFilter, edit, tabs]);
+  const sig = JSON.stringify([cur, edit, tabs]);
   if(bar.dataset.sig === sig) return;
   bar.dataset.sig = sig;
   bar.innerHTML = tabs.map(t=>{
-    const on = t.k===netGroupFilter, bad = t.crit + t.warn;
+    const on = t.k===cur, bad = t.crit + t.warn;
     const movable = edit && t.k!=='' && t.k!==NET_GRP_NONE;
-    const tip = t.k==='' ? '모든 네트워크 장비' : t.k===NET_GRP_NONE ? '그룹이 정해지지 않은 장비 -- 장비를 여기에 놓으면 그룹이 빠집니다' : `"${t.label}" 그룹${t.cnt ? '' : ' (아직 장비 없음)'}${edit ? ' -- 장비를 여기에 끌어 놓으면 이 그룹으로 옮겨집니다 · 탭을 끌어 좌우로 옮기면 순서가 바뀝니다' : ''}`;
+    const tip = t.k==='' ? `모든 ${G.what}` : t.k===NET_GRP_NONE ? '그룹이 정해지지 않은 장비 -- 장비를 여기에 놓으면 그룹이 빠집니다' : `"${t.label}" 그룹${t.cnt ? '' : ' (아직 장비 없음)'}${edit ? ' -- 장비를 여기에 끌어 놓으면 이 그룹으로 옮겨집니다 · 탭을 끌어 좌우로 옮기면 순서가 바뀝니다' : ''}`;
     return `<button type="button" class="subtab${on?' active':''}${movable?' grp-movable':''}" role="tab" aria-selected="${on}" data-grp="${escapeHtml(t.k)}"${t.k==='' ? '' : ' data-drop="1"'}${movable ? ' draggable="true"' : ''} title="${escapeHtml(tip)}">${escapeHtml(t.label)}<span class="grp-cnt">${t.cnt}</span>${bad ? `<span class="grp-bad${t.crit?' crit':''}" title="장애 ${t.crit}대 · 경고 ${t.warn}대">${bad}</span>` : ''}</button>`;
   }).join('') + (edit ? `<button type="button" class="subtab grp-new" data-grp="${NET_GRP_NEW}" data-drop="1" title="새 그룹 만들기 -- 누르면 빈 그룹을 만듭니다. 장비를 여기에 끌어 놓거나 체크한 뒤 누르면 만들면서 옮깁니다">+ 새 그룹</button>` : '');
 }
-function netGroupNote(text, ok){
-  const el = $('#net-group-msg'); if(!el) return;
+function netGroupNote(v, text, ok){
+  const G = GROUP_VIEWS[v], el = $(`#${v}-group-msg`); if(!el) return;
   el.textContent = text;
   el.style.color = ok ? 'var(--good)' : 'var(--crit)';
-  clearTimeout(NET_GROUP_MSG_TIMER);
-  NET_GROUP_MSG_TIMER = setTimeout(()=>{ el.textContent = ''; }, ok ? 4000 : 8000);
+  clearTimeout(G.timer);
+  G.timer = setTimeout(()=>{ el.textContent = ''; }, ok ? 4000 : 8000);
 }
 function netGroupNameError(name){
   if(!name) return '그룹 이름을 입력하세요';
@@ -4437,7 +4457,7 @@ function netGroupNameError(name){
   return '';
 }
 // 그룹 이름을 묻는 창. 고른/입력한 이름을 돌려주고, 취소하면 null.
-function askNetGroupName(count, isNew){
+function askNetGroupName(v, count, isNew){
   return new Promise(resolve=>{
     const input = $('#netGroupInput'), err = $('#netGroupErr');
     $('#netGroupTitle').textContent = isNew ? '새 그룹 만들기' : '그룹 지정';
@@ -4467,7 +4487,15 @@ function askNetGroupName(count, isNew){
       const name = input.value.trim();
       const e = (isNew || name) ? netGroupNameError(name) : '';
       if(e){ err.textContent = e; input.focus(); return; }
-      if(isNew && names.includes(name)){ err.textContent = `"${name}" 그룹은 이미 있습니다. 그 탭에 놓거나 "그룹 지정"에서 고르세요`; return; }
+      if(isNew && names.includes(name)){
+        // 이 화면에 탭이 없는 그룹(다른 종류 장비만 쓰는 그룹)이면, 옮길 장비가 있을 때는 그 그룹으로 그대로 옮긴다
+        const shown = $$(`#${v}-group-tabs [data-grp]`).some(x=>x.dataset.grp===name);
+        if(shown || !count){
+          err.textContent = shown ? `"${name}" 그룹은 이미 있습니다. 그 탭에 놓거나 "그룹 지정"에서 고르세요`
+            : `"${name}" 그룹은 이미 있습니다(다른 종류 장비가 쓰는 중). ${GROUP_VIEWS[v].what}를 체크한 뒤 "그룹 지정"에서 고르세요`;
+          return;
+        }
+      }
       cleanup(name);
     }
     function onCancel(){ cleanup(null); }
@@ -4480,9 +4508,9 @@ function askNetGroupName(count, isNew){
     input.addEventListener('input', onInput);
   });
 }
-async function netMoveGroup(ids, group){
-  const todo = ids.filter(id=>{ const n = NETS.find(x=>x.id===id); return n && (n.group||'') !== group; });
-  if(!todo.length){ netGroupNote(group ? `이미 "${group}" 그룹에 있습니다` : '이미 미지정입니다', true); return; }
+async function netMoveGroup(v, ids, group){
+  const todo = ids.filter(id=>{ const n = GROUP_VIEWS[v].list().find(x=>x.id===id); return n && (n.group||'') !== group; });
+  if(!todo.length){ netGroupNote(v, group ? `이미 "${group}" 그룹에 있습니다` : '이미 미지정입니다', true); return; }
   try{
     const r = await apiFetch('/api/devices/bulk-group', {
       method:'POST', headers:{'Content-Type':'application/json'},
@@ -4495,12 +4523,12 @@ async function netMoveGroup(ids, group){
     if(j.groupCreated) NET_GROUP_CATALOG = [...new Set([...(NET_GROUP_CATALOG||[]), group])];
     await afterDeviceChange();
     refreshNetGroupCatalog();
-    netGroupNote(`장비 ${j.movedCount}대를 ${group ? `"${group}" 그룹으로` : '미지정으로'} 옮겼습니다`, true);
+    netGroupNote(v, `장비 ${j.movedCount}대를 ${group ? `"${group}" 그룹으로` : '미지정으로'} 옮겼습니다`, true);
   }catch(err){
-    netGroupNote(err.message, false);
+    netGroupNote(v, err.message, false);
   }
 }
-async function netCreateGroup(name){
+async function netCreateGroup(v, name){
   try{
     const r = await apiFetch('/api/groups', {
       method:'POST', headers:{'Content-Type':'application/json'},
@@ -4511,13 +4539,13 @@ async function netCreateGroup(name){
     if(!r.ok) throw new Error((j && j.error) || `그룹 만들기 실패 (HTTP ${r.status})`);
     NET_GROUP_CATALOG = [...new Set([...(NET_GROUP_CATALOG||[]), name])];
     REG_GROUP_NAMES = [...new Set([...REG_GROUP_NAMES, name])];
-    netGroupFilter = name;
+    GROUP_VIEWS[v].set(name);
     clearDeviceSelection();
-    renderNetwork();
+    GROUP_VIEWS[v].render();
     refreshNetGroupCatalog();
-    netGroupNote(`"${name}" 그룹을 만들었습니다. 다른 탭에서 장비 줄을 끌어(여러 대는 체크 칸을 훑어 선택) 이 탭에 놓으세요`, true);
+    netGroupNote(v, `"${name}" 그룹을 만들었습니다. 다른 탭에서 장비 줄을 끌어(여러 대는 체크 칸을 훑어 선택) 이 탭에 놓으세요`, true);
   }catch(err){
-    netGroupNote(err.message, false);
+    netGroupNote(v, err.message, false);
   }
 }
 /* 네트워크 화면 MAC/IP 검색 (2026-12-24, "맥주소가 검색 가능하게 만들어줘"): 검색창에 MAC 일부나 IP를
@@ -4574,36 +4602,37 @@ function renderNetMacResults(){
   }));
 }
 function netDragCleanup(){
+  const v = NET_DRAG_V;
   NET_DRAG_IDS = null;
-  const bar = $('#net-group-tabs');
-  if(bar){ bar.classList.remove('dragging'); $$('#net-group-tabs .drop-over').forEach(b=>b.classList.remove('drop-over')); }
-  $$('#net-tbody tr.drag-src').forEach(tr=>tr.classList.remove('drag-src'));
+  const bar = $(`#${v}-group-tabs`);
+  if(bar){ bar.classList.remove('dragging'); $$(`#${v}-group-tabs .drop-over`).forEach(b=>b.classList.remove('drop-over')); }
+  $$(`#${v}-tbody tr.drag-src`).forEach(tr=>tr.classList.remove('drag-src'));
 }
 /* 여러 대 한 번에 고르기 (2026-12-24, "그룹으로 드래그 여러 개 지정해서 가능하게"):
    체크 칸을 누른 채 위아래로 훑으면 지나간 줄이 모두 같은 상태(선택/해제)로 바뀌고, Shift+클릭은 마지막으로
    누른 줄부터 범위 선택, Ctrl(⌘)+클릭은 줄 어디서나 한 대씩 넣고 빼기. 표는 1초마다 다시 그려지므로 이벤트는
    표 몸통(tbody, 다시 그려도 그대로 남음)에 한 번만 걸고, 선택 상태는 selectedDeviceIds 하나만 본다. */
 let NET_PAINT = null, NET_PAINT_SWALLOW = false, NET_SEL_ANCHOR = null;
-function netVisibleRowIds(){ return $$('#net-tbody tr[data-id]').map(tr=>tr.dataset.id); }
-function netSelRefresh(){
-  $$('#net-tbody tr[data-id]').forEach(tr=>{
+function netVisibleRowIds(v){ return $$(`#${v}-tbody tr[data-id]`).map(tr=>tr.dataset.id); }
+function netSelRefresh(v){
+  $$(`#${v}-tbody tr[data-id]`).forEach(tr=>{
     const on = selectedDeviceIds.has(tr.dataset.id);
     tr.classList.toggle('row-checked', on);
     const cb = tr.querySelector('.row-select'); if(cb) cb.checked = on;
   });
   if(NET_PAINT) return;   // 훑는 중엔 막대를 띄우지 않음(표가 밀리지 않게) -- mouseup에서 띄운다
-  updateSelectBar('net');
-  updateSelectAll('net', 'net-tbody', 1);
+  updateSelectBar(v);
+  updateSelectAll(v, `${v}-tbody`, 1);
 }
-function netSelRange(fromId, toId, on){
-  const ids = netVisibleRowIds();
+function netSelRange(v, fromId, toId, on){
+  const ids = netVisibleRowIds(v);
   let a = ids.indexOf(fromId), b = ids.indexOf(toId);
   if(b < 0) return;
   if(a < 0) a = b;
   if(a > b) [a, b] = [b, a];
   ids.slice(a, b + 1).forEach(id=>{ if(on) selectedDeviceIds.add(id); else selectedDeviceIds.delete(id); });
 }
-function wireNetMultiSelect(tbody){
+function wireNetMultiSelect(tbody, v){
   tbody.addEventListener('mousedown', e=>{
     if(e.button !== 0 || !netCanEditGroup()) return;
     const td = e.target.closest('td.select-col'); if(!td) return;
@@ -4612,29 +4641,29 @@ function wireNetMultiSelect(tbody){
     NET_PAINT_SWALLOW = true;   // 이어지는 click(체크 칸 토글/상세창 열기)은 여기서 이미 처리
     const id = tr.dataset.id;
     if(e.shiftKey && NET_SEL_ANCHOR){
-      netSelRange(NET_SEL_ANCHOR, id, true);
+      netSelRange(v, NET_SEL_ANCHOR, id, true);
       NET_PAINT = null;
     }else{
       const on = !selectedDeviceIds.has(id);
-      NET_PAINT = {on, last: id};
+      NET_PAINT = {v, on, last: id};
       if(on) selectedDeviceIds.add(id); else selectedDeviceIds.delete(id);
       NET_SEL_ANCHOR = id;
     }
-    netSelRefresh();
+    netSelRefresh(v);
   });
   tbody.addEventListener('mouseover', e=>{
     if(!NET_PAINT) return;
     const tr = e.target.closest('tr[data-id]'); if(!tr || tr.dataset.id === NET_PAINT.last) return;
     // 마우스를 빨리 움직여 줄을 건너뛰어도 사이 줄까지 채운다
-    netSelRange(NET_PAINT.last, tr.dataset.id, NET_PAINT.on);
+    netSelRange(v, NET_PAINT.last, tr.dataset.id, NET_PAINT.on);
     NET_PAINT.last = tr.dataset.id;
-    netSelRefresh();
+    netSelRefresh(v);
   });
   document.addEventListener('mouseup', ()=>{
-    if(!NET_PAINT && !NET_PAINT_SWALLOW) return;
+    if(NET_PAINT ? NET_PAINT.v !== v : !NET_PAINT_SWALLOW) return;
     const painted = !!NET_PAINT;
     NET_PAINT = null;
-    if(painted) netSelRefresh();
+    if(painted) netSelRefresh(v);
     setTimeout(()=>{ NET_PAINT_SWALLOW = false; }, 0);   // mouseup 직후의 click까지만 삼킨다
   });
   tbody.addEventListener('click', e=>{
@@ -4645,42 +4674,42 @@ function wireNetMultiSelect(tbody){
     const id = tr.dataset.id;
     if(selectedDeviceIds.has(id)) selectedDeviceIds.delete(id); else selectedDeviceIds.add(id);
     NET_SEL_ANCHOR = id;
-    netSelRefresh();
+    netSelRefresh(v);
   }, true);
 }
 /* 그룹 탭 순서 바꾸기 (2026-12-24, "그룹의 순서를 변경할 수 있게"): 그룹 탭을 끌어 다른 탭의 왼쪽/오른쪽에
    놓는다. 장비 끌기(NET_DRAG_IDS)와 따로 움직인다. "전체"와 "미지정"은 자리 고정. */
 function netTabDragCleanup(){
   NET_TAB_DRAG = null;
-  $$('#net-group-tabs .tab-drag-src, #net-group-tabs .ins-before, #net-group-tabs .ins-after')
+  $$('.net-group-tabs .tab-drag-src, .net-group-tabs .ins-before, .net-group-tabs .ins-after')
     .forEach(x=> x.classList.remove('tab-drag-src', 'ins-before', 'ins-after'));
 }
-async function netSaveGroupOrder(order){
-  const bar = $('#net-group-tabs');
+async function netSaveGroupOrder(v, order){
+  const bar = $(`#${v}-group-tabs`);
   const prev = NET_GROUP_ORDER;
   // 지금 탭에 없는 그룹(서버만 쓰는 그룹 등)의 예전 순서는 뒤에 그대로 둔다. 지워진 그룹 이름은 버린다.
   const known = new Set(REG_GROUP_NAMES || []);
   NET_GROUP_ORDER = [...order, ...prev.filter(n=> !order.includes(n) && known.has(n))];
-  delete bar.dataset.sig; renderNetGroupTabs();
+  delete bar.dataset.sig; renderNetGroupTabs(v);
   try{
     const r = await apiFetch('/api/net-group-order', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({order: NET_GROUP_ORDER})});
     let j = null; try{ j = await r.json(); }catch{ /* JSON 아님 */ }
     if(!r.ok) throw new Error((j && j.error) || `순서 저장 실패 (HTTP ${r.status}) -- 서버가 최신 버전인지 확인해주세요`);
     NET_GROUP_ORDER = (j && j.order) || NET_GROUP_ORDER;
-    netGroupNote('그룹 순서를 바꿨습니다', true);
+    netGroupNote(v, '그룹 순서를 바꿨습니다', true);
   }catch(err){
     NET_GROUP_ORDER = prev;
-    delete bar.dataset.sig; renderNetGroupTabs();
-    netGroupNote(err.message, false);
+    delete bar.dataset.sig; renderNetGroupTabs(v);
+    netGroupNote(v, err.message, false);
   }
 }
-function wireNetGroupTabs(){
-  const bar = $('#net-group-tabs'), tbody = $('#net-tbody');
-  wireNetMultiSelect(tbody);
+function wireNetGroupTabs(v){
+  const G = GROUP_VIEWS[v], bar = $(`#${v}-group-tabs`), tbody = $(`#${v}-tbody`);
+  wireNetMultiSelect(tbody, v);
   bar.addEventListener('dragstart', e=>{
     const b = e.target.closest && e.target.closest('.subtab.grp-movable');
     if(!b || NET_DRAG_IDS || !netCanEditGroup()) return;
-    NET_TAB_DRAG = b.dataset.grp;
+    NET_TAB_DRAG = b.dataset.grp; NET_DRAG_V = v;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', NET_TAB_DRAG);
     b.classList.add('tab-drag-src');
@@ -4688,7 +4717,7 @@ function wireNetGroupTabs(){
   bar.addEventListener('dragover', e=>{
     if(!NET_TAB_DRAG) return;
     const b = e.target.closest('.subtab.grp-movable');
-    $$('#net-group-tabs .ins-before, #net-group-tabs .ins-after').forEach(x=>{ if(x!==b) x.classList.remove('ins-before', 'ins-after'); });
+    $$('.ins-before, .ins-after', bar).forEach(x=>{ if(x!==b) x.classList.remove('ins-before', 'ins-after'); });
     if(!b || b.dataset.grp === NET_TAB_DRAG) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
@@ -4700,29 +4729,29 @@ function wireNetGroupTabs(){
     if(!NET_TAB_DRAG) return;
     const b = e.target.closest('.subtab.grp-movable'), src = NET_TAB_DRAG;
     const after = !!(b && b.classList.contains('ins-after'));
-    const order = $$('#net-group-tabs .subtab.grp-movable').map(x=>x.dataset.grp).filter(k=>k!==src);
+    const order = $$('.subtab.grp-movable', bar).map(x=>x.dataset.grp).filter(k=>k!==src);
     netTabDragCleanup();
-    if(!b || b.dataset.grp === src){ renderNetGroupTabs(); return; }
+    if(!b || b.dataset.grp === src){ renderNetGroupTabs(v); return; }
     e.preventDefault();
     order.splice(order.indexOf(b.dataset.grp) + (after ? 1 : 0), 0, src);
-    netSaveGroupOrder(order);
+    netSaveGroupOrder(v, order);
   });
-  document.addEventListener('dragend', ()=>{ if(NET_TAB_DRAG){ netTabDragCleanup(); renderNetGroupTabs(); } });
+  document.addEventListener('dragend', ()=>{ if(NET_TAB_DRAG && NET_DRAG_V === v){ netTabDragCleanup(); renderNetGroupTabs(v); } });
   bar.addEventListener('click', async e=>{
     const b = e.target.closest('[data-grp]'); if(!b) return;
     const key = b.dataset.grp;
     if(key === NET_GRP_NEW){
       const ids = [...selectedDeviceIds];
-      const name = await askNetGroupName(ids.length, true);
-      if(name) ids.length ? netMoveGroup(ids, name) : netCreateGroup(name);
+      const name = await askNetGroupName(v, ids.length, true);
+      if(name) ids.length ? netMoveGroup(v, ids, name) : netCreateGroup(v, name);
       return;
     }
-    if(key === netGroupFilter) return;
-    netGroupFilter = key;
-    $('#net-search').value = ''; scheduleNetMacSearch();   // 탭을 바꾸면 검색어도 비운다(다른 목록과 같게)
+    if(key === G.cur()) return;
+    G.set(key);
+    G.clearSearch();   // 탭을 바꾸면 검색어도 비운다(다른 목록과 같게)
     // 다른 탭에서 체크한 장비가 안 보이는 채로 같이 옮겨지지 않게 탭을 바꾸면 선택을 지운다
     clearDeviceSelection();
-    renderNetwork();
+    G.render();
   });
   tbody.addEventListener('dragstart', e=>{
     const h = e.target.closest && e.target.closest('tr[data-id]');
@@ -4733,20 +4762,20 @@ function wireNetGroupTabs(){
     e.dataTransfer.setData('text/plain', ids.join(','));
     const chip = document.createElement('div');
     chip.className = 'net-drag-chip';
-    chip.textContent = ids.length > 1 ? `장비 ${ids.length}대` : ((NETS.find(n=>n.id===id)||{}).name || '장비');
+    chip.textContent = ids.length > 1 ? `장비 ${ids.length}대` : ((G.list().find(n=>n.id===id)||{}).name || '장비');
     document.body.appendChild(chip);
     e.dataTransfer.setDragImage(chip, 14, 14);
     setTimeout(()=> chip.remove(), 0);
-    NET_DRAG_IDS = ids;
+    NET_DRAG_IDS = ids; NET_DRAG_V = v;
     bar.classList.add('dragging');
     ids.forEach(x=>{ const tr = tbody.querySelector(`tr[data-id="${CSS.escape(x)}"]`); if(tr) tr.classList.add('drag-src'); });
   });
-  document.addEventListener('dragend', ()=>{ if(NET_DRAG_IDS){ netDragCleanup(); renderNetwork(); } });
+  document.addEventListener('dragend', ()=>{ if(NET_DRAG_IDS && NET_DRAG_V === v){ netDragCleanup(); G.render(); } });
   bar.addEventListener('dragover', e=>{
     const b = NET_DRAG_IDS && e.target.closest('[data-drop]'); if(!b) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    $$('#net-group-tabs .drop-over').forEach(x=>{ if(x!==b) x.classList.remove('drop-over'); });
+    $$('.drop-over', bar).forEach(x=>{ if(x!==b) x.classList.remove('drop-over'); });
     b.classList.add('drop-over');
   });
   bar.addEventListener('dragleave', e=>{
@@ -4758,18 +4787,18 @@ function wireNetGroupTabs(){
     e.preventDefault();
     const ids = NET_DRAG_IDS, key = b.dataset.grp;
     netDragCleanup();
-    renderNetwork();
+    G.render();
     if(key === NET_GRP_NEW){
-      const name = await askNetGroupName(ids.length, true);
-      if(name) netMoveGroup(ids, name);
+      const name = await askNetGroupName(v, ids.length, true);
+      if(name) netMoveGroup(v, ids, name);
     }else{
-      netMoveGroup(ids, key===NET_GRP_NONE ? '' : key);
+      netMoveGroup(v, ids, key===NET_GRP_NONE ? '' : key);
     }
   });
-  $('#net-bulk-group-btn').addEventListener('click', async ()=>{
+  $(`#${v}-bulk-group-btn`).addEventListener('click', async ()=>{
     const ids = [...selectedDeviceIds]; if(!ids.length) return;
-    const name = await askNetGroupName(ids.length, false);
-    if(name !== null) netMoveGroup(ids, name);
+    const name = await askNetGroupName(v, ids.length, false);
+    if(name !== null) netMoveGroup(v, ids, name);
   });
 }
 

@@ -2382,7 +2382,7 @@ def api_bulk_set_device_group():
     try:
         for device_id in dict.fromkeys(ids):
             row = conn.execute('SELECT fields FROM devices WHERE id=?', (device_id,)).fetchone()
-            if device_id == LOCAL_ID or not row:
+            if not row:   # 서버 자신(LOCAL_ID)도 서버 목록에 나오므로 그룹은 정할 수 있다
                 skipped.append(device_id)
                 continue
             fields = json.loads(row['fields'] or '{}')
@@ -2416,7 +2416,7 @@ def api_bulk_set_device_group():
         try:
             storage.create_device_group(group, None)
             group_created = True
-            audit('CREATE_GROUP', target=group, details='네트워크 화면에서 장비를 옮기며 만듦')
+            audit('CREATE_GROUP', target=group, details='장비 목록 화면에서 장비를 옮기며 만듦')
         except ValueError:
             pass  # 그 사이 다른 곳에서 같은 이름을 만들었으면 그대로 쓴다
     for action, target, details in logs:
