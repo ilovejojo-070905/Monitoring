@@ -261,13 +261,13 @@
      칸이 넉넉하면 막대와 숫자를 한 줄로, 좁으면(작은 화면에서 % 폭 칸) 숫자를 위에·막대를 아래 칸 폭 전체로.
      트래픽도 좁으면 단위(Mbps)를 숫자 아래 작은 글씨로 내린다. 칸 폭 기준이라 화면 크기와 상관없이 맞는다. */
   .mcell,.tcell{container-type:inline-size;width:100%}
-  .mbar{display:flex;align-items:center;gap:6px}
+  .mbar{display:flex;align-items:center;justify-content:center;gap:6px}
   .mbar > .bar{width:48px;flex:none}
   .mbar > span{width:30px;text-align:left;flex:none}
   @container (max-width: 86px){
     .mbar{flex-direction:column;align-items:stretch;gap:1px}
     .mbar > .bar{width:100%;order:2;height:4px}
-    .mbar > span{width:auto;line-height:1.25}
+    .mbar > span{width:auto;line-height:1.25;text-align:center}
   }
 
   .table-wrap{overflow-x:auto;border-radius:var(--radius);border:1px solid var(--border)}
