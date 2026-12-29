@@ -123,7 +123,22 @@
   .sidebar::-webkit-scrollbar-thumb{background:var(--sidebar-border);border-radius:3px}
   .sidebar::-webkit-scrollbar-thumb:hover{background:var(--sidebar-text-faint)}
   .sidebar::-webkit-scrollbar-thumb:active{background:var(--sidebar-text-dim)}
-  .brand{display:flex;align-items:center;gap:12px;padding:6px 10px 22px;}
+  .brand{display:flex;align-items:center;gap:12px;padding:6px 10px 14px;}
+  .menu-search{display:flex;align-items:center;gap:8px;margin:0 2px 4px;padding:8px 11px;flex:none;border-radius:9px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.22);transition:background .15s,border-color .15s}
+  .menu-search:focus-within{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.6)}
+  .menu-search svg{width:15px;height:15px;flex:none;stroke:var(--sidebar-text-dim)}
+  .menu-search input{flex:1;min-width:0;background:none;border:none;outline:none;color:var(--sidebar-text);font-size:13px;font-family:inherit;padding:0}
+  .menu-search input::placeholder{color:rgba(255,255,255,.6)}
+  .menu-search button{background:none;border:none;color:var(--sidebar-text-dim);font-size:13px;line-height:1;padding:2px;cursor:pointer}
+  .menu-search button:hover{color:var(--sidebar-text)}
+  .sidebar.searching :is(.nav-group-label,.nav-group-wrap){display:none!important}
+  .menu-results{display:flex;flex-direction:column;gap:3px}
+  .menu-hit{display:flex;flex-direction:column;gap:2px;width:100%;padding:8px 12px;text-align:left;font-family:inherit;border:1px solid transparent;border-radius:var(--radius-sm);background:none;color:var(--sidebar-text);cursor:pointer}
+  .menu-hit b{font-size:13.5px;font-weight:600}
+  .menu-hit span{font-size:12px;color:var(--sidebar-text-dim)}
+  .menu-hit:hover{background:var(--sidebar-hover)}
+  .menu-hit.sel{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.3)}
+  .menu-none{padding:14px 12px;font-size:13px;color:var(--sidebar-text-dim)}
   .brand-mark{width:42px;height:42px;border-radius:11px;background:#fff;display:flex;align-items:center;justify-content:center;flex:none;box-shadow:0 0 0 1px rgba(255,255,255,.4) inset}
   .brand-text b{color:var(--sidebar-text)}
   .brand-mark svg{width:24px;height:24px;stroke:var(--sidebar-bg)}
@@ -872,6 +887,12 @@
       <div class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17V7l8-4 8 4v10l-8 4-8-4Z"/><path d="M4 7l8 4 8-4"/><path d="M12 11v10"/></svg></div>
       <div class="brand-text"><b>InfraSight</b><span>통합 인프라 관제</span></div>
     </div>
+    <div class="menu-search">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="text" id="menuSearch" name="menu-search" placeholder="메뉴 검색" aria-label="메뉴 검색" autocomplete="off" spellcheck="false" maxlength="40">
+      <button type="button" id="menuSearchClear" aria-label="검색어 지우기" title="지우기" style="display:none">✕</button>
+    </div>
+    <div class="menu-results" id="menuSearchResults"></div>
 
     <button class="nav-group-label" data-group="navgrp-monitor">모니터링<svg class="chev" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
     <div class="nav-group-wrap" id="navgrp-monitor"><div class="nav-group-inner">
@@ -11861,6 +11882,111 @@ function expandNavGroupFor(viewName){
   const label = $(`.nav-group-label[data-group="${wrap.id}"]`);
   if(label) setNavGroupCollapsed(label, false);
 }
+
+/* ================= 메뉴 검색 (2026-12-29 "InfraSight와 모니터링 사이에 메뉴 찾을 수 있게 검색창") =================
+   왼쪽 메뉴 이름뿐 아니라 화면 안쪽 탭(예: 장비 등록 > 설정 자동 백업)과 비슷한 말(예: config, 컨피그)로도 찾는다.
+   안쪽 탭은 권한에 따라 화면에 들어가야 나타나는 것이 있어서, 필요한 권한(r: 0 조회, 1 운영자, 2 관리자)을 여기 같이 적는다. */
+const MENU_KEYWORDS = {
+  overview: '대시보드 홈 메인 요약 dashboard', topology: '토폴로지 구성도 연결도 지도 배치 평면도 topology',
+  servers: '서버 목록 cpu 메모리 디스크 프로세스 에이전트 그룹 server', database: 'db 디비 오라클 mysql database',
+  network: '스위치 라우터 포트 포트맵 트래픽 맥 mac 인터페이스 snmp 그룹 network switch', facility: 'ups 항온항습기 온도 습도 전원 센서',
+  pcfinder: '컴퓨터 사용자 ip mac 맥 주소 위치 진단', zerotrust: '제로트러스트 보호 상태 zero trust',
+  pcsecurity: '백신 방화벽 윈도우 업데이트 암호화 금지 프로그램 부서 위치 그룹', netsec: '격리 차단 미등록 기기 nac',
+  security: '로그인 인증 비밀번호 otp', incidents: '알람 경고 장애 이력 로그 event', flowanalysis: '넷플로우 netflow sflow 대역폭',
+  sla: '가동율 보고서 리포트 통계 mttr mtbf 엑셀 pdf', register: '추가 수정 삭제 등록 엑셀 일괄', channels: '메일 문자 알람 통지 알림',
+  users: '계정 아이디 권한 비밀번호 담당 장비 관리자 운영자 user', backup: '복구 복원 저장 디비 암호화 backup restore', publicstatus: '공지 외부 공개 status',
+};
+const MENU_TABS = [
+  {v:'pcfinder', sel:'#pcf-tabs [data-tab="list"]', t:'설치된 PC 목록', k:'에이전트 버전 agent 온라인 오프라인'},
+  {v:'pcfinder', sel:'#pcf-tabs [data-tab="setup"]', t:'PC 에이전트 설치', k:'agent 배포 다운로드 설치 파일', r:2},
+  {v:'netsec', sel:'#netsec-tabs [data-tab="devices"]', t:'네트워크에 연결된 기기', k:'미등록 허용 격리 mac 맥 nac'},
+  {v:'netsec', sel:'#netsec-tabs [data-tab="snmp"]', t:'장비 SNMP 보안', k:'community 커뮤니티 v3 점검'},
+  {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-vuln"]', t:'소프트웨어 취약점 점검', k:'cve 보안 패치', r:2},
+  {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-siem"]', t:'보안 로그 외부 전송', k:'siem syslog', r:2},
+  {v:'security', sel:'#sec-tabs [data-tab="totp"]', t:'2단계 인증', k:'2fa otp totp 이중 인증'},
+  {v:'security', sel:'#sec-tabs [data-tab="policy"]', t:'보안 정책', k:'비밀번호 접속 시간 ip 제한 2fa 의무', r:2},
+  {v:'security', sel:'#sec-tabs [data-tab="logins"]', t:'로그인 승인 · 세션', k:'접속 중 강제 로그아웃', r:2},
+  {v:'security', sel:'#sec-tabs [data-tab="elev"]', t:'임시 권한', k:'권한 상승 승인'},
+  {v:'security', sel:'#sec-tabs [data-tab="agenttls"]', t:'에이전트 통신 암호화', k:'https tls 인증서', r:2},
+  {v:'security', sel:'#sec-tabs [data-tab="token"]', t:'API 토큰', k:'api token 연동'},
+  {v:'security', sel:'#sec-tabs [data-tab="audit"]', t:'감사 로그', k:'audit 작업 기록 이력', r:2},
+  {v:'incidents', sel:'#inc-filter-history', t:'접속/설정 이력', k:'로그인 telnet ssh syslog 텔넷 변경 접속 기록', r:2},
+  {v:'register', sel:'#reg-tabs [data-tab="scan"]', t:'네트워크 자동 스캔', k:'검색 대역 ip scan', r:1},
+  {v:'register', sel:'#reg-tabs [data-tab="group"]', t:'장비 그룹', k:'그룹 관리 이름 group', r:1},
+  {v:'register', sel:'#reg-tabs [data-tab="threshold"]', t:'임계치 기본값', k:'cpu 메모리 경고 기준 threshold', r:1},
+  {v:'register', sel:'#reg-tabs [data-tab="maint"]', t:'점검창 자동화', k:'정기 점검 예약 알림 끄기 maintenance', r:1},
+  {v:'register', sel:'#reg-tabs [data-tab="license"]', t:'소프트웨어 라이선스', k:'license 프로그램 수량 만료', r:1},
+  {v:'register', sel:'#reg-tabs [data-tab="cfgbk"]', t:'설정 자동 백업', k:'config 컨피그 자동저장 자동 저장 네트워크 장비 스위치 backup', r:2},
+  {v:'network', t:'장비별 설정 백업 (목록에서 장비 클릭)', k:'config 컨피그 자동저장 비교 backup'},
+  ...[['ch-smtp-body', '이메일', 'smtp mail 메일'], ['ch-slack-body', 'Slack', '슬랙'], ['ch-kakao-body', '카카오톡', 'kakao 카톡'],
+    ['ch-kakaobiz-body', '카카오 알림톡', 'kakao 카톡'], ['ch-sms-body', 'SMS', '문자'], ['esc-body', '에스컬레이션', '상위 담당자 재알림'],
+    ['rs-body', '정기 보고서', '리포트 report 자동 발송']].map(([key, t, k])=>({v:'channels', sel:`#ch-tabs [data-tab="${key}"]`, t, k:k + ' 알림', r:1})),
+];
+const menuNorm = s=> String(s||'').toLowerCase().normalize('NFC').replace(/\s+/g, '');
+let MENU_HITS = [], MENU_SEL = 0;
+function menuLabel(view){
+  const btn = $(`.nav-item[data-view="${view}"]`), wrap = btn && btn.closest('.nav-group-wrap');
+  if(!btn || btn.style.display==='none' || wrap.style.display==='none') return null;   // 이 계정에 안 보이는 메뉴
+  const c = btn.cloneNode(true); c.querySelectorAll('.count, svg').forEach(x=>x.remove());
+  return {name: c.textContent.replace(/\s+/g, ' ').trim(), group: $(`.nav-group-label[data-group="${wrap.id}"]`).textContent.trim()};
+}
+function menuSearch(q){
+  const words = String(q).split(/\s+/).map(menuNorm).filter(Boolean);
+  if(!words.length) return [];
+  const all = [];
+  $$('.nav-item').forEach(b=>{
+    const m = menuLabel(b.dataset.view); if(m) all.push({v:b.dataset.view, t:m.name, path:m.group, k:MENU_KEYWORDS[b.dataset.view]});
+  });
+  MENU_TABS.forEach(x=>{
+    const m = CURRENT_ROLE_RANK >= (x.r||0) && menuLabel(x.v); if(m) all.push({...x, path:m.name});
+  });
+  const joined = words.join('');
+  return all.map((x, i)=>{
+    const t = menuNorm(x.t), hay = t + ' ' + String(x.k||'').split(' ').map(menuNorm).join(' ');
+    if(!t.includes(joined) && !words.every(w=>hay.includes(w))) return null;
+    return {x, s: t.startsWith(joined) ? 0 : t.includes(joined) ? 1 : 2, i};
+  }).filter(Boolean).sort((a, b)=> a.s - b.s || a.i - b.i).map(h=>h.x);
+}
+function renderMenuSearch(){
+  const q = $('#menuSearch').value, on = !!q.trim(), box = $('#menuSearchResults');
+  $('#sidebar').classList.toggle('searching', on);
+  $('#menuSearchClear').style.display = q ? '' : 'none';
+  MENU_HITS = on ? menuSearch(q) : [];
+  MENU_SEL = Math.min(MENU_SEL, Math.max(0, MENU_HITS.length - 1));
+  box.innerHTML = !on ? '' : MENU_HITS.map((h, i)=>
+    `<button type="button" class="menu-hit${i===MENU_SEL?' sel':''}" data-i="${i}"><b>${escapeHtml(h.t)}</b><span>${escapeHtml(h.path)}</span></button>`).join('')
+    || '<div class="menu-none">찾는 메뉴가 없습니다</div>';
+}
+function clearMenuSearch(){ $('#menuSearch').value = ''; MENU_SEL = 0; renderMenuSearch(); }
+function openMenuHit(h){
+  if(!h) return;
+  clearMenuSearch();
+  $('#menuSearch').blur();
+  switchView(h.v);
+  if(!h.sel || currentView !== h.v) return;   // 장비 수정 중이라 이동을 취소한 경우
+  // 권한에 따라 켜지는 탭은 화면에 들어간 뒤 조금 있다 나타나므로 잠깐 기다렸다 누른다
+  let left = 30;
+  (function go(){
+    if(currentView !== h.v) return;
+    const b = $(h.sel);
+    if(b && b.style.display !== 'none'){ b.click(); window.scrollTo(0, 0); }
+    else if(--left > 0) setTimeout(go, 100);
+  })();
+}
+$('#menuSearch').addEventListener('input', ()=>{ MENU_SEL = 0; renderMenuSearch(); });
+$('#menuSearch').addEventListener('keydown', e=>{
+  if(e.isComposing) return;   // 한글을 조합하는 중의 Enter는 글자 확정이다
+  if(e.key==='Enter'){ e.preventDefault(); openMenuHit(MENU_HITS[MENU_SEL]); }
+  else if(e.key==='Escape') clearMenuSearch();
+  else if((e.key==='ArrowDown' || e.key==='ArrowUp') && MENU_HITS.length){
+    e.preventDefault();
+    MENU_SEL = (MENU_SEL + (e.key==='ArrowDown' ? 1 : -1) + MENU_HITS.length) % MENU_HITS.length;
+    renderMenuSearch();
+    const s = $('#menuSearchResults .sel'); if(s) s.scrollIntoView({block:'nearest'});
+  }
+});
+$('#menuSearchClear').addEventListener('click', ()=>{ clearMenuSearch(); $('#menuSearch').focus(); });
+$('#menuSearchResults').addEventListener('click', e=>{ const b = e.target.closest('.menu-hit'); if(b) openMenuHit(MENU_HITS[+b.dataset.i]); });
 
 /* ================= clock ================= */
 function tickClock(){

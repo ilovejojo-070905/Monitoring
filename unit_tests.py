@@ -5960,6 +5960,27 @@ def test_switch_link_ports():
           and "escapeHtml(m.ip || nd.ip)" in html and "(NETS.find(n=>n.id===l.peerId)||{}).ip" in html)
 
 
+def test_menu_search():
+    """왼쪽 메뉴 검색창: 적어 둔 안쪽 탭이 실제 화면에 있고, 모든 메뉴에 비슷한 말이 있다 (2026-12-29)"""
+    import re
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), encoding='utf-8') as f:
+        html = f.read()
+    side = html[html.index('<aside class="sidebar"'):html.index('</aside>')]
+    check('MS1 검색창이 InfraSight 이름과 "모니터링" 사이에 있다',
+          side.index('class="brand-text"') < side.index('id="menuSearch"') < side.index('data-group="navgrp-monitor"'))
+    js = html[html.index('const MENU_KEYWORDS = {'):html.index('const menuNorm')]
+    views = re.findall(r'class="nav-item[^"]*" data-view="(\w+)"', side)
+    kw = set(re.findall(r"(\w+): '", js[:js.index('const MENU_TABS')]))
+    check('MS2 모든 메뉴가 검색 대상이다', set(views) == kw, (set(views) ^ kw))
+    bad = []
+    for view, tab in re.findall(r"\{v:'(\w+)', sel:'#[\w-]+ \[data-tab=\"([\w-]+)\"\]'", js) + [('channels', k) for k in re.findall(r"\['([\w-]+-body)'", js)]:
+        if view not in views or not (f"key:'{tab}'" in html or f'data-tab="{tab}">' in html.replace(js, '') or f"{{body:'{tab}'" in html):
+            bad.append((view, tab))
+    check('MS3 검색에 적힌 안쪽 탭이 모두 실제로 있다', not bad and js.count("{v:'") >= 20, bad)
+    check('MS4 권한이 없는 메뉴·탭은 검색 결과에 나오지 않는다',
+          "btn.style.display==='none' || wrap.style.display==='none'" in html and 'CURRENT_ROLE_RANK >= (x.r||0)' in html)
+
+
 def test_bulk_device_group():
     """네트워크 화면 그룹 탭: 끌어 놓기 / "그룹 지정"이 부르는 /api/devices/bulk-group (2026-12-24)"""
     undo = _ac_env()
@@ -7029,6 +7050,7 @@ def main():
         test_login_guard,
         test_device_trust,
         test_quarantine_proposals,
+        test_menu_search,
         test_bulk_device_group,
         test_mac_search,
         test_device_scope,
