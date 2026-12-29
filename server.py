@@ -4288,7 +4288,9 @@ def api_pc_agents_auto_update():
 @require_role('VIEWER')
 def api_pc_agents_list():
     items = pc_groups.annotate(pc_agents.list_summaries())
-    return jsonify({'items': items, 'online': sum(1 for i in items if i['online']), 'total': len(items)})
+    build = pc_agents.latest_build(_agent_exe_path()) or {}     # PC 찾기 목록의 "구버전" 표시 기준
+    return jsonify({'items': items, 'online': sum(1 for i in items if i['online']), 'total': len(items),
+                    'latestVersion': build.get('version')})
 
 
 # ---- PC 그룹 (부서·위치) -------------------------------------------------------
