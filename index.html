@@ -264,14 +264,10 @@
   .mbar{display:flex;align-items:center;gap:6px}
   .mbar > .bar{width:48px;flex:none}
   .mbar > span{width:30px;text-align:left;flex:none}
-  .tcell small{font-size:inherit}
   @container (max-width: 86px){
-    .mbar{flex-direction:column;align-items:stretch;gap:3px}
-    .mbar > .bar{width:100%;order:2}
-    .mbar > span{width:auto}
-  }
-  @container (max-width: 84px){
-    .tcell small{display:block;font-size:11px;color:var(--text-faint);line-height:1.2}
+    .mbar{flex-direction:column;align-items:stretch;gap:1px}
+    .mbar > .bar{width:100%;order:2;height:4px}
+    .mbar > span{width:auto;line-height:1.25}
   }
 
   .table-wrap{overflow-x:auto;border-radius:var(--radius);border:1px solid var(--border)}
@@ -364,7 +360,12 @@
   .audit-clip.open{white-space:normal;overflow-wrap:anywhere}
   table.data.reg-device-table{font-size:13px}
   table.data.reg-device-table thead th{font-size:13px;text-align:center;color:var(--chrome-text)}
-  table.data.reg-device-table tbody td{padding:8px 14px;text-align:center}
+  table.data.reg-device-table tbody td{padding:4px 14px;text-align:center}
+  /* 장비 목록 줄 높이 줄이기(2026-12-29 "네트워크에 등록된 장비들 사이즈를 더 줄여서 보여줘"): 한 화면에 더 많은
+     장비가 보이게 줄 위아래 여백·상태 배지·끌기 손잡이를 얇게. 글자 크기(13px)는 그대로. */
+  table.data.reg-device-table thead th{padding-top:7px;padding-bottom:7px}
+  table.data.reg-device-table tbody td .pill{padding:1px 8px}
+  table.data.reg-device-table .drag-handle{padding:1px 3px}
   table.data.reg-device-table td.name{font-weight:700}
   /* 사용자 보고("전체 검색창에 검색할 수 없는 정보를 기입하면 메뉴(심각도
      시각 영역 대상 등)가 움직여 ... 위험 주의 정보 미해결 접속/이력도
@@ -4151,7 +4152,7 @@ function renderNetworkSkeleton(){
           <th data-sort-col="type">유형<span class="sort-arrow" id="net-sort-type"></span></th>
           <th data-sort-col="ip">IP<span class="sort-arrow" id="net-sort-ip"></span></th>
           <th data-sort-col="group">그룹<span class="sort-arrow" id="net-sort-group"></span></th>
-          <th>CPU</th><th>MEM</th><th>트래픽</th><th>응답시간</th><th>Uptime</th>
+          <th>CPU</th><th>MEM</th><th title="In+Out 합계, 단위 Mbps" style="line-height:1.1">트래픽<br><span style="font-size:11px;font-weight:600;opacity:.75;text-transform:none">Mbps</span></th><th>응답시간</th><th>Uptime</th>
           <th id="net-remote-th" style="display:none">원격</th>
         </tr></thead>
         <tbody id="net-tbody"></tbody>
@@ -4200,7 +4201,7 @@ function renderNetwork(){
       <td>${n.group ? escapeHtml(n.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'cpu') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'mem') : '<span style="color:var(--text-faint)">—</span>'}</td>
-      <td class="mono">${n.reachable && typeof n.trafficIn==='number' ? `<div class="tcell">${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))}<small> Mbps</small></div>` : '<span style="color:var(--text-faint)">—</span>'}</td>
+      <td class="mono">${n.reachable && typeof n.trafficIn==='number' ? `<div class="tcell" title="In+Out 합계 ${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))} Mbps">${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))}</div>` : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono" style="color:${n.reachable?'var(--text-dim)':'var(--crit)'}">${n.reachable? fmt0(n.latencyMs||0)+' ms' : '응답없음'}</td>
       <td class="mono">${typeof n.uptime==='number' ? fmt1(n.uptime)+'d' : '—'}</td>
       ${CURRENT_ROLE==='ADMIN' ? `<td>${remoteButtonsHtml(n)}</td>` : ''}
