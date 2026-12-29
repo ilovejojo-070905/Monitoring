@@ -2160,6 +2160,7 @@ async function loadTopoPlans(){
 }
 function selectTopoPlan(id){
   topoPlanId = id;
+  topoSearch = ''; topoSearchIdx = -1;   // 다른 도면으로 바꾸면 찾기도 비운다
   try{ localStorage.setItem('infrasight_topo_plan', JSON.stringify(id)); }catch(e){}
   topoView = null; topoAutoFit = true; topoSelectedNodes.clear(); topoLinkFrom = null; topoPlanRenaming = false;
   rebuildTopology(); renderTopologySkeleton(); refreshTopology();
@@ -4276,7 +4277,7 @@ function renderNetworkSkeleton(){
     <div id="net-mac-results"></div>
   `;
   $('#net-search').addEventListener('input', ()=>{ renderNetwork(); scheduleNetMacSearch(); });
-  wireStatusFilter('net-filters', v=>netFilter=v, renderNetwork);
+  wireStatusFilter('net-filters', v=>netFilter=v, ()=>{ renderNetwork(); scheduleNetMacSearch(); });
   wireSelectBar('net', renderNetwork);
   wireNetGroupTabs();
   wireSelectAll('net', 'net-tbody', renderNetwork);
@@ -4718,6 +4719,7 @@ function wireNetGroupTabs(){
     }
     if(key === netGroupFilter) return;
     netGroupFilter = key;
+    $('#net-search').value = ''; scheduleNetMacSearch();   // 탭을 바꾸면 검색어도 비운다(다른 목록과 같게)
     // 다른 탭에서 체크한 장비가 안 보이는 채로 같이 옮겨지지 않게 탭을 바꾸면 선택을 지운다
     clearDeviceSelection();
     renderNetwork();
@@ -4821,6 +4823,7 @@ $('#pcfDetailCloseBtn').addEventListener('click', closePcfDetail);
 $('#pcfDetailOverlay').addEventListener('click', closePcfDetail);
 document.addEventListener('keydown', e=>{ if(e.key==='Escape' && $('#pcfDetailModal').classList.contains('show')) closePcfDetail(); });
 let PCF_TAB = 'list', pcfTabs = null;
+function clearPcfListSearch(){ PCF_PAGE = 0; $('#pcf-list-q').value = ''; }
 function renderPcFinderSkeleton(){
   $('#view-pcfinder').innerHTML = `
     <div id="pcf-search-wrap">
@@ -4871,13 +4874,16 @@ function renderPcFinderSkeleton(){
     {key:'list', el:'#pcf-list-card', label:'설치된 PC 목록'},
     {key:'search', el:'#pcf-search-wrap', label:'PC 찾기'},
     {key:'setup', body:'pcf-setup-wrap', label:'PC 에이전트 설치'},
-  ], PCF_TAB, k=>{ PCF_TAB = k; });
+  ], PCF_TAB, k=>{
+    if(k === PCF_TAB) return;
+    PCF_TAB = k; ['#pcf-q', '#pcf-at'].forEach(id=>{ $(id).value = ''; }); clearPcfListSearch(); renderPcfList();
+  });
   $('#pcf-form').addEventListener('submit', ev=>{ ev.preventDefault(); pcFinderSearch($('#pcf-q').value); });
   $('#pcf-now-btn').addEventListener('click', ()=>{ $('#pcf-at').value = ''; if($('#pcf-q').value.trim()) pcFinderSearch($('#pcf-q').value); });
   $('#pcf-list-q').addEventListener('input', ()=>{ PCF_PAGE = 0; renderPcfList(); });
   $('#pcf-list-group').addEventListener('change', e=>{ PCF_GROUP = e.target.value; PCF_PAGE = 0; renderPcfList(); });
   $$('#pcf-list-filter .chip-btn').forEach(b=>b.addEventListener('click', ()=>{
-    PCF_FILTER = b.dataset.f; PCF_PAGE = 0;
+    PCF_FILTER = b.dataset.f; clearPcfListSearch();
     $$('#pcf-list-filter .chip-btn').forEach(x=>x.classList.toggle('active', x===b));
     renderPcfList();
   }));
@@ -5609,6 +5615,8 @@ function renderIncidentsSkeleton(){
     // 입력해둔 검색어가 그대로 남아 새 탭 내용까지 계속 그 검색어로
     // 걸러졌다. 칩을 바꾸면 검색어도 같이 비운다.
     $('#inc-search').value = '';
+    // 접속/설정 이력 검색도 같이 비우고, 이력 탭에 다시 들어오면 빈 검색어로 새로 불러오게 한다
+    $('#dev-history-search').value = ''; incHistoryActive = false;
     renderIncidents();
   }));
   $('#inc-search').addEventListener('input', ()=>{ incPage = 1; renderIncidents(); });
@@ -8093,11 +8101,17 @@ function renderNetSecSkeleton(){
       <div class="card-head"><div><h3>미등록 기기 탐지 설정</h3><span class="sub">관리자만 변경할 수 있습니다.</span></div></div>
       <div id="netsec-settings"></div>
     </div>`;
-  $$('#netsec-tabs .subtab').forEach(b=>b.addEventListener('click', ()=>{ netSecTab = b.dataset.tab; showNetSecTab(); window.scrollTo(0, 0); }));
+  $$('#netsec-tabs .subtab').forEach(b=>b.addEventListener('click', ()=>{ netSecTab = b.dataset.tab; clearNetSecSearch(); showNetSecTab(); window.scrollTo(0, 0); }));
   showNetSecTab();
   $('#netsec-refresh-btn').addEventListener('click', ()=>{ netSecLoadedAt = 0; renderNetSec(); });
-  $('#netsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ netSecFilter = b.dataset.f; renderNetSecList(); }));
+  $('#netsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ netSecFilter = b.dataset.f; clearNetSecSearch(true); }));
   $('#netsec-search').addEventListener('input', e=>{ netSecSearch = e.target.value.trim().toLowerCase(); renderNetSecList(); });
+}
+// 상태 버튼·탭을 바꾸거나 다른 화면에 갔다 오면 검색어를 비운다(이벤트/장애와 같게)
+function clearNetSecSearch(always){
+  const had = !!netSecSearch; netSecSearch = '';
+  const s = $('#netsec-search'); if(s) s.value = '';
+  if((had || always) && NETSEC) renderNetSecList();
 }
 let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안)
 function showNetSecTab(){
@@ -11767,7 +11781,7 @@ function switchView(name){
   // it on the way IN (not on every render() -- that also fires on each
   // live-data poll while the view is open, which would wipe out whatever
   // the user is actively typing) means each fresh visit starts blank.
-  const SEARCH_INPUT_ID = {servers:'srv-search', database:'db-search', network:'net-search', incidents:'inc-search'};
+  const SEARCH_INPUT_ID = {servers:'srv-search', database:'db-search', network:'net-search', facility:'fac-search', incidents:'inc-search'};
   if(SEARCH_INPUT_ID[name] && currentView!==name){
     const s = $('#'+SEARCH_INPUT_ID[name]); if(s) s.value = '';
   }
@@ -11776,6 +11790,13 @@ function switchView(name){
   // 다시 들어왔을 때 빈 검색어로 새로 불러오게 한다. 안 그러면 검색창만
   // 비워진 채 이전 검색 결과가 그대로 남아있게 된다.
   if(name==='pcfinder' && currentView!==name && typeof pcfResetView==='function') pcfResetView();
+  if(name==='network' && currentView!==name) scheduleNetMacSearch();   // 비운 검색어의 "MAC 검색 결과" 카드도 지운다
+  if(name==='netsec' && currentView!==name) clearNetSecSearch();
+  if(name==='topology' && currentView!==name && topoSearch){
+    topoSearch = ''; topoSearchIdx = -1;
+    const ts = $('#topoSearch'); if(ts) ts.value = '';
+    topoApplySearch(false);
+  }
   if(name==='pcsecurity' && currentView!==name && pcSecQuery){ clearPcSecSearch(); if(PCSEC) renderPcSecList(); }
   if(name==='incidents' && currentView!==name){
     const hs = $('#dev-history-search'); if(hs) hs.value = '';
