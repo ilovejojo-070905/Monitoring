@@ -363,13 +363,15 @@
   table.data.reg-device-table tbody td{padding:8px 14px;text-align:center}
   /* 장비 목록(서버·DB·네트워크·설비 = .dev-list) 촘촘하게(2026-12-29 "네트워크에 등록된 장비들 사이즈를 더 줄여서",
      "글자 크기도 11px로"): 한 화면에 더 많은 장비가 보이게 글자 11px, 줄 위아래 여백·배지·손잡이·원격 버튼을 얇게.
-     이벤트·감사 기록 등 다른 표(같은 reg-device-table)는 그대로 둔다. */
+     이벤트 목록(#inc-tbody 표)도 같이. 감사 기록 등 다른 표(같은 reg-device-table)는 그대로 둔다. */
   table.data.dev-list{font-size:11px;min-width:780px}
   table.data.dev-list thead th{font-size:11px;padding-top:6px;padding-bottom:6px}
   table.data.dev-list tbody td{padding-top:3px;padding-bottom:3px}
   table.data.dev-list tbody td .pill{font-size:11px !important;padding:1px 7px !important;gap:4px}
   table.data.dev-list .drag-handle{padding:1px 3px}
   table.data.dev-list .remote-list-btn{font-size:11px !important;padding:2px 8px !important}
+  /* 이벤트 목록도 같은 모양(2026-12-29 "이벤트 목록도 11px로") -- "확인" 버튼도 작게 */
+  table.data.dev-list tbody td .btn{font-size:11px;padding:2px 8px}
   table.data.reg-device-table td.name{font-weight:700}
   /* 사용자 보고("전체 검색창에 검색할 수 없는 정보를 기입하면 메뉴(심각도
      시각 영역 대상 등)가 움직여 ... 위험 주의 정보 미해결 접속/이력도
@@ -5469,7 +5471,7 @@ function renderIncidentsSkeleton(){
         <div class="search-box" id="dev-history-search-box" style="display:none;min-width:260px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="dev-history-search" placeholder="장비명 / 사용자 / IP / 상세 검색"></div>
       </div>
-      <div class="table-wrap" id="inc-events-wrap"><table class="data reg-device-table fixed-cols-table">
+      <div class="table-wrap" id="inc-events-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:7%"><col style="width:13%"><col style="width:8%"><col style="width:14%">
           <col style="width:13%"><col style="width:30%"><col style="width:7%"><col style="width:8%">
