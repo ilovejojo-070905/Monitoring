@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.9.1'
+AGENT_VERSION = '1.9.2'
 
 _START_TIME = time.time()
 SILENT = False
@@ -526,6 +526,18 @@ def installed_exe_path():
     return os.path.join(_agent_install_dir(), 'InfraSightAgent.exe')
 
 
+def _decode_task_xml(raw):
+    """schtasks /XML 출력 -> 문자열. 파이프로 받으면 UTF-16이 아니라 시스템 코드페이지(한국어 Windows는 CP949)로
+    나온다 -- 예전처럼 UTF-8로만 읽으면 사용자 폴더 이름이 한글인 PC에서 경로 비교가 늘 실패해 "등록 안 됨"으로
+    보고 시작할 때마다 다시 등록했다(1.9.2에서 확인)."""
+    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return raw.decode('utf-16', 'replace')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('mbcs' if IS_WINDOWS else 'latin-1', 'replace')
+
+
 def startup_task_is_s4u(expected_exe=None):
     """'InfraSight Agent' 예약 작업이 로그인 없이 실행(S4U)으로 등록돼 있고, (주면)
     그 exe를 실행하는지. 조회만 하므로 관리자 권한 불필요. 실패하면 False."""
@@ -537,7 +549,7 @@ def startup_task_is_s4u(expected_exe=None):
         if r.returncode != 0:
             return False
         raw = r.stdout
-        xml = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        xml = _decode_task_xml(raw)
         if '<LogonType>S4U</LogonType>' not in xml:
             return False
         if expected_exe and os.path.normcase(expected_exe) not in os.path.normcase(xml):
@@ -551,9 +563,15 @@ def startup_task_is_s4u(expected_exe=None):
 # 로그인한 동안만 돌지만(Interactive) 1분마다 "안 돌고 있으면 실행"이 있어 자동 업데이트 뒤
 # 재시작과 비정상 종료 복구가 된다. 예전에는 관리자 권한이 없으면 시작프로그램 폴더(.vbs)뿐이라
 # 업데이트로 한 번 종료되면 다음 로그인까지 꺼져 있었다. 실패하면(정책으로 막힘 등) 예전 방식.
+#
+# 1.9.2 (2026-12-29, 새 현장 "사용자 PC에 중간중간 도스창이 떴다 사라진다"): 이 작업은 로그인한 화면(Interactive)에서
+# 돌기 때문에, 콘솔 프로그램인 InfraSightAgent.exe를 직접 실행하면 1분마다 검은 창이 생겼다가 -- 이미 실행 중이라
+# 곧바로 종료하면서 -- 사라졌다(설치 직후·자동 업데이트 뒤처럼 에이전트가 이 작업 밖에서 떠 있으면 IgnoreNew가
+# 막지 못한다). 상태 아이콘과 같은 방식으로 wscript + .vbs(Run ..., 0)로 실행해 창이 아예 보이지 않게 한다.
+# (로그인 없이 실행되는 S4U 작업은 사용자 화면이 아닌 곳에서 돌아 창이 보이지 않으므로 그대로 exe를 실행한다.)
 _REGISTER_USER_TASK_PS = (
     "$ErrorActionPreference='Stop'; "
-    "$a=New-ScheduledTaskAction -Execute {exe} -WorkingDirectory {dir}; "
+    "$a=New-ScheduledTaskAction -Execute 'wscript.exe' -Argument {arg} -WorkingDirectory {dir}; "
     "$t1=New-ScheduledTaskTrigger -AtLogOn -User {user}; "
     "$t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 1) "
     "-RepetitionDuration (New-TimeSpan -Days 3650); "
@@ -577,21 +595,66 @@ def startup_task_registered(expected_exe=None):
         if r.returncode != 0:
             return False
         raw = r.stdout
-        xml = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        xml = _decode_task_xml(raw)
         return not expected_exe or os.path.normcase(expected_exe) in os.path.normcase(xml)
     except Exception:
         return False
 
 
+# .vbs는 UTF-16(BOM 포함)으로 쓴다(1.9.2): wscript는 BOM 없는 파일을 ANSI(CP949)로 읽어서, UTF-8로 쓰면
+# 사용자 폴더 이름이 한글인 PC(C:\Users\홍길동\...)에서 경로가 깨져 실행되지 않았다.
+VBS_ENCODING = 'utf-16'
+
+
+def _read_vbs(path):
+    """지금 방식(UTF-16)으로 읽은 내용, 없거나 예전 방식(UTF-8)이면 None -> 다시 쓰게 된다."""
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        return raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else None
+    except (OSError, ValueError):
+        return None
+
+
+def agent_run_vbs_path():
+    return os.path.join(_agent_install_dir(), 'InfraSightAgent-run.vbs')
+
+
+def agent_run_vbs_text(exe):
+    return f'CreateObject("WScript.Shell").Run """{exe}""", 0, False\r\n'
+
+
+def write_agent_run_vbs(exe):
+    """사용자 전용 예약 작업이 부르는 창 없는 실행 스크립트. 내용이 같으면 그대로 둔다."""
+    path, text = agent_run_vbs_path(), agent_run_vbs_text(exe)
+    if _read_vbs(path) == text:
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding=VBS_ENCODING, newline='') as f:
+        f.write(text)
+    return path
+
+
+def startup_task_ok(exe):
+    """자동 시작 예약 작업이 지금 방식으로 등록돼 있는지: 로그인 없이 실행(S4U, exe 직접) 또는
+    사용자 전용(창 없는 .vbs). 1.9.1까지의 사용자 전용 작업(exe 직접 -> 1분마다 창이 깜빡임)은 False."""
+    if startup_task_is_s4u(exe):
+        return True
+    if _read_vbs(agent_run_vbs_path()) != agent_run_vbs_text(exe):
+        return False
+    return startup_task_registered(agent_run_vbs_path())
+
+
 def register_user_task(exe):
     """관리자 권한 없이 이 사용자 전용 예약 작업 등록. 성공하면 True."""
     user = os.environ.get('USERDOMAIN', '') + '\\' + os.environ.get('USERNAME', '') if os.environ.get('USERDOMAIN') else os.environ.get('USERNAME', '')
-    cmd = _REGISTER_USER_TASK_PS.format(exe=_ps_literal(exe), dir=_ps_literal(os.path.dirname(exe)),
-                                        user=_ps_literal(user), name=_ps_literal(STARTUP_TASK_NAME))
     try:
+        vbs = write_agent_run_vbs(exe)
+        cmd = _REGISTER_USER_TASK_PS.format(arg=_ps_literal(f'"{vbs}"'), dir=_ps_literal(os.path.dirname(exe)),
+                                            user=_ps_literal(user), name=_ps_literal(STARTUP_TASK_NAME))
         r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, timeout=60,
                            creationflags=subprocess.CREATE_NO_WINDOW)
-        return r.returncode == 0 and startup_task_registered(exe)
+        return r.returncode == 0 and startup_task_ok(exe)
     except Exception:
         return False
 
@@ -653,8 +716,9 @@ def _install_startup_core(allow_elevate=False):
                 print(f"[agent] 자동 시작 등록 완료: PC가 켜지면 로그인하지 않아도 시작됩니다 (예약 작업 '{STARTUP_TASK_NAME}')")
                 return
             print('[agent] 관리자 권한을 받지 못해 로그인 시 자동 시작으로 등록합니다.')
-        elif startup_task_registered(exe):
+        elif startup_task_ok(exe):
             # 이미 예약 작업(로그인 없이 실행 S4U 또는 사용자 전용)이 있으면 시작프로그램 항목은 중복.
+            # 1.9.1까지의 사용자 전용 작업(exe 직접 실행)은 아래에서 창 없는 방식으로 다시 등록한다.
             _remove_startup_folder_entries()
             return
         if register_user_task(exe):
@@ -679,7 +743,7 @@ def _install_startup_core(allow_elevate=False):
     vbs_cmd = cmd_str.replace('"', '""')  # escape for embedding inside a VBScript string literal
     try:
         os.makedirs(startup_folder(), exist_ok=True)
-        with open(startup_vbs_path(), 'w', encoding='utf-8') as f:
+        with open(startup_vbs_path(), 'w', encoding=VBS_ENCODING, newline='') as f:
             f.write(f'CreateObject("WScript.Shell").Run "{vbs_cmd}", 0, False\r\n')
         # Migration cleanup: remove a leftover .bat from an older agent
         # version registered on this same machine, so there's only ever one
@@ -797,18 +861,13 @@ def install_tray(allow_pc=False):
             _stop_tray()
             shutil.copy2(src, dst)
         vbs = f'CreateObject("WScript.Shell").Run """{dst}"" --tray", 0, False\r\n'
-        try:
-            with open(tray_vbs_path(), 'r', encoding='utf-8') as f:
-                vbs_same = f.read() == vbs
-        except OSError:
-            vbs_same = False
-        if not vbs_same:
-            with open(tray_vbs_path(), 'w', encoding='utf-8', newline='') as f:
+        if _read_vbs(tray_vbs_path()) != vbs:
+            with open(tray_vbs_path(), 'w', encoding=VBS_ENCODING, newline='') as f:
                 f.write(vbs)
         r = subprocess.run(['schtasks', '/Query', '/TN', TRAY_TASK_NAME, '/XML'], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
         raw = r.stdout or b''
-        xml = raw.decode('utf-16', 'replace') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8', 'replace')
+        xml = _decode_task_xml(raw)
         if r.returncode != 0 or os.path.normcase(tray_vbs_path()) not in os.path.normcase(xml):
             user = (os.environ.get('USERDOMAIN', '') + '\\' + os.environ.get('USERNAME', '')) if os.environ.get('USERDOMAIN') \
                 else os.environ.get('USERNAME', '')
@@ -898,6 +957,8 @@ def uninstall_startup():
             if os.path.exists(p):
                 os.remove(p)
                 removed = True
+        if os.path.exists(agent_run_vbs_path()):
+            os.remove(agent_run_vbs_path())
         if removed:
             print('[agent] 자동 시작 등록 해제 완료')
         else:
@@ -2313,7 +2374,7 @@ def run_pc(server, token):
                 if 'posture' in rep and resp.get('ok'):
                     mon.posture = None
                 if resp.get('update') and try_self_update(server, token, resp['update']):
-                    if not startup_task_registered(installed_exe_path()):
+                    if not startup_task_ok(installed_exe_path()):
                         relaunch_after_update(installed_exe_path())
                     sys.stdout.flush()
                     os._exit(0)   # 예약 작업이 1분 안에 새 exe로 다시 띄운다(없으면 위에서 직접 띄움)

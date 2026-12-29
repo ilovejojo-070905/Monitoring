@@ -4059,10 +4059,34 @@ def test_pc_agent_silent_install():
         blob = b'MZ' + 'FileVersion'.encode('utf-16-le') + b'\0\0\0\0' + '1.6.0'.encode('utf-16-le') + b'\0\0'
         open(exe, 'wb').write(blob)
         check('SI5 agent reads the installed exe version resource', agent.exe_file_version(exe) == (1, 6, 0))
-        cmd = agent._REGISTER_USER_TASK_PS.format(exe=agent._ps_literal("C:\\Users\\o'neil\\a.exe"), dir="'d'", user="'u'", name="'n'")
+        cmd = agent._REGISTER_USER_TASK_PS.format(arg=agent._ps_literal('"C:\\Users\\o\'neil\\run.vbs"'), dir="'d'", user="'u'", name="'n'")
         check('SI6 no-admin autostart is a per-user Interactive task with 1-minute re-check, paths safely quoted',
               '-LogonType Interactive' in cmd and 'RepetitionInterval (New-TimeSpan -Minutes 1)' in cmd and "o''neil" in cmd
               and 'S4U' not in cmd and 'RunAs' not in cmd)
+        # 1.9.2: 로그인한 화면에서 도는 작업은 콘솔 exe를 직접 실행하지 않고 wscript + 창 없는 .vbs(UTF-16)로 -- 1분마다 도스창 깜빡임
+        orig_dir, orig_s4u, orig_reg = agent._agent_install_dir, agent.startup_task_is_s4u, agent.startup_task_registered
+        try:
+            agent._agent_install_dir = lambda: d
+            agent.startup_task_is_s4u = lambda exe=None: False
+            exe2 = 'C:\\Users\\홍길동\\AppData\\Local\\InfraSightAgent\\InfraSightAgent.exe'
+            registered = {'path': exe2}           # 1.9.1 방식: 작업이 exe를 직접 실행
+            agent.startup_task_registered = lambda p=None: os.path.normcase(p or '') == os.path.normcase(registered['path'])
+            old_ok = agent.startup_task_ok(exe2)
+            vbs = agent.write_agent_run_vbs(exe2)
+            raw = open(vbs, 'rb').read()
+            registered['path'] = vbs
+            new_ok = agent.startup_task_ok(exe2)
+            open(vbs, 'w', encoding='utf-8').write(agent.agent_run_vbs_text(exe2))
+            utf8_ok = agent.startup_task_ok(exe2)
+        finally:
+            agent._agent_install_dir, agent.startup_task_is_s4u, agent.startup_task_registered = orig_dir, orig_s4u, orig_reg
+        check('SI8 사용자 전용 작업: exe 직접 실행(예전)은 다시 등록 대상, 창 없는 .vbs(UTF-16, 한글 경로 그대로)면 정상',
+              "-Execute 'wscript.exe'" in cmd and old_ok is False and new_ok is True and utf8_ok is False
+              and raw[:2] == b'\xff\xfe' and '홍길동' in raw.decode('utf-16') and ', 0, False' in raw.decode('utf-16'),
+              (old_ok, new_ok, utf8_ok, raw[:60]))
+        x = '<Arguments>"C:\\Users\\홍길동\\run.vbs"</Arguments>'
+        check('SI9 schtasks /XML 출력: CP949(파이프)·UTF-16·UTF-8 모두 한글 경로 그대로 읽음',
+              all('홍길동' in agent._decode_task_xml(b) for b in (x.encode('cp949'), x.encode('utf-16'), x.encode('utf-8'))))
         r = __import__('subprocess').run([sys.executable, 'agent.py', '--help'], capture_output=True, text=True, encoding='utf-8', errors='replace')
         check('SI7 --silent / --no-shortcut options exist', '--silent' in r.stdout and '--no-shortcut' in r.stdout, r.stdout[-300:])
     finally:
