@@ -33,6 +33,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import audit_chain
 import backup_vault
+import password_policy
 import storage
 import validation
 import totp
@@ -547,8 +548,10 @@ def require_role(min_role='VIEWER'):
             if session.get('boot') != BOOT_TIME:
                 session.clear()
                 return jsonify({'error': 'session_expired'}), 401
-            # 의심 로그인 대응: 관리자가 끊은 세션, 로그인한 곳과 다른 위치에서 쓰이는 세션
-            sid_state = login_guard.check_session(session.get('sid'), request.remote_addr)
+            # 의심 로그인 대응: 관리자가 끊은 세션, 로그인한 곳과 다른 위치에서 쓰이는 세션,
+            # 로그인한 지 보안 정책의 최대 시간(기본 12시간)이 지난 세션(2026-12-29)
+            policy = storage.get_security_policy()
+            sid_state = login_guard.check_session(session.get('sid'), request.remote_addr, policy['sessionMaxHours'] * 3600)
             if sid_state == 'moved':
                 sid_state = _session_moved(username)
             if sid_state != 'ok':
@@ -559,7 +562,6 @@ def require_role(min_role='VIEWER'):
                 audit('AUTHORIZATION_FAILURE', target=request.path, details=f"role={role} needs {min_role}")
                 return jsonify({'error': 'forbidden'}), 403
             if role == 'ADMIN':
-                policy = storage.get_security_policy()
                 # 보안 정책 1 -- 관리자 접속 허용 IP: 로그인 때만이 아니라
                 # 매 요청마다 확인한다(로그인 후 다른 위치로 옮겨 간 세션,
                 # 로그인 뒤에 목록이 바뀐 경우까지). 세션을 끊어서 감사 로그는
@@ -581,7 +583,7 @@ def require_role(min_role='VIEWER'):
                     return jsonify({'error': 'totp_enrollment_required'}), 403
             # 보안 정책 4(2026-12-20): 운영자까지 2FA 의무화 -- 관리자와 같은 방식(조회는 허용)
             elif (role == 'OPERATOR' and min_role != 'VIEWER'
-                  and storage.get_security_policy()['requireOperatorTotp'] and _totp_missing(username)):
+                  and policy['requireOperatorTotp'] and _totp_missing(username)):
                 return jsonify({'error': 'totp_enrollment_required'}), 403
             # (2026-10-05에 주석 처리했던 2FA 강제 게이트는 2026-12-18부터 위의
             # "보안 정책 2"로 대체 -- 코드 고정이 아니라 보안 화면의 설정이고
@@ -746,6 +748,9 @@ def api_login():
         login_watch.on_auth_failure(username, ip, 'LOGIN_FAILED')
         return jsonify({'error': '아이디 또는 비밀번호가 올바르지 않습니다'}), 401
     session.clear()  # session-fixation defense: never reuse whatever session existed pre-login
+    # 비밀번호 규칙(2026-12-29): 이미 쓰고 있는 비밀번호는 막지 않고, 규칙에 맞는지만 적어 둔다 ->
+    # 로그인이 끝나면(2FA/승인 뒤에도) 화면이 바꾸기를 권한다. 비밀번호 원문은 지금만 알 수 있다.
+    storage.set_password_weak(result['user_id'], password_policy.check(password, result['username']) is not None)
     if result['role'] == 'ADMIN':
         blocked = _admin_login_ip_blocked(result['username'], ip)
         if blocked:
@@ -803,7 +808,8 @@ def _establish_session(username, role, session_version, must_change_password, ip
         session.permanent_session_lifetime = timedelta(days=365)
     storage.write_audit(username, action, source_ip=ip)
     return {'ok': True, 'username': username, 'role': role, 'csrfToken': csrf_token,
-            'mustChangePassword': bool(must_change_password)}
+            'mustChangePassword': bool(must_change_password),
+            'weakPassword': storage.get_password_weak(username), 'passwordRule': password_policy.RULE_TEXT}
 
 
 @app.post('/api/auth/login-approval')
@@ -909,10 +915,14 @@ def api_change_password():
     body = request.get_json(force=True)
     current_password = body.get('currentPassword') or ''
     new_password = body.get('newPassword') or ''
-    if len(new_password) < 8:
-        return jsonify({'error': '새 비밀번호는 8자 이상이어야 합니다'}), 400
-    if not storage.change_password(_current_username(), current_password, new_password):
+    bad = password_policy.check(new_password, _current_username())
+    if bad:
+        return jsonify({'error': bad}), 400
+    result = storage.change_password(_current_username(), current_password, new_password)
+    if result == 'wrong':
         return jsonify({'error': '현재 비밀번호가 올바르지 않습니다'}), 401
+    if result == 'reused':
+        return jsonify({'error': f'최근에 쓴 비밀번호(지금 것 포함 최근 {password_policy.HISTORY + 1}개)는 다시 쓸 수 없습니다'}), 400
     audit('CHANGE_PASSWORD')
     session.clear()  # the password change already bumped session_version; drop our own copy too
     return jsonify({'ok': True})
@@ -1039,8 +1049,11 @@ def api_create_user():
     username = (body.get('username') or '').strip()
     password = body.get('password') or ''
     role = (body.get('role') or 'VIEWER').upper()
-    if not username or len(password) < 8:
-        return jsonify({'error': '아이디와 8자 이상의 비밀번호가 필요합니다'}), 400
+    if not username:
+        return jsonify({'error': '아이디를 입력해주세요'}), 400
+    bad = password_policy.check(password, username)
+    if bad:
+        return jsonify({'error': bad}), 400
     if role not in storage.ROLES:
         return jsonify({'error': 'role은 ADMIN, OPERATOR, VIEWER 중 하나여야 합니다'}), 400
     if _operator_blocked_on_admin_target(role):
@@ -1094,8 +1107,10 @@ def api_update_user(user_id):
         return jsonify({'error': '운영자는 계정을 관리자(ADMIN)로 지정할 수 없습니다'}), 403
     if role and target['role'] == 'ADMIN' and role != 'ADMIN' and storage.count_admins() <= 1:
         return jsonify({'error': '마지막 관리자 계정의 권한은 변경할 수 없습니다'}), 400
-    if new_password and len(new_password) < 8:
-        return jsonify({'error': '새 비밀번호는 8자 이상이어야 합니다'}), 400
+    if new_password:
+        bad = password_policy.check(new_password, target['username'])
+        if bad:
+            return jsonify({'error': bad}), 400
     if active is False:
         if target['username'] == _current_username():
             return jsonify({'error': '자기 자신은 비활성화할 수 없습니다'}), 400
@@ -1270,7 +1285,12 @@ def api_set_security_policy():
         login_alerts = login_watch.normalize_settings(body.get('loginAlerts'))
         device = device_trust.normalize_settings(body.get('deviceTrust'))
         hours = validation.parse_admin_hours(body['adminHours']) if body.get('adminHours') is not None else None
-    except ValueError as e:
+        max_hours = None
+        if body.get('sessionMaxHours') is not None:
+            max_hours = int(body['sessionMaxHours'])
+            if max_hours not in storage.SESSION_MAX_HOURS_CHOICES:
+                raise ValueError('로그인 유지 최대 시간 값이 올바르지 않습니다')
+    except (TypeError, ValueError) as e:
         return jsonify({'error': str(e)}), 400
     before = storage.get_security_policy()
     require_op = bool(body['requireOperatorTotp']) if 'requireOperatorTotp' in body else before['requireOperatorTotp']
@@ -1295,7 +1315,7 @@ def api_set_security_policy():
                                      '이 PC부터 고치거나 서버 PC에서 설정해주세요'}), 400
     device_before = device_trust.get_settings()
     alerts_before = login_watch.get_settings()
-    storage.set_security_policy(require_totp, nets, require_op, hours)
+    storage.set_security_policy(require_totp, nets, require_op, hours, max_hours)
     login_watch.set_settings(login_alerts)
     device_trust.set_settings(device)
     if device_before != device:
@@ -1312,7 +1332,8 @@ def api_set_security_policy():
 @app.get('/api/security/logins')
 @require_role('ADMIN')
 def api_security_logins():
-    sessions = login_guard.list_sessions(app.config['PERMANENT_SESSION_LIFETIME'].total_seconds())
+    sessions = login_guard.list_sessions(app.config['PERMANENT_SESSION_LIFETIME'].total_seconds(),
+                                         storage.get_security_policy()['sessionMaxHours'] * 3600)
     devices = {ip: device_trust.evaluate(ip) for ip in {s['ip'] for s in sessions}}
     for s in sessions:
         ev = devices[s['ip']]

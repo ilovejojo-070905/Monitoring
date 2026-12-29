@@ -754,10 +754,11 @@
       <div style="width:36px;height:36px;border-radius:10px;background:var(--accent-gradient);box-shadow:var(--glow-accent),0 0 0 1px rgba(255,255,255,.12) inset;display:flex;align-items:center;justify-content:center;flex:none;">
         <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="19" height="19"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
       </div>
-      <b style="font-size:16px;color:var(--text);">비밀번호 변경이 필요합니다</b>
+      <b id="forcePwTitle" style="font-size:16px;color:var(--text);">비밀번호 변경이 필요합니다</b>
     </div>
-    <div style="font-size:13px;color:var(--text-dim);line-height:1.5;">기본 계정(admin/admin)으로 처음 로그인하셨습니다. 보안을 위해 계속하기 전에 비밀번호를 변경해주세요.</div>
-    <label style="font-size:13px;color:var(--text-dim);">새 비밀번호 (8자 이상)
+    <div id="forcePwDesc" style="font-size:13px;color:var(--text-dim);line-height:1.5;">기본 계정(admin/admin)으로 처음 로그인하셨습니다. 보안을 위해 계속하기 전에 비밀번호를 변경해주세요.</div>
+    <div class="pw-rule" style="font-size:12px;color:var(--text-faint);line-height:1.5;"></div>
+    <label style="font-size:13px;color:var(--text-dim);">새 비밀번호
       <input id="forcePwNew" type="password" autocomplete="new-password" required minlength="8" style="margin-top:4px;width:100%;padding:10px;border-radius:8px;border:1px solid var(--input-border);background:var(--surface);color:var(--text);font-family:inherit;box-sizing:border-box;">
     </label>
     <label style="font-size:13px;color:var(--text-dim);">새 비밀번호 확인
@@ -765,6 +766,7 @@
     </label>
     <div id="forcePwError" style="color:var(--crit);font-size:13px;min-height:16px;"></div>
     <button type="submit" style="padding:11px;border-radius:8px;border:none;background:var(--accent-gradient);color:#fff;font-weight:600;box-shadow:0 4px 18px rgba(124,92,255,.4);">비밀번호 변경</button>
+    <button type="button" id="forcePwLater" style="display:none;padding:9px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--text-dim);font-family:inherit;">나중에 바꾸기</button>
   </form>
 </div>
 <div id="totpVerifyOverlay" style="position:fixed;inset:0;z-index:201;display:none;align-items:center;justify-content:center;background:rgba(4,6,14,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);">
@@ -1009,7 +1011,7 @@
       <option value="ADMIN">관리자 (ADMIN)</option>
     </select>
   </div>
-  <div class="field" style="margin-bottom:8px"><label>새 비밀번호 (선택, 8자 이상)</label><input type="password" id="ue-password" placeholder="변경하려면 입력"></div>
+  <div class="field" style="margin-bottom:8px"><label>새 비밀번호 (선택)</label><input type="password" id="ue-password" placeholder="변경하려면 입력"><div class="pw-rule" style="font-size:12px;color:var(--text-faint);margin-top:4px"></div></div>
   <div id="ue-scope" style="margin-bottom:8px"></div>
   <div id="userEditError" style="color:var(--crit);font-size:13px;min-height:16px;margin-bottom:8px"></div>
   <div class="confirm-actions">
@@ -1267,6 +1269,18 @@ function reAuth(){
           j = await promptTotpVerify();
         }
         if(j.needsApproval) j = await waitLoginApproval(j);
+        if(j.weakPassword && !j.mustChangePassword){
+          // 비밀번호 규칙(2026-12-29): 로그인은 됐지만 지금 비밀번호가 규칙에 맞지 않음 -- 바꾸기를 권한다.
+          CSRF_TOKEN = j.csrfToken;
+          const res = await promptForcedPasswordChange(p, true);
+          if(res === true){
+            CSRF_TOKEN = null;
+            $('#loginPassword').value = '';
+            $('#loginError').textContent = '비밀번호가 변경되었습니다. 새 비밀번호로 다시 로그인해주세요.';
+            $('#loginPassword').focus();
+            return;
+          }
+        }
         if(j.mustChangePassword){
           // Login itself succeeded (the server already set a valid session
           // cookie), but the account is still on the installer's default
@@ -1305,13 +1319,32 @@ $('#loginCancelBtn').addEventListener('click', ()=>{ location.href = '/status'; 
    created; changing the password invalidates it server-side, which is
    exactly why the caller sends them back to the login form afterward
    instead of continuing on into the app. */
-function promptForcedPasswordChange(currentPassword){
+// 비밀번호 규칙(password_policy.py와 같은 문구, 2026-12-29). 자세한 검사(흔한 비밀번호, 재사용 등)는 서버가 한다.
+const PW_RULE_TEXT = '영문 대문자·소문자·숫자·특수문자 중 3가지 이상 섞어 8자 이상(2가지만 쓰면 10자 이상). 아이디, 1234·qwer 같은 연속 문자, 흔한 단어, 최근에 쓴 비밀번호는 쓸 수 없습니다.';
+function fillPwRules(root){ (root||document).querySelectorAll('.pw-rule').forEach(el=>{ el.textContent = PW_RULE_TEXT; }); }
+fillPwRules();
+// optional=true: 비밀번호 규칙에 맞지 않는 기존 비밀번호(weakPassword) -- 바꾸기를 권하되 "나중에"로 넘어갈 수 있다.
+// -> true(바꿈) / 'later'(나중에)
+function promptForcedPasswordChange(currentPassword, optional){
   return new Promise((resolve)=>{
+    $('#forcePwTitle').textContent = optional ? '비밀번호를 바꿔 주세요' : '비밀번호 변경이 필요합니다';
+    $('#forcePwDesc').textContent = optional
+      ? '지금 비밀번호가 새 비밀번호 규칙에 맞지 않습니다. 보안을 위해 지금 바꾸시길 권장합니다.'
+      : '기본 계정(admin/admin)으로 처음 로그인하셨습니다. 보안을 위해 계속하기 전에 비밀번호를 변경해주세요.';
+    $('#forcePwLater').style.display = optional ? '' : 'none';
     $('#forcePwError').textContent = '';
     $('#forcePwNew').value = ''; $('#forcePwNew2').value = '';
     $('#forcePwOverlay').style.display = 'flex';
     $('#forcePwNew').focus();
-    $('#forcePwForm').addEventListener('submit', async function onSubmit(e){
+    function onLater(){
+      $('#forcePwForm').removeEventListener('submit', onSubmit);
+      $('#forcePwLater').removeEventListener('click', onLater);
+      $('#forcePwOverlay').style.display = 'none';
+      resolve('later');
+    }
+    if(optional) $('#forcePwLater').addEventListener('click', onLater);
+    $('#forcePwForm').addEventListener('submit', onSubmit);
+    async function onSubmit(e){
       e.preventDefault();
       $('#forcePwError').textContent = '';
       const pw = $('#forcePwNew').value, pw2 = $('#forcePwNew2').value;
@@ -1325,12 +1358,13 @@ function promptForcedPasswordChange(currentPassword){
         const j = await r.json();
         if(!r.ok) throw new Error(j.error || '변경 실패');
         $('#forcePwForm').removeEventListener('submit', onSubmit);
+        $('#forcePwLater').removeEventListener('click', onLater);
         $('#forcePwOverlay').style.display = 'none';
         resolve(true);
       }catch(err){
         $('#forcePwError').textContent = err.message;
       }
-    });
+    }
   });
 }
 
@@ -1412,6 +1446,7 @@ async function stepUpRetry(url, opts, resp){
 const SESSION_END_TEXT = {
   session_ended_by_admin: '관리자가 이 세션을 종료했습니다. 다시 로그인해주세요.',
   session_ip_changed: '접속 위치(IP)가 바뀌어 세션을 끊었습니다. 다시 로그인해주세요.',
+  session_max_age: '로그인 유지 최대 시간(보안 정책)이 지났습니다. 다시 로그인해주세요.',
 };
 async function apiFetch(url, opts){
   opts = Object.assign({}, opts);
@@ -7265,6 +7300,11 @@ async function renderSecurityPolicy(){
         <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="pol-ah-weekend" ${ah.weekend?'checked':''}> 주말도 허용</label></label>
       <div style="font-size:13px;color:var(--text-dim);margin-top:4px">허용 시간이 아니면 관리자 계정으로 로그인할 수 없고, 열려 있던 관리자 화면도 로그아웃됩니다. 밤이나 주말에 장애를 처리하거나 관리자 계정으로 화면을 계속 띄워 두면 켜지 마세요. 서버 PC 자신(localhost)에서는 항상 접속할 수 있습니다. 서버 시각: <b class="mono">${escapeHtml(p.serverTime||'-')}</b></div>
     </div>
+    <div style="margin-top:14px">
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;flex-wrap:wrap"><b>로그인 유지 최대 시간</b>
+        ${optSel('pol-session-max', String(p.sessionMaxHours ?? 12), [['4','4시간'],['8','8시간'],['12','12시간 (권장)'],['24','24시간'],['0','제한 없음']])}</label>
+      <div style="font-size:13px;color:var(--text-dim);margin-top:4px">로그인하고 이 시간이 지나면 화면을 쓰는 중이어도 다시 로그인해야 합니다(모든 계정). 30분 동안 아무것도 하지 않으면 로그아웃되는 것과는 별개입니다. 실시간 화면을 띄워 두면 그 30분 규칙에 걸리지 않아서, 이 설정이 없으면 계속 로그인 상태로 남습니다. 상황판처럼 늘 띄워 두는 화면이 있으면 그 PC는 이 시간마다 다시 로그인해야 합니다.</div>
+    </div>
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
       <b>의심 로그인 감지와 대응</b> <span style="font-size:13px;color:var(--text-dim)">-- 이벤트/장애에 "SECURITY"로 기록되고 알림 채널로도 나갑니다 (같은 내용은 30분에 한 번)</span>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:13px;flex-wrap:wrap"><label for="pol-la-newip">처음 보는 위치(IP)에서 로그인</label> ${respSel('pol-la-newip', la.newIp, la.newIpVerify)}</div>
@@ -7297,6 +7337,7 @@ async function renderSecurityPolicy(){
       adminAllowedNetworks: $('#pol-networks').value,
       deviceTrust: {mode: $('#pol-dt-mode').value, level: $('#pol-dt-level').value, unknown: $('#pol-dt-unknown').value},
       adminHours: {enabled: $('#pol-ah-on').checked, start: parseInt($('#pol-ah-start').value), end: parseInt($('#pol-ah-end').value), weekend: $('#pol-ah-weekend').checked},
+      sessionMaxHours: parseInt($('#pol-session-max').value),
       loginAlerts: {newIp: $('#pol-la-newip').value!=='off', newIpVerify: $('#pol-la-newip').value==='verify',
         offHours: $('#pol-la-off').value!=='off', offHoursVerify: $('#pol-la-off').value==='verify', ipChange: $('#pol-la-move').value, workStart: parseInt($('#pol-la-start').value),
         workEnd: parseInt($('#pol-la-end').value), weekendOff: $('#pol-la-weekend').checked, bruteForce: $('#pol-la-brute').checked,
@@ -7367,7 +7408,7 @@ async function renderLogins(force){
     <div class="table-wrap"><table class="data logins-table"><thead><tr>${[['user','계정'],['role','권한'],['ip','위치(IP)'],['sec','PC 보안'],['client','브라우저'],['how','확인 방법'],['login','로그인'],['last','마지막 사용']].map(([k,t])=>
       `<th data-lsort="${k}" style="cursor:pointer;user-select:none" title="눌러서 정렬">${t}<span class="sort-arrow">${LOGINS_SORT.col===k ? (LOGINS_SORT.dir===1 ? ' ▲' : ' ▼') : ''}</span></th>`).join('')}<th></th></tr></thead><tbody id="logins-tbody">${sortLogins(d.sessions, how).map(s=>`
       <tr><td><b>${escapeHtml(s.username)}</b></td><td><span class="pill neutral">${escapeHtml(ROLE_LABEL[s.role]||s.role)}</span></td><td class="mono">${escapeHtml(s.ip||'-')}</td><td style="font-size:13px">${devPill(s.device)}</td><td>${escapeHtml(s.client||'-')}</td>
-        <td style="font-size:13px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:13px">${fmtWhen(s.createdAt)}</td><td style="font-size:13px">${ago(s.lastSeen)}</td>
+        <td style="font-size:13px">${escapeHtml(how[s.method]||s.method||'-')}</td><td style="font-size:13px" title="${s.expiresAt ? '자동 로그아웃 예정: ' + new Date(s.expiresAt).toLocaleString('ko-KR') : '로그인 유지 최대 시간 제한 없음'}">${fmtWhen(s.createdAt)}</td><td style="font-size:13px">${ago(s.lastSeen)}</td>
         <td>${s.id===d.current ? '<span class="pill good">지금 이 화면</span>' : `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-login-act="end" data-id="${escapeHtml(s.id)}" data-who="${escapeHtml(s.username)} (${escapeHtml(s.ip||'-')})">종료</button>`}</td></tr>`).join('')}</tbody></table></div>`;
   if(html === loginsShown || uiPointerActive) return;
   loginsShown = html;
@@ -9475,7 +9516,7 @@ function renderUsersSkeleton(){
   const el = $('#view-users');
   el.innerHTML = `
     <div class="card">
-      <div class="card-head"><div><h3>새 계정 추가</h3><span class="sub">아이디 / 비밀번호(8자 이상) / 역할</span></div></div>
+      <div class="card-head"><div><h3>새 계정 추가</h3><span class="sub">아이디 / 비밀번호 / 역할</span></div></div>
       <form id="userAddForm" class="form-grid">
         <div class="field"><label>아이디</label><input id="u-username" required></div>
         <div class="field"><label>역할</label>
@@ -9487,6 +9528,7 @@ function renderUsersSkeleton(){
         </div>
         <div class="field"><label>비밀번호</label><input id="u-password" type="password" required minlength="8"></div>
         <div class="field"><label>비밀번호 확인</label><input id="u-password2" type="password" required minlength="8"></div>
+        <div class="pw-rule" style="grid-column:1/-1;font-size:12px;color:var(--text-faint);margin-top:-4px"></div>
         <div class="field" style="justify-content:flex-end;flex-direction:row;align-items:flex-end;grid-column:1/-1">
           <button type="submit" class="btn primary" style="width:100%">추가</button>
         </div>
@@ -9505,6 +9547,7 @@ function renderUsersSkeleton(){
       <div id="review-body"><div class="empty-note">불러오는 중…</div></div>
     </div>
   `;
+  fillPwRules(el);
   $('#userAddForm').addEventListener('submit', async (e)=>{
     e.preventDefault();
     $('#userAddError').textContent = '';
@@ -9546,6 +9589,7 @@ async function renderUsers(){
     if(inactive) statusHtml = `<span class="pill neutral">비활성화</span>`;
     else if(locked) statusHtml = `<span class="pill crit">잠김</span>`;
     else statusHtml = `<span class="pill good">정상</span>`;
+    if(u.password_weak) statusHtml += `<br><span class="pill warn" style="margin-top:4px" title="지금 비밀번호가 비밀번호 규칙에 맞지 않습니다(로그인할 때 확인). 본인이 로그인하면 바꾸기를 권하고, 여기 '수정'에서 새 비밀번호를 정해 줄 수도 있습니다.">약한 비밀번호</span>`;
     return `<tr>
       <td class="name">${escapeHtml(u.username)}${u.username===CURRENT_USER?' <span class="pill info" style="font-size:13px">나</span>':''}</td>
       <td><span class="pill neutral">${ROLE_LABEL[u.role]||u.role}</span></td>

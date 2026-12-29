@@ -208,6 +208,7 @@ def setup_certs(d):
 
 
 def create_admin_account():
+    import password_policy
     import storage
     print("  로그인에 사용할 관리자 계정을 만듭니다.")
     while True:
@@ -216,9 +217,10 @@ def create_admin_account():
             break
         print("  아이디를 입력해주세요.")
     while True:
-        pw = getpass.getpass("  비밀번호 (8자 이상, 화면에 보이지 않습니다): ")
-        if len(pw) < 8:
-            print("  8자 이상 입력해주세요.")
+        pw = getpass.getpass(f"  비밀번호 ({password_policy.RULE_TEXT}, 화면에 보이지 않습니다): ")
+        bad = password_policy.check(pw, username)
+        if bad:
+            print(f"  {bad}.")
             continue
         pw2 = getpass.getpass("  비밀번호 확인: ")
         if pw != pw2:

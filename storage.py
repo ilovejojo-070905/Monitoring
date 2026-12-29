@@ -131,6 +131,9 @@ _NEW_USER_COLUMNS = [
     ('session_version', 'INTEGER DEFAULT 0'),
     ('last_login_at', 'INTEGER DEFAULT NULL'),
     ('must_change_password', 'INTEGER DEFAULT 0'),
+    # 비밀번호 규칙(password_policy.py, 2026-12-29)에 맞지 않는 비밀번호인지 -- 로그인할 때 검사해 적어 둔다.
+    # 새 비밀번호로 바꾸면(규칙을 통과해야 바뀌므로) 0으로 돌아간다.
+    ('password_weak', 'INTEGER DEFAULT 0'),
     # 1-4: account activation/deactivation -- distinct from the lockout
     # columns above (those are *automatic*, temporary, and self-clearing on
     # a correct password; this is a deliberate admin/operator action with no
@@ -287,6 +290,13 @@ def init_db():
     # lives here except the password itself, which reuses the credentials
     # table above (device_id='__system__') so no plaintext secret sits
     # alongside ordinary config values.
+    # 최근 비밀번호 재사용 금지(password_policy.HISTORY, 2026-12-29): 바뀌기 전 비밀번호의 해시만 둔다.
+    conn.execute('''CREATE TABLE IF NOT EXISTS password_history(
+        user_id INTEGER NOT NULL,
+        password_hash TEXT NOT NULL,
+        changed_at INTEGER NOT NULL
+    )''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_password_history_user ON password_history(user_id, changed_at)')
     # 로그인 세션 (collector/login_guard.py, 2026-12-20): 쿠키만으로는 세션을 하나씩 끊을 수 없어 서버가 기억한다.
     conn.execute('''CREATE TABLE IF NOT EXISTS login_sessions(
         sid TEXT PRIMARY KEY,
@@ -2034,18 +2044,66 @@ def bump_session_version(username):
     conn.close()
 
 
+PASSWORD_HISTORY_KEEP = 10
+
+
+def _remember_old_password(conn, user_id, old_hash):
+    conn.execute('INSERT INTO password_history(user_id,password_hash,changed_at) VALUES (?,?,?)',
+                 (user_id, old_hash, int(time.time() * 1000)))
+    conn.execute('''DELETE FROM password_history WHERE user_id=? AND rowid NOT IN
+                    (SELECT rowid FROM password_history WHERE user_id=? ORDER BY changed_at DESC, rowid DESC LIMIT ?)''',
+                 (user_id, user_id, PASSWORD_HISTORY_KEEP))
+
+
+def password_recently_used(user_id, password, history=None):
+    """지금 비밀번호이거나 그 전 history개(기본 password_policy.HISTORY) 안에 있으면 True."""
+    import password_policy
+    history = password_policy.HISTORY if history is None else history
+    conn = get_db()
+    try:
+        row = conn.execute('SELECT password_hash FROM users WHERE id=?', (user_id,)).fetchone()
+        old = conn.execute('SELECT password_hash FROM password_history WHERE user_id=? ORDER BY changed_at DESC, rowid DESC LIMIT ?',
+                           (user_id, history)).fetchall()
+    finally:
+        conn.close()
+    hashes = ([row['password_hash']] if row else []) + [r['password_hash'] for r in old]
+    return any(check_password_hash(h, password) for h in hashes)
+
+
 def change_password(username, current_password, new_password):
+    """본인 변경 -> 'ok' / 'wrong'(지금 비밀번호가 틀림) / 'reused'(최근에 쓴 비밀번호).
+    규칙(password_policy.check) 검사는 부르는 쪽에서 먼저 한다."""
     conn = get_db()
     row = conn.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+    conn.close()
     if not row or not check_password_hash(row['password_hash'], current_password):
-        conn.close()
-        return False
+        return 'wrong'
+    if password_recently_used(row['id'], new_password):
+        return 'reused'
+    conn = get_db()
+    _remember_old_password(conn, row['id'], row['password_hash'])
     conn.execute(
-        'UPDATE users SET password_hash=?, session_version=session_version+1, must_change_password=0 WHERE username=?',
+        'UPDATE users SET password_hash=?, session_version=session_version+1, must_change_password=0, password_weak=0 WHERE username=?',
         (generate_password_hash(new_password, method='scrypt'), username))
     conn.commit()
     conn.close()
-    return True
+    return 'ok'
+
+
+def set_password_weak(user_id, weak):
+    conn = get_db()
+    conn.execute('UPDATE users SET password_weak=? WHERE id=?', (1 if weak else 0, user_id))
+    conn.commit()
+    conn.close()
+
+
+def get_password_weak(username):
+    if not username:
+        return False
+    conn = get_db()
+    row = conn.execute('SELECT password_weak FROM users WHERE username=?', (username,)).fetchone()
+    conn.close()
+    return bool(row and row['password_weak'])
 
 
 def get_must_change_password(username):
@@ -2317,7 +2375,7 @@ def create_user(username, password, role):
 def list_users():
     conn = get_db()
     rows = conn.execute(
-        'SELECT id,username,role,created_at,last_login_at,locked_until,is_active,totp_enabled,device_scope FROM users ORDER BY id'
+        'SELECT id,username,role,created_at,last_login_at,locked_until,is_active,totp_enabled,device_scope,password_weak FROM users ORDER BY id'
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
@@ -2372,6 +2430,7 @@ def count_admins():
 def delete_user(user_id):
     conn = get_db()
     conn.execute('DELETE FROM users WHERE id=?', (user_id,))
+    conn.execute('DELETE FROM password_history WHERE user_id=?', (user_id,))
     conn.commit()
     conn.close()
 
@@ -2386,7 +2445,10 @@ def update_user(user_id, role=None, new_password=None):
     if role:
         conn.execute('UPDATE users SET role=?, session_version=session_version+1 WHERE id=?', (role, user_id))
     if new_password:
-        conn.execute('UPDATE users SET password_hash=?, session_version=session_version+1 WHERE id=?',
+        old = conn.execute('SELECT password_hash FROM users WHERE id=?', (user_id,)).fetchone()
+        if old:
+            _remember_old_password(conn, user_id, old['password_hash'])
+        conn.execute('UPDATE users SET password_hash=?, session_version=session_version+1, password_weak=0 WHERE id=?',
                      (generate_password_hash(new_password, method='scrypt'), user_id))
     conn.commit()
     conn.close()
@@ -4625,13 +4687,21 @@ SECURITY_ADMIN_NETWORKS_KEY = 'security_admin_allowed_networks'
 SECURITY_REQUIRE_OPERATOR_TOTP_KEY = 'security_require_operator_totp'
 SECURITY_ADMIN_HOURS_KEY = 'security_admin_hours'
 ADMIN_HOURS_DEFAULT = {'enabled': False, 'start': 8, 'end': 20, 'weekend': False}
+# 2026-12-29 (가이드라인 1.2.2 "세션 관리"): 로그인 유지 최대 시간. 30분 유휴 로그아웃은 화면을 띄워 두면
+# (실시간 갱신이 계속 요청하므로) 걸리지 않고, 관리자는 유휴 로그아웃에서도 빠져 있어서 사실상 끝이 없었다.
+# 이 시간이 지나면 쓰는 중이어도 다시 로그인한다. 0 = 제한 없음. 다른 정책과 달리 기본이 켜짐(12시간) --
+# 아무도 막지 않고 하루 두 번 정도 다시 로그인하게 할 뿐이라서.
+SECURITY_SESSION_MAX_HOURS_KEY = 'security_session_max_hours'
+SESSION_MAX_HOURS_DEFAULT = 12
+SESSION_MAX_HOURS_CHOICES = (0, 4, 8, 12, 24)
 
 
 def get_security_policy():
     conn = get_db()
-    rows = conn.execute('SELECT key, value FROM settings WHERE key IN (?,?,?,?)',
+    rows = conn.execute('SELECT key, value FROM settings WHERE key IN (?,?,?,?,?)',
                         (SECURITY_REQUIRE_ADMIN_TOTP_KEY, SECURITY_ADMIN_NETWORKS_KEY,
-                         SECURITY_REQUIRE_OPERATOR_TOTP_KEY, SECURITY_ADMIN_HOURS_KEY)).fetchall()
+                         SECURITY_REQUIRE_OPERATOR_TOTP_KEY, SECURITY_ADMIN_HOURS_KEY,
+                         SECURITY_SESSION_MAX_HOURS_KEY)).fetchall()
     conn.close()
     d = {r['key']: r['value'] for r in rows}
     nets = [n.strip() for n in (d.get(SECURITY_ADMIN_NETWORKS_KEY) or '').split('\n') if n.strip()]
@@ -4642,19 +4712,26 @@ def get_security_policy():
             hours.update({k: v for k, v in saved.items() if k in hours})
     except ValueError:
         pass
+    try:
+        max_hours = int(d.get(SECURITY_SESSION_MAX_HOURS_KEY, SESSION_MAX_HOURS_DEFAULT))
+    except (TypeError, ValueError):
+        max_hours = SESSION_MAX_HOURS_DEFAULT
     return {'requireAdminTotp': d.get(SECURITY_REQUIRE_ADMIN_TOTP_KEY) == '1',
             'requireOperatorTotp': d.get(SECURITY_REQUIRE_OPERATOR_TOTP_KEY) == '1',
-            'adminAllowedNetworks': nets, 'adminHours': hours}
+            'adminAllowedNetworks': nets, 'adminHours': hours,
+            'sessionMaxHours': max_hours if max_hours in SESSION_MAX_HOURS_CHOICES else SESSION_MAX_HOURS_DEFAULT}
 
 
-def set_security_policy(require_admin_totp, networks, require_operator_totp=None, admin_hours=None):
-    """require_operator_totp / admin_hours가 None이면 지금 값을 그대로 둔다."""
+def set_security_policy(require_admin_totp, networks, require_operator_totp=None, admin_hours=None, session_max_hours=None):
+    """require_operator_totp / admin_hours / session_max_hours가 None이면 지금 값을 그대로 둔다."""
     items = [(SECURITY_REQUIRE_ADMIN_TOTP_KEY, '1' if require_admin_totp else '0'),
              (SECURITY_ADMIN_NETWORKS_KEY, '\n'.join(networks or []))]
     if require_operator_totp is not None:
         items.append((SECURITY_REQUIRE_OPERATOR_TOTP_KEY, '1' if require_operator_totp else '0'))
     if admin_hours is not None:
         items.append((SECURITY_ADMIN_HOURS_KEY, json.dumps(admin_hours)))
+    if session_max_hours is not None:
+        items.append((SECURITY_SESSION_MAX_HOURS_KEY, str(int(session_max_hours))))
     conn = get_db()
     for key, value in items:
         conn.execute(

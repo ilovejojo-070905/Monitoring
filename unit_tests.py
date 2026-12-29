@@ -6546,6 +6546,94 @@ def test_topology_own_macs_without_lldp():
           got.get('own_macs') == '00:aa:bb:01:20:00,00:aa:bb:01:20:18' and got.get('sys_name') == 'sw-om', got)
 
 
+def test_password_policy_and_session_max():
+    """제로 트러스트 가이드라인 2.0 (2026-12-29): 비밀번호 규칙(4.2.2) + 로그인 유지 최대 시간(1.2.2)."""
+    import password_policy as pp
+    from collector import login_guard as lg, login_watch
+    ok = ['Unittest-Pass-123!', 'Demo-Only-2026!', 'k7#Rm2qX', 'blue-river-ocean']
+    bad = {'Ab1!x': '8자', 'abcdefghij': '3가지', 'abcdef12': '3가지', 'Password1!': '흔한', 'P@ssw0rd!': '흔한',
+           'Admin2026!': '흔한', '1Q2w3e4r!': '흔한', 'Qwer1234!': '연속', 'Xaaaa#91k': '같은 문자', 'pp_user-K9x!': '아이디'}
+    got_ok = {p: pp.check(p, 'pp_user') for p in ok}
+    got_bad = {p: pp.check(p, 'pp_user') for p in bad}
+    check('PP1 비밀번호 규칙: 조합·길이·아이디·반복·연속·흔한 단어(변형 포함)',
+          all(v is None for v in got_ok.values()) and all(got_bad[p] and bad[p] in got_bad[p] for p in bad), (got_ok, got_bad))
+    test_dir = tempfile.mkdtemp(prefix='infrasight_pp_')
+    orig_path = storage.DB_PATH
+    storage.DB_PATH = os.path.join(test_dir, 'pp.db')
+    login_watch.reset_dedup()
+    lg.reset_memory()
+    try:
+        storage.init_db()
+        hdr = {'X-CSRF-Token': 'unittest-csrf'}
+        storage.create_user('pp_admin', 'Unittest-Pass-123!', 'ADMIN')
+        a = _zt_client('pp_admin', 'ADMIN', '127.0.0.1')
+        r1 = a.post('/api/users', json={'username': 'pp_user', 'password': 'password12', 'role': 'VIEWER'}, headers=hdr)
+        r2 = a.post('/api/users', json={'username': 'pp_user', 'password': 'Green#Tree42', 'role': 'VIEWER'}, headers=hdr)
+        uid = next(u['id'] for u in storage.list_users() if u['username'] == 'pp_user')
+        r3 = a.put(f'/api/users/{uid}', json={'password': 'pp_user!Strong9'}, headers=hdr)
+        check('PP2 계정 추가·관리자 재설정에도 규칙 적용', r1.status_code == 400 and r2.status_code == 200 and r3.status_code == 400
+              and '아이디' in r3.get_json()['error'], (r1.get_json(), r2.get_json(), r3.get_json()))
+
+        def change(cur, new):
+            c = _zt_client('pp_user', 'VIEWER', '127.0.0.1')
+            return c.post('/api/auth/change-password', json={'currentPassword': cur, 'newPassword': new}, headers=hdr)
+        seq = [('Green#Tree42', 'Blue#Lake73'), ('Blue#Lake73', 'Green#Tree42'), ('Blue#Lake73', 'Red#Hill58'),
+               ('Red#Hill58', 'Gold#Sand61'), ('Gold#Sand61', 'Mint#Cave29'), ('Mint#Cave29', 'Green#Tree42')]
+        codes = [change(c, n).status_code for c, n in seq]
+        check('PP3 최근 비밀번호(지금 것 + 이전 3개)는 다시 쓸 수 없고, 그보다 오래된 것은 된다',
+              codes == [200, 400, 200, 200, 200, 200], codes)
+        check('PP4 지금 비밀번호가 틀리면 401', change('Wrong#Pass11', 'Pink#Rock35').status_code == 401)
+
+        storage.create_user('pp_old', 'password12', 'VIEWER')          # 규칙 전에 만든 계정(약한 비밀번호)
+        c = server.app.test_client()
+        c.environ_base['REMOTE_ADDR'] = '127.0.0.1'
+        j = c.post('/api/auth/login', json={'username': 'pp_old', 'password': 'password12'}).get_json()
+        weak_listed = [u['username'] for u in storage.list_users() if u['password_weak']]
+        r = c.post('/api/auth/change-password', json={'currentPassword': 'password12', 'newPassword': 'Fresh#Start84'},
+                   headers={'X-CSRF-Token': j.get('csrfToken', '')})
+        j2 = server.app.test_client().post('/api/auth/login', json={'username': 'pp_old', 'password': 'Fresh#Start84'},
+                                           environ_base={'REMOTE_ADDR': '127.0.0.1'}).get_json()
+        check('PP5 기존 약한 비밀번호도 로그인은 되고 바꾸기를 권한다, 바꾸면 표시가 사라진다',
+              j.get('weakPassword') is True and weak_listed == ['pp_old'] and r.status_code == 200 and j2.get('weakPassword') is False,
+              (j, weak_listed, r.get_json(), j2))
+
+        p = storage.get_security_policy()
+        put = lambda **k: a.put('/api/security/policy', json=dict({'requireAdminTotp': False, 'adminAllowedNetworks': ''}, **k), headers=hdr)
+        r_bad, r_ok = put(sessionMaxHours=5), put(sessionMaxHours=4)
+        check('SM1 기본 12시간, 정해진 값(0/4/8/12/24)만 저장', p['sessionMaxHours'] == 12 and r_bad.status_code == 400
+              and r_ok.status_code == 200 and storage.get_security_policy()['sessionMaxHours'] == 4, (p, r_bad.get_json()))
+        v = _zt_client('pp_user', 'VIEWER', '10.0.0.5')
+        with v.session_transaction() as s:
+            sid = s['sid']
+        fresh = v.get('/api/auth/me').status_code
+        conn = storage.get_db()
+        conn.execute('UPDATE login_sessions SET created_at=? WHERE sid=?', (int(time.time() * 1000) - 5 * 3600 * 1000, sid))
+        conn.commit()
+        conn.close()
+        lg.reset_memory()
+        listed = [s['id'] for s in a.get('/api/security/logins').get_json()['sessions']]
+        r = v.get('/api/auth/me')
+        conn = storage.get_db()
+        n_audit = conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='SESSION_MAX_AGE' AND username='pp_user'").fetchone()[0]
+        conn.close()
+        check('SM2 로그인하고 최대 시간이 지나면 쓰는 중이어도 끊고 감사 로그를 남긴다(세션 목록에서도 빠짐)',
+              fresh == 200 and sid not in listed and r.status_code == 401 and r.get_json()['error'] == 'session_max_age'
+              and v.get('/api/auth/me').status_code == 401 and n_audit == 1, (fresh, r.get_json(), n_audit))
+        put(sessionMaxHours=0)
+        v2 = _zt_client('pp_user', 'VIEWER', '10.0.0.5')
+        with v2.session_transaction() as s:
+            sid2 = s['sid']
+        conn = storage.get_db()
+        conn.execute('UPDATE login_sessions SET created_at=? WHERE sid=?', (int(time.time() * 1000) - 30 * 86400 * 1000, sid2))
+        conn.commit()
+        conn.close()
+        lg.reset_memory()
+        check('SM3 "제한 없음"이면 오래된 세션도 그대로', v2.get('/api/auth/me').status_code == 200)
+    finally:
+        storage.DB_PATH = orig_path
+        lg.reset_memory()
+
+
 def test_topology_neighbor_matching():
     """토플로지 1단계: LLDP/CDP 이웃을 등록 장비와 IP -> MAC -> 이름(도메인·대소문자 무시) 순으로 맞추는지."""
     from collector import lldp as lldp_mod
@@ -6887,6 +6975,7 @@ def main():
         test_siem_forward,
         test_zero_trust_status,
         test_reset_admin_2fa_tool,
+        test_password_policy_and_session_max,
     ):
         try:
             fn()

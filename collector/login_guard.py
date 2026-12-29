@@ -10,6 +10,8 @@ login_watch.py는 수상한 로그인을 알리기만 한다. 이 모듈은 그 
 - 세션 목록/종료: 로그인마다 번호(sid)를 주고 DB에 적어 둔다. 쿠키는 복사할 수 있어서, 서버가
   "이 세션은 끝났다"를 기억해야 실제로 끊을 수 있다.
 - 세션 도중 위치(IP) 변경: 로그인한 쿠키가 다른 PC에서 쓰이면 알리거나 끊는다.
+- 세션 최대 시간(2026-12-29): 로그인한 지 정해진 시간(보안 정책, 기본 12시간)이 지나면 쓰는 중이어도
+  끊는다. 쿠키에 적힌 시각이 아니라 여기 DB에 적힌 로그인 시각(created_at)으로 판단한다.
 
 승인 대기는 10분짜리라 메모리에만 둔다(서버를 다시 시작하면 다시 로그인하면 된다).
 세션은 서버를 다시 시작해도 이어지므로 DB(login_sessions)에 둔다.
@@ -137,28 +139,35 @@ def start_session(username, role, sv, ip, ua, method):
     with _LOCK:
         for k in [k for k, c in _CACHE.items() if c['seen'] < now - KEEP_SEC * 1000]:
             del _CACHE[k]
-        _CACHE[sid] = {'ip': ip, 'ended': None, 'written': now, 'seen': now, 'ips': {ip}}
+        _CACHE[sid] = {'ip': ip, 'ended': None, 'written': now, 'seen': now, 'ips': {ip}, 'created': now}
     return sid
 
 
-def check_session(sid, ip):
-    """요청마다 부른다 -> 'ok' / 'moved'(처음 보는 다른 위치) / 끝난 이유('ended_by_admin', 'ip_changed') / 'unknown'."""
+def check_session(sid, ip, max_age_sec=0):
+    """요청마다 부른다 -> 'ok' / 'moved'(처음 보는 다른 위치) / 끝난 이유('ended_by_admin', 'ip_changed', 'max_age') / 'unknown'.
+    max_age_sec(0 = 제한 없음)가 지난 세션은 여기서 끝내고 감사 로그를 한 번 남긴다."""
     if not sid:
         return 'unknown'
     with _LOCK:
         c = _CACHE.get(sid)
     if c is None:
         conn = storage.get_db()
-        row = conn.execute('SELECT ip, ended_reason, last_seen FROM login_sessions WHERE sid=?', (sid,)).fetchone()
+        row = conn.execute('SELECT ip, ended_reason, last_seen, created_at FROM login_sessions WHERE sid=?', (sid,)).fetchone()
         conn.close()
         if not row:
             return 'unknown'
-        c = {'ip': row['ip'], 'ended': row['ended_reason'], 'written': row['last_seen'], 'seen': row['last_seen'], 'ips': {row['ip']}}
+        c = {'ip': row['ip'], 'ended': row['ended_reason'], 'written': row['last_seen'], 'seen': row['last_seen'], 'ips': {row['ip']},
+             'created': row['created_at']}
         with _LOCK:
             c = _CACHE.setdefault(sid, c)
     if c['ended']:
         return c['ended']
     now = int(time.time() * 1000)
+    if max_age_sec and c.get('created') and now - c['created'] > max_age_sec * 1000:
+        ended = end_session(sid, 'max_age')
+        if ended:
+            storage.write_audit(ended['username'], 'SESSION_MAX_AGE', details=f'로그인 후 {max_age_sec // 3600}시간 지남', source_ip=ip)
+        return 'max_age'
     c['seen'] = now
     if now - c['written'] >= TOUCH_SEC * 1000:
         c['written'] = now
@@ -195,9 +204,9 @@ def end_session(sid, reason):
     return dict(row) if row else None
 
 
-def list_sessions(idle_sec):
+def list_sessions(idle_sec, max_age_sec=0):
     """지금 쓸 수 있는 세션만: 끝나지 않았고, 로그아웃/비밀번호 변경(session_version)으로 무효가 되지 않았고,
-    유휴 시간(idle_sec)이 지나지 않은 것."""
+    유휴 시간(idle_sec)과 최대 시간(max_age_sec, 0 = 제한 없음)이 지나지 않은 것."""
     now = int(time.time() * 1000)
     conn = storage.get_db()
     rows = conn.execute('''SELECT s.* FROM login_sessions s JOIN users u ON u.username=s.username AND u.session_version=s.sv
@@ -208,9 +217,10 @@ def list_sessions(idle_sec):
         for r in rows:
             c = _CACHE.get(r['sid'])
             seen = max(r['last_seen'], c['seen'] if c else 0)
-            if now - seen <= idle_sec * 1000:
+            if now - seen <= idle_sec * 1000 and not (max_age_sec and now - r['created_at'] > max_age_sec * 1000):
                 out.append({'id': r['sid'], 'username': r['username'], 'role': r['role'], 'ip': r['ip'], 'client': r['client'],
-                            'method': r['method'], 'createdAt': r['created_at'], 'lastSeen': seen})
+                            'method': r['method'], 'createdAt': r['created_at'], 'lastSeen': seen,
+                            'expiresAt': r['created_at'] + max_age_sec * 1000 if max_age_sec else None})
     return sorted(out, key=lambda s: -s['lastSeen'])
 
 

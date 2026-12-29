@@ -62,6 +62,13 @@ def _users(now_ms):
                 '처음 보는 위치와 근무 시간 외 관리자 로그인은 한 번 더 확인' if verify else '일부만 확인하거나 알리기만 함', 'security')
     yield _item('sessionip', '사용자', '세션 도용 차단', 'good' if lw['ipChange'] == 'end' else 'warn',
                 {'end': '세션 위치가 바뀌면 바로 끊음', 'alert': '알리기만 함', 'off': '꺼짐'}[lw['ipChange']], 'security')
+    mh = p['sessionMaxHours']
+    yield _item('sessionmax', '사용자', '로그인 유지 최대 시간', 'good' if mh and mh <= 12 else 'warn',
+                f'로그인하고 {mh}시간이 지나면 다시 로그인' if mh else '제한 없음 -- 화면을 띄워 두면 계속 로그인 상태로 남음', 'security')
+    weak = [u['username'] for u in users if u.get('password_weak')]
+    yield _item('weakpw', '사용자', '비밀번호 규칙', 'warn' if weak else 'good',
+                f"규칙에 맞지 않는 비밀번호를 쓰는 계정: {', '.join(weak)} -- 로그인할 때마다 바꾸기를 권함" if weak
+                else '로그인할 때 확인한 계정은 모두 규칙에 맞는 비밀번호를 씀', 'users')
     r = access.review_overview(now_ms)
     stale = [a['username'] for a in r['accounts'] if a['idle']]
     yield _item('review', '사용자', '계정 정기 점검', 'warn' if r['overdue'] or not r['last'] or stale else 'good',
