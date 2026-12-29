@@ -373,6 +373,14 @@
   /* 이벤트 목록도 같은 모양(2026-12-29 "이벤트 목록도 11px로") -- "확인" 버튼도 작게.
      접속/설정 이력, PC별 보안 상태, 네트워크에 연결된 기기 표도 같이(2026-12-29). 행을 펼친 세부 칸은 13px 그대로.
      칸 폭이 내용에 맞춰지는 표(PC 보안·연결된 기기)는 좌우 여백도 14->8px로 줄여 작은 화면에서 옆으로 넘치지 않게. */
+  /* 이벤트/장애 목록은 한 페이지(20개)가 화면 높이에 꽉 차게(2026-12-29 "한페이지에 꽉차게 글자크기랑 칸크기"):
+     fitIncidentRows()가 화면 높이로 줄 높이(--inc-row-h)와 글자 크기(--inc-fs, 11~14px)를 정한다. */
+  #inc-events-wrap table.dev-list,
+  #inc-events-wrap table.dev-list thead th{font-size:var(--inc-fs,11px)}
+  #inc-events-wrap table.dev-list tbody tr{height:var(--inc-row-h,auto)}
+  #inc-events-wrap table.dev-list tbody td{padding-top:1px;padding-bottom:1px}
+  #inc-events-wrap table.dev-list tbody td .pill{font-size:var(--inc-fs,11px) !important}
+  #inc-events-wrap table.dev-list tbody td .btn{font-size:var(--inc-fs,11px);padding-top:1px;padding-bottom:1px}
   table.data.dev-list:not(.fixed-cols-table) thead th,
   table.data.dev-list:not(.fixed-cols-table) tbody tr:not(.pcsec-detail) td{padding-left:8px;padding-right:8px}
   table.data.dev-list tbody td .btn{font-size:11px;padding:2px 8px}
@@ -5664,7 +5672,7 @@ function renderIncidents(){
       <td>${i.category}</td>
       <td class="name">${escapeHtml(i.source)}</td>
       <td class="mono">${escapeHtml(deviceIpById(i.deviceId)||'-')}</td>
-      <td>${escapeHtml(i.message)}${i.duringMaintenance?' <span class="pill neutral" style="font-size:13px;padding:1px 6px" title="점검 중 발생 (알림은 억제되었으나 이벤트는 기록됨)">점검중</span>':''}</td>
+      <td>${escapeHtml(i.message)}${i.duringMaintenance?' <span class="pill neutral" style="padding:1px 6px" title="점검 중 발생 (알림은 억제되었으나 이벤트는 기록됨)">점검중</span>':''}</td>
       <td><span class="pill neutral">${i.status==='open'?'미해결':i.status==='ack'?'확인됨':'해결됨'}</span></td>
       <td>${i.status==='open' ? `<button class="btn" data-ack="${i.id}">확인</button>` : ''}</td>
     </tr>`).join('') || `<tr><td colspan="8"><div class="empty-note">해당 조건의 이벤트가 없습니다</div></td></tr>`;
@@ -5674,7 +5682,30 @@ function renderIncidents(){
     await syncState();
     renderIncidents(); refreshBadges();
   }));
+  fitIncidentRows();
 }
+/* 이벤트 목록 한 페이지(INC_PAGE_SIZE줄)가 지금 화면 높이에 꽉 차도록 줄 높이·글자 크기를 정한다.
+   표 위(제목·필터)와 아래(페이지 번호·여백) 높이를 빼고 남는 높이를 줄 수로 나눈다.
+   화면이 아주 낮으면 21px(11px 글자가 겨우 들어가는 높이)보다 줄이지 않고 스크롤, 아주 높으면 44px까지만 키운다. */
+function fitIncidentRows(){
+  const wrap = $('#inc-events-wrap');
+  if(!wrap || wrap.style.display === 'none' || !wrap.offsetParent) return;
+  const table = wrap.querySelector('table'), tbody = $('#inc-tbody'), card = wrap.closest('.card'), main = wrap.closest('.main');
+  if(!table || !tbody || !card) return;
+  const padB = main ? parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
+  for(let pass = 0; pass < 2; pass++){   // 글자 크기가 바뀌면 머리줄 높이도 조금 바뀌므로 한 번 더 잰다
+    const tb = tbody.getBoundingClientRect(), cb = card.getBoundingClientRect();
+    const top = tb.top + window.scrollY;
+    const below = (cb.bottom - tb.bottom) + padB;
+    const avail = window.innerHeight - top - below;
+    const rowH = Math.max(21, Math.min(44, Math.floor(avail / INC_PAGE_SIZE)));
+    const fs = rowH >= 40 ? 14 : rowH >= 34 ? 13 : rowH >= 28 ? 12 : 11;
+    table.style.setProperty('--inc-row-h', rowH + 'px');
+    table.style.setProperty('--inc-fs', fs + 'px');
+  }
+}
+let incFitTimer = null;
+window.addEventListener('resize', ()=>{ clearTimeout(incFitTimer); incFitTimer = setTimeout(fitIncidentRows, 150); });
 
 /* ================= REGISTER ================= */
 let regCategory = 'server', regMode = 'agent', editingDeviceId = null;
