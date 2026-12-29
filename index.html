@@ -360,12 +360,16 @@
   .audit-clip.open{white-space:normal;overflow-wrap:anywhere}
   table.data.reg-device-table{font-size:13px}
   table.data.reg-device-table thead th{font-size:13px;text-align:center;color:var(--chrome-text)}
-  table.data.reg-device-table tbody td{padding:4px 14px;text-align:center}
-  /* 장비 목록 줄 높이 줄이기(2026-12-29 "네트워크에 등록된 장비들 사이즈를 더 줄여서 보여줘"): 한 화면에 더 많은
-     장비가 보이게 줄 위아래 여백·상태 배지·끌기 손잡이를 얇게. 글자 크기(13px)는 그대로. */
-  table.data.reg-device-table thead th{padding-top:7px;padding-bottom:7px}
-  table.data.reg-device-table tbody td .pill{padding:1px 8px}
-  table.data.reg-device-table .drag-handle{padding:1px 3px}
+  table.data.reg-device-table tbody td{padding:8px 14px;text-align:center}
+  /* 장비 목록(서버·DB·네트워크·설비 = .dev-list) 촘촘하게(2026-12-29 "네트워크에 등록된 장비들 사이즈를 더 줄여서",
+     "글자 크기도 11px로"): 한 화면에 더 많은 장비가 보이게 글자 11px, 줄 위아래 여백·배지·손잡이·원격 버튼을 얇게.
+     이벤트·감사 기록 등 다른 표(같은 reg-device-table)는 그대로 둔다. */
+  table.data.dev-list{font-size:11px;min-width:780px}
+  table.data.dev-list thead th{font-size:11px;padding-top:6px;padding-bottom:6px}
+  table.data.dev-list tbody td{padding-top:3px;padding-bottom:3px}
+  table.data.dev-list tbody td .pill{font-size:11px !important;padding:1px 7px !important;gap:4px}
+  table.data.dev-list .drag-handle{padding:1px 3px}
+  table.data.dev-list .remote-list-btn{font-size:11px !important;padding:2px 8px !important}
   table.data.reg-device-table td.name{font-weight:700}
   /* 사용자 보고("전체 검색창에 검색할 수 없는 정보를 기입하면 메뉴(심각도
      시각 영역 대상 등)가 움직여 ... 위험 주의 정보 미해결 접속/이력도
@@ -3757,10 +3761,10 @@ function renderServersSkeleton(){
           <input id="srv-search" placeholder="서버명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('srv')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
+      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
-          <col style="width:4%"><col style="width:7%"><col style="width:14%"><col style="width:13%">
-          <col style="width:10%"><col style="width:8%"><col style="width:7%"><col style="width:7%">
+          <col style="width:4%"><col style="width:7%"><col style="width:16%"><col style="width:13%">
+          <col style="width:10%"><col style="width:6%"><col style="width:7%"><col style="width:7%">
           <col style="width:7%"><col style="width:6%"><col style="width:7%"><col style="width:10%">
         </colgroup>
         <thead><tr>
@@ -3796,7 +3800,7 @@ function renderServers(){
       <td class="name">${escapeHtml(s.name)}${regTag(s)}${maintTag(s)}</td>
       <td class="mono">${s.ip||'-'}</td>
       <td>${escapeHtml(s.role||'-')}</td>
-      <td>${s.group ? escapeHtml(s.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
+      <td${s.group ? ` title="${escapeHtml(s.group)}"` : ''}>${s.group ? escapeHtml(s.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${s.reachable!==false ? metricCell(s,'cpu') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${s.reachable!==false ? metricCell(s,'mem') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${s.reachable!==false ? metricCell(s,'disk') : '<span style="color:var(--text-faint)">—</span>'}</td>
@@ -4069,7 +4073,7 @@ function renderDatabaseSkeleton(){
           <input id="db-search" placeholder="인스턴스명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('db')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
+      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:5%"><col style="width:8%"><col style="width:24%"><col style="width:14%">
           <col style="width:11%"><col style="width:13%"><col style="width:13%"><col style="width:12%">
@@ -4136,13 +4140,13 @@ function renderNetworkSkeleton(){
       <div class="subtabs net-group-tabs" id="net-group-tabs" role="tablist" aria-label="네트워크 장비 그룹"></div>
       <div class="net-group-msg" id="net-group-msg" aria-live="polite"></div>
       ${selectBarHtml('net')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
+      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col id="net-drag-col" style="width:30px;display:none">
-          <col style="width:4%"><col style="width:7%"><col style="width:14%"><col style="width:6%">
-          <col style="width:13%"><col style="width:9%"><col style="width:6%"><col style="width:6%">
+          <col style="width:4%"><col style="width:7%"><col style="width:17%"><col style="width:6%">
+          <col style="width:13%"><col style="width:6%"><col style="width:6%"><col style="width:6%">
           <col style="width:7%"><col style="width:8%"><col style="width:7%">
-          <col id="net-remote-col" style="width:13%;display:none">
+          <col id="net-remote-col" style="width:10%;display:none">
         </colgroup>
         <thead><tr>
           <th id="net-drag-th" style="display:none" title="장비 줄을 끌어 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 장비는 함께 옮겨집니다)"></th>
@@ -4152,7 +4156,7 @@ function renderNetworkSkeleton(){
           <th data-sort-col="type">유형<span class="sort-arrow" id="net-sort-type"></span></th>
           <th data-sort-col="ip">IP<span class="sort-arrow" id="net-sort-ip"></span></th>
           <th data-sort-col="group">그룹<span class="sort-arrow" id="net-sort-group"></span></th>
-          <th>CPU</th><th>MEM</th><th title="In+Out 합계, 단위 Mbps" style="line-height:1.1">트래픽<br><span style="font-size:11px;font-weight:600;opacity:.75;text-transform:none">Mbps</span></th><th>응답시간</th><th>Uptime</th>
+          <th>CPU</th><th>MEM</th><th title="In+Out 합계, 단위 Mbps" style="line-height:1.1">트래픽<br><span style="font-size:10px;font-weight:600;opacity:.75;text-transform:none">Mbps</span></th><th>응답시간</th><th>Uptime</th>
           <th id="net-remote-th" style="display:none">원격</th>
         </tr></thead>
         <tbody id="net-tbody"></tbody>
@@ -4198,7 +4202,7 @@ function renderNetwork(){
       <td class="name">${escapeHtml(n.name)}${regTag(n)}${maintTag(n)}</td>
       <td>${escapeHtml(n.type||'-')}</td>
       <td class="mono">${n.ip||'-'}</td>
-      <td>${n.group ? escapeHtml(n.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
+      <td${n.group ? ` title="${escapeHtml(n.group)}"` : ''}>${n.group ? escapeHtml(n.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'cpu') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'mem') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable && typeof n.trafficIn==='number' ? `<div class="tcell" title="In+Out 합계 ${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))} Mbps">${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))}</div>` : '<span style="color:var(--text-faint)">—</span>'}</td>
@@ -5384,7 +5388,7 @@ function renderFacilitySkeleton(){
           <input id="fac-search" placeholder="설비명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('fac')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
+      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:5%"><col style="width:9%"><col style="width:26%"><col style="width:14%">
           <col style="width:15%"><col style="width:15%"><col style="width:16%">
