@@ -256,6 +256,22 @@
   .bar{height:6px;border-radius:6px;background:var(--surface-2);overflow:hidden;position:relative}
   .bar > i{display:block;height:100%;border-radius:6px}
   .bar.good > i{background:var(--good)} .bar.warn > i{background:var(--warn)} .bar.crit > i{background:var(--crit)}
+  /* 목록의 CPU·메모리·디스크 막대와 트래픽 (2026-12-29 "작은 모니터에서 CPU·메모리·트래픽이 잘린다"):
+     칸이 넉넉하면 막대와 숫자를 한 줄로, 좁으면(작은 화면에서 % 폭 칸) 숫자를 위에·막대를 아래 칸 폭 전체로.
+     트래픽도 좁으면 단위(Mbps)를 숫자 아래 작은 글씨로 내린다. 칸 폭 기준이라 화면 크기와 상관없이 맞는다. */
+  .mcell,.tcell{container-type:inline-size;width:100%}
+  .mbar{display:flex;align-items:center;gap:6px}
+  .mbar > .bar{width:48px;flex:none}
+  .mbar > span{width:30px;text-align:left;flex:none}
+  .tcell small{font-size:inherit}
+  @container (max-width: 86px){
+    .mbar{flex-direction:column;align-items:stretch;gap:3px}
+    .mbar > .bar{width:100%;order:2}
+    .mbar > span{width:auto}
+  }
+  @container (max-width: 84px){
+    .tcell small{display:block;font-size:11px;color:var(--text-faint);line-height:1.2}
+  }
 
   .table-wrap{overflow-x:auto;border-radius:var(--radius);border:1px solid var(--border)}
   table.data{width:100%;min-width:640px;border-collapse:collapse;font-size:13px}
@@ -3777,10 +3793,10 @@ function renderServers(){
   updateSortArrows('srv', srvSort, ['status','name','ip','role','group']);
 }
 function miniBar(pct, lv){
-  return `<div style="display:inline-flex;align-items:center;gap:6px">
-    <div class="bar ${lv}" style="width:48px"><i style="width:${clamp(pct,0,100)}%"></i></div>
-    <span style="width:30px;text-align:left;color:${levelColor(lv)}">${fmt0(pct)}%</span>
-  </div>`;
+  return `<div class="mcell"><div class="mbar">
+    <div class="bar ${lv}"><i style="width:${clamp(pct,0,100)}%"></i></div>
+    <span style="color:${levelColor(lv)}">${fmt0(pct)}%</span>
+  </div></div>`;
 }
 function metricCell(dev, metric){
   const v = dev[metric];
@@ -4167,7 +4183,7 @@ function renderNetwork(){
       <td>${n.group ? escapeHtml(n.group) : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'cpu') : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono">${n.reachable ? metricCell(n,'mem') : '<span style="color:var(--text-faint)">—</span>'}</td>
-      <td class="mono">${n.reachable && typeof n.trafficIn==='number' ? fmtMbps((n.trafficIn||0)+(n.trafficOut||0))+' Mbps' : '<span style="color:var(--text-faint)">—</span>'}</td>
+      <td class="mono">${n.reachable && typeof n.trafficIn==='number' ? `<div class="tcell">${fmtMbps((n.trafficIn||0)+(n.trafficOut||0))}<small> Mbps</small></div>` : '<span style="color:var(--text-faint)">—</span>'}</td>
       <td class="mono" style="color:${n.reachable?'var(--text-dim)':'var(--crit)'}">${n.reachable? fmt0(n.latencyMs||0)+' ms' : '응답없음'}</td>
       <td class="mono">${typeof n.uptime==='number' ? fmt1(n.uptime)+'d' : '—'}</td>
       ${CURRENT_ROLE==='ADMIN' ? `<td>${remoteButtonsHtml(n)}</td>` : ''}
