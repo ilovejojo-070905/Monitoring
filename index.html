@@ -359,6 +359,24 @@
   .pcf-badge{display:inline-block;margin:1px 2px;padding:1px 7px;border-radius:5px;font-size:12px;font-weight:700;white-space:nowrap;
     color:var(--warn);background:color-mix(in srgb, var(--warn) 13%, transparent);border:1px solid color-mix(in srgb, var(--warn) 45%, transparent)}
   .pcf-ok{font-size:12px;font-weight:700;color:var(--good)}
+  /* 표가 들어갈 폭이 좁은 화면(1366·1280 등)에서는 글자 11px·칸을 줄여 "마지막 보고"·삭제 버튼이 잘리지 않게(2026-12-29) */
+  #pcf-list{container-type:inline-size}
+  @container (max-width: 1200px){
+    table.data.pcf-list-table{font-size:11px !important}
+    table.data.pcf-list-table thead th{font-size:11px;padding:7px 4px}
+    table.data.pcf-list-table tbody td{padding:4px 4px}
+    table.data.pcf-list-table .pcf-pc b,table.data.pcf-list-table .pcf-pc span,
+    table.data.pcf-list-table .pcf-badge,table.data.pcf-list-table .pcf-ok{font-size:11px}
+    table.data.pcf-list-table .pcf-pc-row{padding:0 14px}
+    table.data.pcf-list-table .pcf-pc-row > .pcf-dot{left:3px;width:8px;height:8px}
+    table.data.pcf-list-table .pcf-meters{grid-template-columns:repeat(3,72px);font-size:11px}
+    table.data.pcf-list-table .pcf-meter{padding:0 5px}
+    table.data.pcf-list-table .pcf-meter > div{gap:2px}
+    table.data.pcf-list-table .pcf-badge{padding:0 5px}
+    table.data.pcf-list-table td.pcf-issues{min-width:110px !important}
+    table.data.pcf-list-table td.pcf-issues :is(span,div){font-size:11px !important}
+    table.data.pcf-list-table tbody td .btn{font-size:11px !important;padding:2px 6px !important}
+  }
   .pcf-pager{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:10px;font-size:13px;color:var(--text-dim)}
   .pcf-pager .btn{font-size:13px;padding:4px 10px}
   .ov-pc-stats{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
@@ -4973,7 +4991,7 @@ function renderPcfList(){
       <td><div class="pcf-meters">${meter('CPU', x.cpu, x.cpu, x.cpu!=null && x.cpu>=90)}${meter('메모리', x.mem, x.mem, x.mem!=null && x.mem>=90)}${meter('C:', x.diskFreePct, x.diskFreePct==null ? 0 : 100 - x.diskFreePct, x.diskFreePct!=null && x.diskFreePct<10)}</div></td>
       <td style="white-space:nowrap">${x.wireless ? `📶 무선 ${x.wifiSignal!=null ? `<span style="color:${x.wifiSignal<40?'var(--warn)':'inherit'};font-weight:${x.wifiSignal<40?800:500}">${fmt0(x.wifiSignal)}%</span>` : ''}` : (x.linkMbps ? `🔌 유선 <span style="color:${x.linkMbps<=100?'var(--warn)':'inherit'};font-weight:${x.linkMbps<=100?800:500}">${x.linkMbps>=1000 ? fmt0(x.linkMbps/1000)+'G' : fmt0(x.linkMbps)+'M'}</span>` : dash)}</td>
       <td style="white-space:nowrap">${x.gwLoss ? `<span style="color:var(--warn);font-weight:800">손실 ${fmt0(x.gwLoss)}%</span>` : (x.gwMs!=null ? `<span style="color:${x.gwMs>50?'var(--warn)':'inherit'};font-weight:${x.gwMs>50?800:500}">${fmt1(x.gwMs)}ms</span>` : dash)}</td>
-      <td style="max-width:260px;min-width:130px;white-space:normal">${!x.online ? '<span style="color:var(--text-faint);font-size:12px">보고 없음</span>' : issues.length ? issues.map(t=>`<span class="pcf-badge">${escapeHtml(t)}</span>`).join('') : '<span class="pcf-ok">✓ 정상</span>'}${x.events24h ? `<div style="font-size:12px;color:var(--text-faint);margin-top:2px">24시간 동안 느려짐 ${x.events24h}회</div>` : ''}</td>
+      <td class="pcf-issues" style="max-width:260px;min-width:130px;white-space:normal">${!x.online ? '<span style="color:var(--text-faint);font-size:12px">보고 없음</span>' : issues.length ? issues.map(t=>`<span class="pcf-badge">${escapeHtml(t)}</span>`).join('') : '<span class="pcf-ok">✓ 정상</span>'}${x.events24h ? `<div style="font-size:12px;color:var(--text-faint);margin-top:2px">24시간 동안 느려짐 ${x.events24h}회</div>` : ''}</td>
       <td style="white-space:nowrap;color:var(--text-dim)">${x.lastSeen ? timeAgo(new Date(x.lastSeen)) : '-'}</td>
       ${CURRENT_ROLE === 'ADMIN' ? `<td><button type="button" class="btn" data-pcf-del="${escapeHtml(x.id)}" data-pcf-name="${escapeHtml(x.hostname||'')}" title="PC 목록에서 삭제" style="font-size:12px;padding:3px 6px;color:#ff6b84;border-color:rgba(239,59,92,.55)">삭제</button></td>` : ''}</tr>`;
     }).join('')}
