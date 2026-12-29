@@ -361,7 +361,9 @@
   .ov-pc-stat:hover{border-color:var(--accent)}
   .ov-pc-stat b{font-size:13px;margin-left:3px}
   table.data.ov-pc-table{font-size:13px}
-  table.data.ov-pc-table th,table.data.ov-pc-table td{padding:4px 10px}
+  /* 머리글 흰색·가운데 정렬 -- 네트워크 장비 표와 같게(2026-12-29) */
+  table.data.ov-pc-table thead th,table.data.ov-pc-table tbody td{padding:4px 10px;text-align:center}
+  table.data.ov-pc-table thead th{color:var(--chrome-text)}
   table.data.ov-pc-table .pill{font-size:13px;padding:1px 8px}
   .ov-pc-sep{width:1px;height:20px;background:var(--border);margin:0 4px}
   .audit-clip{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
