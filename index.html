@@ -370,7 +370,11 @@
   table.data.dev-list tbody td .pill{font-size:11px !important;padding:1px 7px !important;gap:4px}
   table.data.dev-list .drag-handle{padding:1px 3px}
   table.data.dev-list .remote-list-btn{font-size:11px !important;padding:2px 8px !important}
-  /* 이벤트 목록도 같은 모양(2026-12-29 "이벤트 목록도 11px로") -- "확인" 버튼도 작게 */
+  /* 이벤트 목록도 같은 모양(2026-12-29 "이벤트 목록도 11px로") -- "확인" 버튼도 작게.
+     접속/설정 이력, PC별 보안 상태, 네트워크에 연결된 기기 표도 같이(2026-12-29). 행을 펼친 세부 칸은 13px 그대로.
+     칸 폭이 내용에 맞춰지는 표(PC 보안·연결된 기기)는 좌우 여백도 14->8px로 줄여 작은 화면에서 옆으로 넘치지 않게. */
+  table.data.dev-list:not(.fixed-cols-table) thead th,
+  table.data.dev-list:not(.fixed-cols-table) tbody tr:not(.pcsec-detail) td{padding-left:8px;padding-right:8px}
   table.data.dev-list tbody td .btn{font-size:11px;padding:2px 8px}
   table.data.reg-device-table td.name{font-weight:700}
   /* 사용자 보고("전체 검색창에 검색할 수 없는 정보를 기입하면 메뉴(심각도
@@ -5591,7 +5595,7 @@ async function renderDeviceHistory(){
       <td${detailsTitle?` title="${escapeHtml(detailsTitle)}"`:''}>${escapeHtml(detailsDisplay)}</td>
     </tr>`;
   }).join('');
-  body.innerHTML = `<div class="table-wrap"><table class="data reg-device-table fixed-cols-table">
+  body.innerHTML = `<div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
     <colgroup>
       <col style="width:12%"><col style="width:10%"><col style="width:10%"><col style="width:11%">
       <col style="width:14%"><col style="width:12%"><col style="width:31%">
@@ -7747,16 +7751,16 @@ function renderPcSecList(){
       </td></tr>` : '';
     return `<tr data-pcsec-row="${escapeHtml(p.id)}" style="cursor:pointer">
         <td><span class="pill ${PCSEC_PILL[p.status]||'neutral'}"><span class="dot"></span>${PCSEC_LABEL[p.status]||p.status}</span></td>
-        <td><b>${escapeHtml(p.hostname||'-')}</b>${p.online?'':' <span style="font-size:13px;color:var(--text-dim)">(꺼짐)</span>'}</td>
-        <td style="font-size:13px">${p.group?escapeHtml(p.group):'<span style="color:var(--text-dim)">-</span>'}${p.groupManual?' <span title="직접 지정" style="font-size:13px;color:var(--text-dim)">(직접)</span>':''}</td>
+        <td><b>${escapeHtml(p.hostname||'-')}</b>${p.online?'':' <span style="color:var(--text-dim)">(꺼짐)</span>'}</td>
+        <td>${p.group?escapeHtml(p.group):'<span style="color:var(--text-dim)">-</span>'}${p.groupManual?' <span title="직접 지정" style="color:var(--text-dim)">(직접)</span>':''}</td>
         <td>${escapeHtml(p.user||'-')}</td>
         <td class="mono">${escapeHtml(p.ip||'-')}</td>
         <td class="mono">${p.score==null?'-':p.score}</td>
-        <td style="font-size:13px">${probText}</td>
-        <td style="font-size:13px;white-space:nowrap">${fmtWhen(p.checkedAt)}</td>
+        <td>${probText}</td>
+        <td style="white-space:nowrap">${fmtWhen(p.checkedAt)}</td>
       </tr>${detail}`;
   }).join('');
-  el.innerHTML = `<div class="table-wrap"><table class="data">
+  el.innerHTML = `<div class="table-wrap"><table class="data dev-list">
     <thead><tr><th>상태</th><th>PC 이름</th><th>그룹</th><th>사용자</th><th>IP</th><th>점수</th><th>문제 항목</th><th>점검 시각</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
   el.querySelectorAll('[data-pcsec-row]').forEach(tr=>tr.addEventListener('click', ()=>{
@@ -8117,13 +8121,13 @@ function renderNetSecList(){
     return;
   }
   const shown = rows.slice(0, 300);
-  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>MAC</th><th>IP</th><th>PC / 메모</th><th>스위치 / 포트</th><th>처음 발견</th><th>마지막</th><th></th></tr></thead><tbody>
+  el.innerHTML = `<div class="table-wrap"><table class="data dev-list"><thead><tr><th>상태</th><th>MAC</th><th>IP</th><th>PC / 메모</th><th>스위치 / 포트</th><th>처음 발견</th><th>마지막</th><th></th></tr></thead><tbody>
     ${shown.map(d=>`<tr>
       <td><span class="pill ${NAC_PILL[d.status]||'neutral'}"><span class="dot"></span>${NAC_LABEL[d.status]||d.status}</span></td>
       <td class="mono">${escapeHtml(d.mac)}</td><td class="mono">${escapeHtml(d.ip||'-')}</td>
-      <td style="font-size:13px">${d.pcName?'<b>'+escapeHtml(d.pcName)+'</b><br>':''}<span style="color:var(--text-dim)">${escapeHtml(d.note||'')}</span></td>
-      <td style="font-size:13px">${escapeHtml(d.switchName||'-')} <span class="mono">${escapeHtml(d.ifName||'')}</span>${d.vlan?` <span style="color:var(--text-dim)">VLAN ${d.vlan}</span>`:''}${(d.portMacCount||0)>4?` <span style="color:var(--text-dim)">(포트에 ${d.portMacCount}대)</span>`:''}</td>
-      <td style="font-size:13px;white-space:nowrap">${fmtWhen(d.firstSeen)}</td><td style="font-size:13px;white-space:nowrap">${fmtWhen(d.lastSeen)}</td>
+      <td>${d.pcName?'<b>'+escapeHtml(d.pcName)+'</b><br>':''}<span style="color:var(--text-dim)">${escapeHtml(d.note||'')}</span></td>
+      <td>${escapeHtml(d.switchName||'-')} <span class="mono">${escapeHtml(d.ifName||'')}</span>${d.vlan?` <span style="color:var(--text-dim)">VLAN ${d.vlan}</span>`:''}${(d.portMacCount||0)>4?` <span style="color:var(--text-dim)">(포트에 ${d.portMacCount}대)</span>`:''}</td>
+      <td style="white-space:nowrap">${fmtWhen(d.firstSeen)}</td><td style="white-space:nowrap">${fmtWhen(d.lastSeen)}</td>
       <td style="white-space:nowrap">
         ${op && d.status==='new'?`<button type="button" class="btn" data-nac-approve="${escapeHtml(d.mac)}">허용</button>`:''}
         ${admin && d.status!=='quarantined'?`<button type="button" class="btn danger" data-nac-q="${escapeHtml(d.mac)}">격리</button>`:''}
