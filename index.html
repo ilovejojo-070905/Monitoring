@@ -281,11 +281,15 @@
 
   .table-wrap{overflow-x:auto;border-radius:var(--radius);border:1px solid var(--border)}
   table.data{width:100%;min-width:640px;border-collapse:collapse;font-size:13px}
+  /* 모든 표: 머리글 흰색, 머리글·내용 가운데 정렬(2026-12-29 "전체 확인해서 안된 부분 다") -- 행을 펼친 세부 설명만 왼쪽 */
   table.data thead th{
-    text-align:left;font-size:13px;text-transform:uppercase;letter-spacing:.02em;color:var(--chrome-text-faint);
+    text-align:center;font-size:13px;text-transform:uppercase;letter-spacing:.02em;color:var(--chrome-text);
     background:var(--bg-elevated);padding:10px 14px;border-bottom:1px solid var(--border);white-space:nowrap;position:sticky;top:0;
   }
-  table.data tbody td{padding:11px 14px;border-bottom:1px solid var(--border);white-space:nowrap;color:var(--text-dim)}
+  table.data tbody td{padding:11px 14px;border-bottom:1px solid var(--border);white-space:nowrap;color:var(--text-dim);text-align:center}
+  table.data tbody tr.pcsec-detail td{text-align:left}
+  table.data tbody td[style*="display:flex"],
+  table.data tbody tr:not(.pcsec-detail) td > div[style*="display:flex"]{justify-content:center}
   table.data tbody tr{cursor:pointer;transition:background .12s}
   table.data tbody tr:hover{background:var(--surface-hover)}
   table.data tbody tr.sel-row{background:var(--accent-soft)}
@@ -336,7 +340,7 @@
   table.data.pcf-list-table tbody tr{cursor:pointer}
   table.data.pcf-list-table tbody tr.pcf-issue td:first-child{box-shadow:inset 4px 0 0 var(--warn)}
   table.data.pcf-list-table tbody tr.pcf-off{opacity:.55}
-  .pcf-pc{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left}
+  .pcf-pc{display:flex;flex-direction:column;align-items:center;gap:1px;text-align:center}
   .pcf-pc b{font-size:13px;color:var(--text)}
   .pcf-pc span{font-size:12px;color:var(--text-faint)}
   .pcf-meters{display:grid;grid-template-columns:repeat(3,94px);gap:0;justify-content:center;font-size:12px}
@@ -349,7 +353,7 @@
   .pcf-meter > div > em{font-style:normal;font-family:var(--font-mono)}
   .pcf-meter > i{display:block;height:5px;border-radius:3px;background:color-mix(in srgb, var(--text-faint) 22%, transparent);overflow:hidden}
   .pcf-meter > i > b{display:block;height:100%;border-radius:3px}
-  .pcf-pc-row{display:flex;align-items:center;gap:9px}
+  .pcf-pc-row{display:flex;align-items:center;justify-content:center;gap:9px}
   .pcf-dot{flex:none;width:9px;height:9px;border-radius:50%}
   .pcf-badge{display:inline-block;margin:1px 2px;padding:1px 7px;border-radius:5px;font-size:12px;font-weight:700;white-space:nowrap;
     color:var(--warn);background:color-mix(in srgb, var(--warn) 13%, transparent);border:1px solid color-mix(in srgb, var(--warn) 45%, transparent)}
@@ -361,9 +365,7 @@
   .ov-pc-stat:hover{border-color:var(--accent)}
   .ov-pc-stat b{font-size:13px;margin-left:3px}
   table.data.ov-pc-table{font-size:13px}
-  /* 머리글 흰색·가운데 정렬 -- 네트워크 장비 표와 같게(2026-12-29) */
-  table.data.ov-pc-table thead th,table.data.ov-pc-table tbody td{padding:4px 10px;text-align:center}
-  table.data.ov-pc-table thead th{color:var(--chrome-text)}
+  table.data.ov-pc-table thead th,table.data.ov-pc-table tbody td{padding:4px 10px}
   table.data.ov-pc-table .pill{font-size:13px;padding:1px 8px}
   .ov-pc-sep{width:1px;height:20px;background:var(--border);margin:0 4px}
   .audit-clip{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
@@ -4960,7 +4962,7 @@ function renderPcfList(){
   // 자원: 작은 막대 3줄(CPU·메모리 = 사용률, C: = 여유 공간이라 막대는 쓴 만큼). 기준 넘으면 주황.
   const meter = (label, val, used, bad) => `<div class="pcf-meter"><div><span>${label}</span>${val==null ? '<em style="color:var(--text-faint)">-</em>'
     : `<em style="color:${bad ? 'var(--warn)' : 'inherit'};font-weight:${bad ? 800 : 500}">${fmt0(val)}%</em>`}</div><i>${val==null ? '' : `<b style="width:${Math.max(2, Math.min(100, used))}%;background:${bad ? 'var(--warn)' : 'var(--good)'}"></b>`}</i></div>`;
-  box.innerHTML = `<table class="data pcf-table pcf-list-table" style="width:100%;font-size:13px"><thead><tr><th style="text-align:left;padding-left:18px">PC 이름 / 사용자</th><th>IP</th><th style="line-height:1.25">운영체제<br>/ 에이전트</th><th>CPU · 메모리 · C: 여유</th><th>연결</th><th>게이트웨이</th><th>점검 결과</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
+  box.innerHTML = `<table class="data pcf-table pcf-list-table" style="width:100%;font-size:13px"><thead><tr><th>PC 이름 / 사용자</th><th>IP</th><th style="line-height:1.25">운영체제<br>/ 에이전트</th><th>CPU · 메모리 · C: 여유</th><th>연결</th><th>게이트웨이</th><th>점검 결과</th><th>마지막 보고</th>${CURRENT_ROLE === 'ADMIN' ? '<th></th>' : ''}</tr></thead><tbody>
     ${shown.map(x=>{
       const issues = pcfIssueList(x);
       return `<tr data-pcf-q="${escapeHtml(x.ip||x.hostname||'')}" class="${issues.length ? 'pcf-issue' : ''}${x.online ? '' : ' pcf-off'}" title="누르면 진단 결과 창이 열립니다">
