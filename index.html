@@ -373,14 +373,20 @@
   /* 이벤트 목록도 같은 모양(2026-12-29 "이벤트 목록도 11px로") -- "확인" 버튼도 작게.
      접속/설정 이력, PC별 보안 상태, 네트워크에 연결된 기기 표도 같이(2026-12-29). 행을 펼친 세부 칸은 13px 그대로.
      칸 폭이 내용에 맞춰지는 표(PC 보안·연결된 기기)는 좌우 여백도 14->8px로 줄여 작은 화면에서 옆으로 넘치지 않게. */
-  /* 이벤트/장애 목록은 한 페이지(20개)가 화면 높이에 꽉 차게(2026-12-29 "한페이지에 꽉차게 글자크기랑 칸크기"):
-     fitIncidentRows()가 화면 높이로 줄 높이(--inc-row-h)와 글자 크기(--inc-fs, 11~14px)를 정한다. */
-  #inc-events-wrap table.dev-list,
-  #inc-events-wrap table.dev-list thead th{font-size:var(--inc-fs,11px)}
-  #inc-events-wrap table.dev-list tbody tr{height:var(--inc-row-h,auto)}
-  #inc-events-wrap table.dev-list tbody td{padding-top:1px;padding-bottom:1px}
-  #inc-events-wrap table.dev-list tbody td .pill{font-size:var(--inc-fs,11px) !important}
-  #inc-events-wrap table.dev-list tbody td .btn{font-size:var(--inc-fs,11px);padding-top:1px;padding-bottom:1px}
+  /* .fit20 = 한 페이지(20개)가 화면 높이에 꽉 차는 표(2026-12-29 "한페이지에 꽉차게 글자크기랑 칸크기"): 이벤트/장애에서 시작해
+     서버·DB·네트워크·설비·PC별 보안 상태·연결된 기기·SNMP 보안·그룹별/장비별 가동률까지 같이 쓴다.
+     fitPageRows()가 화면 크기로 줄 높이(--fit-row-h)와 글자 크기(--fit-fs, 11~14px)를 정한다. */
+  .table-wrap.fit20 table.dev-list,
+  .table-wrap.fit20 table.dev-list thead th{font-size:var(--fit-fs,11px)}
+  .table-wrap.fit20 table.dev-list tbody tr:not(.pcsec-detail){height:var(--fit-row-h,auto)}
+  .table-wrap.fit20 table.dev-list tbody td{padding-top:1px;padding-bottom:1px}
+  .table-wrap.fit20 table.dev-list tbody td .pill{font-size:var(--fit-fs,11px) !important}
+  .table-wrap.fit20 table.dev-list tbody td .btn{font-size:var(--fit-fs,11px) !important;padding-top:1px !important;padding-bottom:1px !important}
+  .table-wrap.fit20 table.dev-list tbody tr.pcsec-detail td{white-space:normal}
+  .table-wrap.fit20 table.dev-list tbody tr.pcsec-detail td .btn{font-size:13px !important;padding:4px 12px !important}
+  .table-wrap.fit20 table.dev-list td.one-line{max-width:0;overflow:hidden;text-overflow:ellipsis}
+  .table-wrap.fit20 table.dev-list .row-select{margin:0;vertical-align:middle}
+  .list-pager:not(:empty){margin-top:12px}
   table.data.dev-list:not(.fixed-cols-table) thead th,
   table.data.dev-list:not(.fixed-cols-table) tbody tr:not(.pcsec-detail) td{padding-left:8px;padding-right:8px}
   table.data.dev-list tbody td .btn{font-size:11px;padding:2px 8px}
@@ -1613,6 +1619,53 @@ function renderPagination(container, page, totalPages, onChange){
     if(p>=1 && p<=totalPages && p!==page) onChange(p);
   }));
 }
+/* 한 페이지 20개 + 화면에 꽉 차는 목록(.fit20) 공용 -- 거르기·검색·정렬(sig)이 바뀌면 1페이지로 돌아간다 */
+const LIST_PAGE_SIZE = 20;
+const LIST_PAGES = {};
+function pageSlice(key, rows, sig){
+  const st = LIST_PAGES[key] || (LIST_PAGES[key] = {page:1, total:1, sig});
+  if(st.sig !== sig){ st.sig = sig; st.page = 1; }
+  st.total = Math.max(1, Math.ceil(rows.length / LIST_PAGE_SIZE));
+  st.page = Math.min(st.page, st.total);
+  return rows.slice((st.page-1)*LIST_PAGE_SIZE, st.page*LIST_PAGE_SIZE);
+}
+/* 폴링으로 1초마다 불려도 바뀐 게 없으면 버튼을 다시 만들지 않는다(누르는 순간 버튼이 바뀌어 클릭이 씹히지 않게) */
+function renderListPager(sel, key, rerender){
+  const el = $(sel), st = LIST_PAGES[key];
+  if(!el || !st) return;
+  const s = st.page + '/' + st.total;
+  if(el.dataset.pager === s) return;
+  el.dataset.pager = s;
+  renderPagination(el, st.page, st.total, p=>{ st.page = p; rerender(); });
+}
+/* 표가 든 카드 전체(제목·필터 + 20줄 + 페이지 번호)가 상단 막대 아래 화면 높이에 꽉 차도록 줄 높이·글자 크기를 정한다.
+   화면이 아주 낮으면 21px(11px 글자가 겨우 들어가는 높이)보다 줄이지 않고 스크롤, 아주 높으면 44px까지만 키운다. */
+function fitPageRows(){
+  const topbar = $('.topbar');
+  $$('.table-wrap.fit20').forEach(wrap=>{
+    if(!wrap.offsetParent) return;
+    const table = wrap.querySelector('table'), tbody = table && table.tBodies[0], card = wrap.closest('.card'), main = wrap.closest('.main');
+    if(!tbody || !card || !main) return;
+    const ms = getComputedStyle(main);
+    const outer = (topbar ? topbar.offsetHeight : 0) + parseFloat(ms.paddingTop) + parseFloat(ms.paddingBottom);
+    // "N개 선택됨" 막대는 빼고 잰다 -- 체크할 때마다 줄 높이가 바뀌면 마우스 밑의 줄이 달라진다
+    const selBar = card.querySelector('.select-bar');
+    const selH = selBar && selBar.offsetHeight ? selBar.offsetHeight + 20 : 0;
+    // 칸이 좁은 화면에서는 높이가 남아도 글자를 키우지 않는다(잘리거나 옆으로 넘치지 않게)
+    const wideFs = Math.max(11, Math.min(14, 11 + Math.floor((wrap.clientWidth - 1000) / 180)));
+    for(let pass = 0; pass < 2; pass++){   // 글자 크기가 바뀌면 머리줄 높이도 조금 바뀌므로 한 번 더 잰다
+      const tb = tbody.getBoundingClientRect(), cb = card.getBoundingClientRect();
+      const avail = window.innerHeight - outer - (cb.height - tb.height - selH);
+      const rowH = Math.max(21, Math.min(44, Math.floor(avail / LIST_PAGE_SIZE)));
+      let fs = Math.min(wideFs, rowH >= 40 ? 14 : rowH >= 34 ? 13 : rowH >= 28 ? 12 : 11);
+      table.style.setProperty('--fit-row-h', rowH + 'px');
+      table.style.setProperty('--fit-fs', fs + 'px');
+      while(fs > 11 && wrap.scrollWidth > wrap.clientWidth + 1){ fs--; table.style.setProperty('--fit-fs', fs + 'px'); }
+    }
+  });
+}
+let fitTimer = null;
+window.addEventListener('resize', ()=>{ clearTimeout(fitTimer); fitTimer = setTimeout(fitPageRows, 150); });
 let DEVICE_LLDP_LINKS = [];
 let TOPO_PCS = {};   // 토플로지 2단계: 스위치 id -> {endpoints, ports, agents, online, crit, warn}
 let SERVER_INFO = { lanIp: location.hostname || 'localhost', port: location.port || '5057' };
@@ -3775,7 +3828,7 @@ function renderServersSkeleton(){
           <input id="srv-search" placeholder="서버명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('srv')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+      <div class="table-wrap fit20"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:4%"><col style="width:7%"><col style="width:16%"><col style="width:13%">
           <col style="width:10%"><col style="width:6%"><col style="width:7%"><col style="width:7%">
@@ -3792,6 +3845,7 @@ function renderServersSkeleton(){
         </tr></thead>
         <tbody id="srv-tbody"></tbody>
       </table></div>
+      <div class="list-pager" id="srv-pager"></div>
     </div>
   `;
   $('#srv-search').addEventListener('input', renderServers);
@@ -3807,7 +3861,7 @@ function renderServers(){
   if(groupSel){ groupSel.innerHTML = groupFilterOptionsHtml(); groupSel.value = srvGroupFilter; }
   const rows = applySort(applyStatusFilter(SERVERS, srvFilter)
     .filter(s=> matchesEntitySearch(s, q) && (!srvGroupFilter || s.group===srvGroupFilter)), srvSort);
-  $('#srv-tbody').innerHTML = rows.map(s=>`
+  $('#srv-tbody').innerHTML = pageSlice('srv', rows, [q, srvFilter, srvGroupFilter, srvSort.col, srvSort.dir].join('|')).map(s=>`
     <tr data-id="${s.id}">
       <td class="select-col">${selectColHtml(s.id)}</td>
       <td><span class="pill ${s.status}"><span class="dot"></span>${statusLabel(s.status)}</span></td>
@@ -3827,6 +3881,8 @@ function renderServers(){
   updateSelectBar('srv');
   updateSelectAll('srv', 'srv-tbody');
   updateSortArrows('srv', srvSort, ['status','name','ip','role','group']);
+  renderListPager('#srv-pager', 'srv', renderServers);
+  fitPageRows();
 }
 function miniBar(pct, lv){
   return `<div class="mcell"><div class="mbar">
@@ -4087,7 +4143,7 @@ function renderDatabaseSkeleton(){
           <input id="db-search" placeholder="인스턴스명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('db')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+      <div class="table-wrap fit20"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:5%"><col style="width:8%"><col style="width:24%"><col style="width:14%">
           <col style="width:11%"><col style="width:13%"><col style="width:13%"><col style="width:12%">
@@ -4103,6 +4159,7 @@ function renderDatabaseSkeleton(){
         </tr></thead>
         <tbody id="db-tbody"></tbody>
       </table></div>
+      <div class="list-pager" id="db-pager"></div>
     </div>
   `;
   $('#db-search').addEventListener('input', renderDatabase);
@@ -4118,7 +4175,7 @@ function renderDatabase(){
   if(groupSel){ groupSel.innerHTML = groupFilterOptionsHtml(); groupSel.value = dbGroupFilter; }
   const rows = applySort(applyStatusFilter(DBS, dbFilter)
     .filter(d=> matchesEntitySearch(d, q) && (!dbGroupFilter || d.group===dbGroupFilter)), dbSort);
-  $('#db-tbody').innerHTML = rows.map(d=>`
+  $('#db-tbody').innerHTML = pageSlice('db', rows, [q, dbFilter, dbGroupFilter, dbSort.col, dbSort.dir].join('|')).map(d=>`
     <tr data-id="${d.id}">
       <td class="select-col">${selectColHtml(d.id)}</td>
       <td><span class="pill ${d.status}"><span class="dot"></span>${statusLabel(d.status)}</span></td>
@@ -4134,6 +4191,8 @@ function renderDatabase(){
   updateSelectBar('db');
   updateSelectAll('db', 'db-tbody');
   updateSortArrows('db', dbSort, ['status','name','engine','role','ip']);
+  renderListPager('#db-pager', 'db', renderDatabase);
+  fitPageRows();
 }
 
 /* ================= NETWORK ================= */
@@ -4154,7 +4213,7 @@ function renderNetworkSkeleton(){
       <div class="subtabs net-group-tabs" id="net-group-tabs" role="tablist" aria-label="네트워크 장비 그룹"></div>
       <div class="net-group-msg" id="net-group-msg" aria-live="polite"></div>
       ${selectBarHtml('net')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+      <div class="table-wrap fit20"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col id="net-drag-col" style="width:30px;display:none">
           <col style="width:4%"><col style="width:7%"><col style="width:17%"><col style="width:6%">
@@ -4175,6 +4234,7 @@ function renderNetworkSkeleton(){
         </tr></thead>
         <tbody id="net-tbody"></tbody>
       </table></div>
+      <div class="list-pager" id="net-pager"></div>
     </div>
     <div id="net-mac-results"></div>
   `;
@@ -4208,7 +4268,7 @@ function renderNetwork(){
   const netRows = applySort(applyStatusFilter(NETS, netFilter)
     .filter(n=> (matchesEntitySearch(n, q) || (macHitDevs && macHitDevs.has(n.id))) && netInGroupTab(n, netGroupFilter)), netSort);
   const colCount = 11 + (CURRENT_ROLE==='ADMIN' ? 1 : 0) + (edit ? 1 : 0);
-  $('#net-tbody').innerHTML = netRows.map(n=>`
+  $('#net-tbody').innerHTML = pageSlice('net', netRows, [q, netFilter, netGroupFilter, netSort.col, netSort.dir].join('|')).map(n=>`
     <tr data-id="${n.id}" class="${n.id===selectedNetId?'sel-row':''}${selectedDeviceIds.has(n.id)?' row-checked':''}"${edit ? ' draggable="true"' : ''}>
       ${edit ? `<td class="drag-col"><span class="drag-handle" data-id="${escapeHtml(n.id)}" title="줄을 끌어서 위쪽 그룹 탭에 놓으면 그룹이 바뀝니다 (체크한 장비는 함께 옮겨집니다)"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.8"/><circle cx="15" cy="5" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="19" r="1.8"/><circle cx="15" cy="19" r="1.8"/></svg></span></td>` : ''}
       <td class="select-col">${selectColHtml(n.id, 1)}</td>
@@ -4255,6 +4315,8 @@ function renderNetwork(){
   const remoteCol = $('#net-remote-col');
   if(remoteCol) remoteCol.style.display = CURRENT_ROLE==='ADMIN' ? '' : 'none';
   updateSortArrows('net', netSort, ['status','name','type','ip','group']);
+  renderListPager('#net-pager', 'net', renderNetwork);
+  fitPageRows();
   if(!selectedNetId && NETS.length) selectedNetId = NETS[0].id;
 }
 
@@ -5402,7 +5464,7 @@ function renderFacilitySkeleton(){
           <input id="fac-search" placeholder="설비명 / IP / 그룹 / 태그 검색"></div>
       </div>
       ${selectBarHtml('fac')}
-      <div class="table-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+      <div class="table-wrap fit20"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:5%"><col style="width:9%"><col style="width:26%"><col style="width:14%">
           <col style="width:15%"><col style="width:15%"><col style="width:16%">
@@ -5417,6 +5479,7 @@ function renderFacilitySkeleton(){
         </tr></thead>
         <tbody id="fac-tbody"></tbody>
       </table></div>
+      <div class="list-pager" id="fac-pager"></div>
     </div>
     <div class="card">
       <div class="card-head"><h3>최근 설비 이벤트</h3><span class="sub">FMS</span></div>
@@ -5435,7 +5498,7 @@ function renderFacility(){
   if(facGroupSel){ facGroupSel.innerHTML = groupFilterOptionsHtml(); facGroupSel.value = facGroupFilter; }
   const facRows = applySort(applyStatusFilter(FACS, facFilter)
     .filter(f=> matchesEntitySearch(f, q) && (!facGroupFilter || f.group===facGroupFilter)), facSort);
-  $('#fac-tbody').innerHTML = facRows.map(f=>`
+  $('#fac-tbody').innerHTML = pageSlice('fac', facRows, [q, facFilter, facGroupFilter, facSort.col, facSort.dir].join('|')).map(f=>`
     <tr data-id="${f.id}">
       <td class="select-col">${selectColHtml(f.id)}</td>
       <td><span class="pill ${f.status}"><span class="dot"></span>${statusLabel(f.status)}</span></td>
@@ -5450,6 +5513,8 @@ function renderFacility(){
   updateSelectBar('fac');
   updateSelectAll('fac', 'fac-tbody');
   updateSortArrows('fac', facSort, ['status','name','type','ip']);
+  renderListPager('#fac-pager', 'fac', renderFacility);
+  fitPageRows();
 
   const facInc = INCIDENTS.filter(i=>i.category==='FMS').slice(0,6);
   $('#fac-events').innerHTML = facInc.map(i=>`
@@ -5463,7 +5528,7 @@ function renderFacility(){
 /* ================= INCIDENTS ================= */
 let incFilter = 'all';
 let incPage = 1;
-const INC_PAGE_SIZE = 20;
+const INC_PAGE_SIZE = LIST_PAGE_SIZE;
 function renderIncidentsSkeleton(){
   const el = $('#view-incidents');
   el.innerHTML = `
@@ -5483,7 +5548,7 @@ function renderIncidentsSkeleton(){
         <div class="search-box" id="dev-history-search-box" style="display:none;min-width:260px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="dev-history-search" placeholder="장비명 / 사용자 / IP / 상세 검색"></div>
       </div>
-      <div class="table-wrap" id="inc-events-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
+      <div class="table-wrap fit20" id="inc-events-wrap"><table class="data reg-device-table fixed-cols-table dev-list">
         <colgroup>
           <col style="width:7%"><col style="width:13%"><col style="width:8%"><col style="width:14%">
           <col style="width:13%"><col style="width:30%"><col style="width:7%"><col style="width:8%">
@@ -5682,30 +5747,8 @@ function renderIncidents(){
     await syncState();
     renderIncidents(); refreshBadges();
   }));
-  fitIncidentRows();
+  fitPageRows();
 }
-/* 이벤트 목록 한 페이지(INC_PAGE_SIZE줄)가 지금 화면 높이에 꽉 차도록 줄 높이·글자 크기를 정한다.
-   표 위(제목·필터)와 아래(페이지 번호·여백) 높이를 빼고 남는 높이를 줄 수로 나눈다.
-   화면이 아주 낮으면 21px(11px 글자가 겨우 들어가는 높이)보다 줄이지 않고 스크롤, 아주 높으면 44px까지만 키운다. */
-function fitIncidentRows(){
-  const wrap = $('#inc-events-wrap');
-  if(!wrap || wrap.style.display === 'none' || !wrap.offsetParent) return;
-  const table = wrap.querySelector('table'), tbody = $('#inc-tbody'), card = wrap.closest('.card'), main = wrap.closest('.main');
-  if(!table || !tbody || !card) return;
-  const padB = main ? parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
-  for(let pass = 0; pass < 2; pass++){   // 글자 크기가 바뀌면 머리줄 높이도 조금 바뀌므로 한 번 더 잰다
-    const tb = tbody.getBoundingClientRect(), cb = card.getBoundingClientRect();
-    const top = tb.top + window.scrollY;
-    const below = (cb.bottom - tb.bottom) + padB;
-    const avail = window.innerHeight - top - below;
-    const rowH = Math.max(21, Math.min(44, Math.floor(avail / INC_PAGE_SIZE)));
-    const fs = rowH >= 40 ? 14 : rowH >= 34 ? 13 : rowH >= 28 ? 12 : 11;
-    table.style.setProperty('--inc-row-h', rowH + 'px');
-    table.style.setProperty('--inc-fs', fs + 'px');
-  }
-}
-let incFitTimer = null;
-window.addEventListener('resize', ()=>{ clearTimeout(incFitTimer); incFitTimer = setTimeout(fitIncidentRows, 150); });
 
 /* ================= REGISTER ================= */
 let regCategory = 'server', regMode = 'agent', editingDeviceId = null;
@@ -7663,10 +7706,10 @@ function renderPcSecSkeleton(){
   $('#pcsec-group').addEventListener('change', e=>{ pcSecGroup = e.target.value; pcSecPage = 0; renderPcSecList(); });
   const nb = $('#pcgrp-new'); if(nb) nb.addEventListener('click', ()=>pcGroupForm(null));
 }
-/* 500대 규모: 문제 항목별 묶음(눌러서 거르기) + 상태 필터 + 검색 + 100대씩 페이지 + 걸러진 PC 일괄 점검 */
+/* 500대 규모: 문제 항목별 묶음(눌러서 거르기) + 상태 필터 + 검색 + 20대씩 페이지 + 걸러진 PC 일괄 점검 */
 let pcSecFilter = 'all', pcSecQuery = '', pcSecIssue = null, pcSecPage = 0, pcSecGroup = '';
 let PCGROUPS = null;
-const PCSEC_PAGE = 100;
+const PCSEC_PAGE = LIST_PAGE_SIZE;
 const PCSEC_ISSUE_LABEL = {'av:crit':'백신 꺼짐', 'fw:crit':'방화벽 꺼짐', 'forbidden:crit':'금지 프로그램', 'avsig:warn':'백신 업데이트 오래됨',
   'fw:warn':'방화벽 일부 꺼짐', 'update:warn':'Windows 업데이트 오래됨', 'os:warn':'지원 종료 OS', 'bitlocker:warn':'BitLocker 미적용'};
 const pcSecIssueKeys = p => (p.findings||[]).filter(f=>f.level!=='info').map(f=>`${f.key}:${f.level}`);
@@ -7752,16 +7795,12 @@ function renderPcSecList(){
     const j = await rr.json().catch(()=>({}));
     $('#pcsec-bulk-msg').textContent = rr.ok ? `${j.count}대에 점검을 요청했습니다. 몇 분 뒤 [새로고침]을 누르세요.` : (j.error||'요청 실패');
   });
-  pager.innerHTML = pages > 1 ? `<button type="button" class="btn" id="pcsec-prev" ${pcSecPage===0?'disabled':''}>이전</button>
-      <span>${pcSecPage+1} / ${pages} 페이지 (${pcs.length}대)</span>
-      <button type="button" class="btn" id="pcsec-next" ${pcSecPage>=pages-1?'disabled':''}>다음</button>` : (pcs.length !== all.length ? `<span style="color:var(--text-dim)">${all.length}대 중 ${pcs.length}대</span>` : '');
-  const pv = $('#pcsec-prev'), nx = $('#pcsec-next');
-  if(pv) pv.addEventListener('click', ()=>{ pcSecPage--; renderPcSecList(); });
-  if(nx) nx.addEventListener('click', ()=>{ pcSecPage++; renderPcSecList(); });
+  renderPagination(pager, pcSecPage + 1, pages, p=>{ pcSecPage = p - 1; renderPcSecList(); });
+  if(pages > 1 || pcs.length !== all.length) pager.insertAdjacentHTML('beforeend', `<span style="color:var(--text-dim)">${pcs.length !== all.length ? `${all.length}대 중 ` : ''}${pcs.length}대</span>`);
   if(!pcs.length){ el.innerHTML = '<div class="empty-note">조건에 맞는 PC가 없습니다.</div>'; return; }
   const rows = page.map(p=>{
     const probs = (p.findings||[]).filter(f=>f.level!=='info').map(f=>f.title);
-    let probText = probs.length ? probs.map(escapeHtml).join('<br>') : (p.status==='good' ? '<span style="color:var(--text-dim)">문제 없음</span>' : '');
+    let probText = probs.length ? probs.map(escapeHtml).join(' · ') : (p.status==='good' ? '<span style="color:var(--text-dim)">문제 없음</span>' : '');
     if(p.status==='unknown') probText = pcSecVersionOk(p.agentVersion)
       ? '<span style="color:var(--text-dim)">아직 점검 결과 없음 (PC가 켜지면 몇 분 안에 들어옵니다)</span>'
       : `<span style="color:var(--warn)">에이전트 업데이트 필요 (현재 ${escapeHtml(p.agentVersion||'-')}, 1.4.0 이상에서 점검)</span>`;
@@ -7787,13 +7826,14 @@ function renderPcSecList(){
         <td>${escapeHtml(p.user||'-')}</td>
         <td class="mono">${escapeHtml(p.ip||'-')}</td>
         <td class="mono">${p.score==null?'-':p.score}</td>
-        <td>${probText}</td>
-        <td style="white-space:nowrap">${fmtWhen(p.checkedAt)}</td>
+        <td class="one-line"${probs.length ? ` title="${escapeHtml(probs.join('\n'))}"` : ''}>${probText}</td>
+        <td title="${fmtWhen(p.checkedAt)}">${fmtWhenShort(p.checkedAt)}</td>
       </tr>${detail}`;
   }).join('');
-  el.innerHTML = `<div class="table-wrap"><table class="data dev-list">
-    <thead><tr><th>상태</th><th>PC 이름</th><th>그룹</th><th>사용자</th><th>IP</th><th>점수</th><th>문제 항목</th><th>점검 시각</th></tr></thead>
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list">
+    <thead><tr><th>상태</th><th>PC 이름</th><th>그룹</th><th>사용자</th><th>IP</th><th>점수</th><th style="width:46%">문제 항목</th><th>점검 시각</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
+  fitPageRows();
   el.querySelectorAll('[data-pcsec-row]').forEach(tr=>tr.addEventListener('click', ()=>{
     const id = tr.dataset.pcsecRow;
     if(pcSecOpen.has(id)) pcSecOpen.delete(id); else pcSecOpen.add(id);
@@ -8151,21 +8191,23 @@ function renderNetSecList(){
     el.innerHTML = `<div class="empty-note">${netSecFilter==='new' ? '미등록 기기가 없습니다.' : '해당하는 기기가 없습니다.'}${!(NETSEC.devices||[]).length ? ' (스위치 MAC 표가 아직 수집되지 않았습니다 -- 스위치 SNMP 응답 확인 필요)' : ''}</div>`;
     return;
   }
-  const shown = rows.slice(0, 300);
-  el.innerHTML = `<div class="table-wrap"><table class="data dev-list"><thead><tr><th>상태</th><th>MAC</th><th>IP</th><th>PC / 메모</th><th>스위치 / 포트</th><th>처음 발견</th><th>마지막</th><th></th></tr></thead><tbody>
+  const shown = pageSlice('netsec', rows, netSecFilter + '|' + netSecSearch);
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>MAC</th><th>IP</th><th>PC / 메모</th><th>스위치 / 포트</th><th>처음 발견</th><th>마지막</th><th></th></tr></thead><tbody>
     ${shown.map(d=>`<tr>
       <td><span class="pill ${NAC_PILL[d.status]||'neutral'}"><span class="dot"></span>${NAC_LABEL[d.status]||d.status}</span></td>
       <td class="mono">${escapeHtml(d.mac)}</td><td class="mono">${escapeHtml(d.ip||'-')}</td>
-      <td>${d.pcName?'<b>'+escapeHtml(d.pcName)+'</b><br>':''}<span style="color:var(--text-dim)">${escapeHtml(d.note||'')}</span></td>
+      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml([d.pcName,d.note].filter(Boolean).join(' · '))}">${d.pcName?'<b>'+escapeHtml(d.pcName)+'</b>':''}${d.pcName&&d.note?' · ':''}<span style="color:var(--text-dim)">${escapeHtml(d.note||'')}</span></td>
       <td>${escapeHtml(d.switchName||'-')} <span class="mono">${escapeHtml(d.ifName||'')}</span>${d.vlan?` <span style="color:var(--text-dim)">VLAN ${d.vlan}</span>`:''}${(d.portMacCount||0)>4?` <span style="color:var(--text-dim)">(포트에 ${d.portMacCount}대)</span>`:''}</td>
-      <td style="white-space:nowrap">${fmtWhen(d.firstSeen)}</td><td style="white-space:nowrap">${fmtWhen(d.lastSeen)}</td>
+      <td title="${fmtWhen(d.firstSeen)}">${fmtWhenShort(d.firstSeen)}</td><td title="${fmtWhen(d.lastSeen)}">${fmtWhenShort(d.lastSeen)}</td>
       <td style="white-space:nowrap">
         ${op && d.status==='new'?`<button type="button" class="btn" data-nac-approve="${escapeHtml(d.mac)}">허용</button>`:''}
         ${admin && d.status!=='quarantined'?`<button type="button" class="btn danger" data-nac-q="${escapeHtml(d.mac)}">격리</button>`:''}
         ${admin && d.status!=='quarantined'?`<button type="button" class="btn" data-nac-del="${escapeHtml(d.mac)}" title="목록에서 지웁니다. 다시 보이면 미등록으로 잡힙니다">삭제</button>`:''}
       </td></tr>`).join('')}</tbody></table></div>
-    ${rows.length>shown.length?`<div class="empty-note">${rows.length}대 중 ${shown.length}대만 표시 -- 검색으로 좁혀주세요</div>`:''}
+    <div class="list-pager" id="netsec-pager"></div>
     <div id="netsec-list-msg" style="font-size:13px;margin-top:6px"></div>`;
+  renderListPager('#netsec-pager', 'netsec', renderNetSecList);
+  fitPageRows();
   const msg = () => $('#netsec-list-msg');
   el.querySelectorAll('[data-nac-approve]').forEach(b=>b.addEventListener('click', async ()=>{
     const note = prompt('메모 (선택, 예: 회의실 프린터)', '');
@@ -8194,11 +8236,12 @@ function renderNetSecSnmp(){
   if(!d){ el.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
   if(!(d.devices||[]).length){ el.innerHTML = '<div class="empty-note">SNMP로 등록된 장비가 없습니다.</div>'; return; }
   const ex = d.examples || {};
-  el.innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>상태</th><th>장비</th><th>IP</th><th>SNMP</th><th>보안 수준</th><th>문제</th></tr></thead><tbody>
-    ${d.devices.map(x=>{
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>장비</th><th>IP</th><th>SNMP</th><th>보안 수준</th><th style="width:36%">문제</th></tr></thead><tbody>
+    ${pageSlice('netsnmp', d.devices, '').map(x=>{
       const open = netSecSnmpOpen.has(x.id);
       const e = ex[x.profile];
-      const detail = open ? `<tr><td colspan="6" style="background:var(--surface-2);padding:12px 14px;font-size:13px">
+      const probs = (x.findings||[]).filter(f=>f.level!=='info').map(f=>f.title);
+      const detail = open ? `<tr class="pcsec-detail"><td colspan="6" style="background:var(--surface-2);padding:12px 14px;font-size:13px">
         ${(x.findings||[]).map(f=>`<div style="margin:3px 0"><span class="pill ${f.level==='info'?'neutral':f.level}" style="font-size:13px;padding:1px 7px">${f.level==='crit'?'위험':f.level==='warn'?'주의':'참고'}</span> <b>${escapeHtml(f.title)}</b> <span style="color:var(--text-dim)">— ${escapeHtml(f.detail||'')}</span></div>`).join('') || '<div style="color:var(--text-dim)">문제 없음</div>'}
         ${x.version!=='v3' || x.status!=='good' ? (e ? `<div style="margin-top:10px"><b>${escapeHtml(e.title)} SNMPv3 설정 예시</b> <span style="color:var(--text-dim)">(장비 펌웨어마다 문법이 조금 다를 수 있으니 매뉴얼로 확인하세요. &lt;...&gt;는 8자 이상 비밀번호로 바꿉니다)</span>
             <pre style="margin:6px 0 0;padding:10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;font-size:13px">${escapeHtml(e.lines.join('\n'))}</pre>
@@ -8207,13 +8250,15 @@ function renderNetSecSnmp(){
       </td></tr>` : '';
       return `<tr data-snmp-row="${escapeHtml(x.id)}" style="cursor:pointer">
         <td><span class="pill ${x.status}"><span class="dot"></span>${x.status==='crit'?'위험':x.status==='warn'?'주의':'양호'}</span></td>
-        <td><b>${escapeHtml(x.name)}</b>${x.reachable===false?' <span style="color:var(--text-dim);font-size:13px">(응답 없음)</span>':''}</td>
+        <td><b>${escapeHtml(x.name)}</b>${x.reachable===false?' <span style="color:var(--text-dim)">(응답 없음)</span>':''}</td>
         <td class="mono">${escapeHtml(x.ip||'-')}</td>
         <td class="mono">${escapeHtml(x.version)}${x.version==='v3'?` <span style="color:var(--text-dim)">${escapeHtml([x.authProtocol,x.privProtocol].filter(Boolean).join('/'))}</span>`:''}</td>
-        <td style="font-size:13px">${SNMP_LEVEL_LABEL[x.secLevel]||x.secLevel}</td>
-        <td style="font-size:13px">${(x.findings||[]).filter(f=>f.level!=='info').map(f=>escapeHtml(f.title)).join('<br>') || '<span style="color:var(--text-dim)">문제 없음</span>'}</td>
+        <td>${SNMP_LEVEL_LABEL[x.secLevel]||x.secLevel}</td>
+        <td class="one-line" title="${escapeHtml(probs.join('\n'))}">${probs.map(escapeHtml).join(' · ') || '<span style="color:var(--text-dim)">문제 없음</span>'}</td>
       </tr>${detail}`;
-    }).join('')}</tbody></table></div>`;
+    }).join('')}</tbody></table></div><div class="list-pager" id="netsnmp-pager"></div>`;
+  renderListPager('#netsnmp-pager', 'netsnmp', renderNetSecSnmp);
+  fitPageRows();
   el.querySelectorAll('[data-snmp-row]').forEach(tr=>tr.addEventListener('click', ()=>{
     const id = tr.dataset.snmpRow;
     if(netSecSnmpOpen.has(id)) netSecSnmpOpen.delete(id); else netSecSnmpOpen.add(id);
@@ -8320,10 +8365,10 @@ function slaMetricRowHtml(r, kind){
       <td class="name">${label}</td>
       <td><span class="pill ${uptimePillClass(r.uptimePct, r.insufficientData)}" ${r.insufficientData?'title="이 기간 동안 측정된 시간이 없습니다(유지보수/수집실패로 전부 제외됨) -- 정상 100%가 아니라 판단 불가"':''}>${r.insufficientData?'데이터 없음':r.uptimePct.toFixed(3)+'%'}</span></td>
       <td class="mono">${r.failureCount}</td>
-      <td style="font-size:13px">${fmtDuration(r.mttrMs)}</td>
-      <td style="font-size:13px">${fmtDuration(r.mtbfMs)}</td>
-      <td style="font-size:13px;color:var(--text-dim)">${fmtDuration(r.maintenanceMs)}</td>
-      <td style="font-size:13px;color:var(--text-dim)">${fmtDuration(r.collectionGapMs)}</td>
+      <td>${fmtDuration(r.mttrMs)}</td>
+      <td>${fmtDuration(r.mtbfMs)}</td>
+      <td>${fmtDuration(r.maintenanceMs)}</td>
+      <td>${fmtDuration(r.collectionGapMs)}</td>
       <td><button type="button" class="btn" data-sla-detail="${kind}" data-sla-id="${kind==='group'?escapeHtml(r.group):escapeHtml(r.deviceId)}">상세</button></td>
     </tr>`;
 }
@@ -8335,18 +8380,28 @@ async function loadSlaOverview(){
   const r = await apiFetch(`/api/sla/overview?start=${start}&end=${end}`);
   const j = await r.json();
   if(!r.ok) return;
-  const theadRow = `<tr><th>대상</th><th>가동률</th><th>장애 횟수</th><th>MTTR</th><th>MTBF</th><th>점검 시간</th><th>데이터 누락</th><th></th></tr>`;
-  $('#sla-group-list').innerHTML = j.groups.length ? `
-    <div class="table-wrap"><table class="data reg-device-table">
-      <thead>${theadRow}</thead>
-      <tbody>${j.groups.map(r=>slaMetricRowHtml(r,'group')).join('')}</tbody>
-    </table></div>` : '<div class="empty-note">그룹이 없습니다.</div>';
-  $('#sla-device-list').innerHTML = j.devices.length ? `
-    <div class="table-wrap"><table class="data reg-device-table">
-      <thead>${theadRow}</thead>
-      <tbody>${j.devices.map(r=>slaMetricRowHtml(r,'device')).join('')}</tbody>
-    </table></div>` : '<div class="empty-note">장비가 없습니다.</div>';
-  $$('[data-sla-detail]').forEach(b=> b.addEventListener('click', ()=> openSlaDetailModal(b.dataset.slaDetail, b.dataset.slaId, start, end)));
+  SLA_LAST = {groups: j.groups, devices: j.devices, start, end};
+  renderSlaTables();
+}
+let SLA_LAST = null;
+function renderSlaTables(){
+  if(!SLA_LAST) return;
+  const {start, end} = SLA_LAST;
+  const draw = (kind, rows, emptyText)=>{
+    const el = $(`#sla-${kind}-list`);
+    if(!rows.length){ el.innerHTML = `<div class="empty-note">${emptyText}</div>`; return; }
+    const key = 'sla-' + kind;
+    el.innerHTML = `
+    <div class="table-wrap fit20"><table class="data reg-device-table dev-list">
+      <thead><tr><th>대상</th><th>가동률</th><th>장애 횟수</th><th>MTTR</th><th>MTBF</th><th>점검 시간</th><th>데이터 누락</th><th></th></tr></thead>
+      <tbody>${pageSlice(key, rows, start + '-' + end).map(r=>slaMetricRowHtml(r, kind)).join('')}</tbody>
+    </table></div><div class="list-pager" id="${key}-pager"></div>`;
+    renderListPager(`#${key}-pager`, key, renderSlaTables);
+    el.querySelectorAll('[data-sla-detail]').forEach(b=> b.addEventListener('click', ()=> openSlaDetailModal(b.dataset.slaDetail, b.dataset.slaId, start, end)));
+  };
+  draw('group', SLA_LAST.groups, '그룹이 없습니다.');
+  draw('device', SLA_LAST.devices, '장비가 없습니다.');
+  fitPageRows();
 }
 function applySlaRange(days){
   slaRangeDays = days;
@@ -10181,6 +10236,7 @@ let openDrawerId = null;
 function collectionStateLabel(cs){ return {good:'정상', warn:'주의', crit:'장애', nodata:'미수집', unknown:'알 수 없음'}[cs] || '알 수 없음'; }
 function collectionStatePillClass(cs){ return {good:'good', warn:'warn', crit:'crit', nodata:'neutral', unknown:'info'}[cs] || 'neutral'; }
 function fmtWhen(ms){ return ms ? new Date(ms).toLocaleString('ko-KR') : '-'; }
+function fmtWhenShort(ms){ return ms ? new Date(ms).toLocaleString('ko-KR', {year:'2-digit', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false}) : '-'; }
 function collectionStateBlock(e){
   const cs = e.collectionState || 'nodata';
   return `
@@ -11672,6 +11728,7 @@ function switchView(name){
   $('#pageTitle').textContent = VIEWS[name].title;
   $('#pageSub').textContent = VIEWS[name].sub;
   VIEWS[name].render();
+  fitPageRows();   // 다른 화면에 있는 동안 창 크기가 바뀌었을 수 있다(PC 보안·가동률처럼 자주 다시 그리지 않는 표)
   document.getElementById('sidebar').classList.remove('open');
   $('#sidebarScrim').classList.remove('show');
 }
