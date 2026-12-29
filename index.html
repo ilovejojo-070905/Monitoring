@@ -353,7 +353,8 @@
   .pcf-meter > div > em{font-style:normal;font-family:var(--font-mono)}
   .pcf-meter > i{display:block;height:5px;border-radius:3px;background:color-mix(in srgb, var(--text-faint) 22%, transparent);overflow:hidden}
   .pcf-meter > i > b{display:block;height:100%;border-radius:3px}
-  .pcf-pc-row{display:flex;align-items:center;justify-content:center;gap:9px}
+  .pcf-pc-row{position:relative;display:flex;align-items:center;justify-content:center;padding:0 18px}
+  .pcf-pc-row > .pcf-dot{position:absolute;left:5px;top:50%;transform:translateY(-50%)}   /* 이름 길이와 상관없이 점을 한 줄로 */
   .pcf-dot{flex:none;width:9px;height:9px;border-radius:50%}
   .pcf-badge{display:inline-block;margin:1px 2px;padding:1px 7px;border-radius:5px;font-size:12px;font-weight:700;white-space:nowrap;
     color:var(--warn);background:color-mix(in srgb, var(--warn) 13%, transparent);border:1px solid color-mix(in srgb, var(--warn) 45%, transparent)}
@@ -4966,7 +4967,7 @@ function renderPcfList(){
     ${shown.map(x=>{
       const issues = pcfIssueList(x);
       return `<tr data-pcf-q="${escapeHtml(x.ip||x.hostname||'')}" class="${issues.length ? 'pcf-issue' : ''}${x.online ? '' : ' pcf-off'}" title="누르면 진단 결과 창이 열립니다">
-      <td style="padding-left:18px"><div class="pcf-pc-row"><span class="pcf-dot" title="${x.online ? '온라인' : '오프라인'}" style="background:${x.online ? 'var(--good)' : 'var(--text-faint)'}"></span><div class="pcf-pc"><b>${escapeHtml(x.hostname||'-')}</b><span>${escapeHtml([x.user, pcfShowGroup ? x.group : ''].filter(Boolean).join(' · ') || '-')}${x.online ? '' : ' · 오프라인'}</span></div></div></td>
+      <td><div class="pcf-pc-row"><span class="pcf-dot" title="${x.online ? '온라인' : '오프라인'}" style="background:${x.online ? 'var(--good)' : 'var(--text-faint)'}"></span><div class="pcf-pc"><b>${escapeHtml(x.hostname||'-')}</b><span>${escapeHtml([x.user, pcfShowGroup ? x.group : ''].filter(Boolean).join(' · ') || '-')}${x.online ? '' : ' · 오프라인'}</span></div></div></td>
       <td class="mono">${escapeHtml(x.ip||'-')}</td>
       <td style="white-space:nowrap" title="${escapeHtml(x.os||'')}"><div class="pcf-pc"><b style="font-weight:500">${x.os ? escapeHtml(pcfOsText(x.os)) : dash}</b><span>${pcfAgentText(x.agentVersion, PCF_LIST.latestVersion)}</span></div></td>
       <td><div class="pcf-meters">${meter('CPU', x.cpu, x.cpu, x.cpu!=null && x.cpu>=90)}${meter('메모리', x.mem, x.mem, x.mem!=null && x.mem>=90)}${meter('C:', x.diskFreePct, x.diskFreePct==null ? 0 : 100 - x.diskFreePct, x.diskFreePct!=null && x.diskFreePct<10)}</div></td>
