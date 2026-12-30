@@ -59,6 +59,8 @@ from collector import quarantine_proposals
 from collector import access
 from collector import siem
 from collector import vuln_check
+from collector import config_audit
+from collector import server_check
 from collector import zt_status
 from collector import pc_groups
 from collector import pc_correlate
@@ -4717,6 +4719,12 @@ def api_netsec_snmp():
     return jsonify(netsec.snmp_overview())
 
 
+@app.get('/api/netsec/config-audit')
+@require_role('VIEWER')
+def api_netsec_config_audit():
+    return jsonify(config_audit.overview())
+
+
 @app.delete('/api/pc-agents/<pc_id>')
 @require_role('ADMIN')
 @require_step_up
@@ -5300,6 +5308,20 @@ def api_vault_restore():
 @require_role('ADMIN')
 def api_zero_trust_status():
     return jsonify(zt_status.overview())
+
+
+@app.get('/api/security/server-check')
+@require_role('ADMIN')
+def api_server_check():
+    return jsonify(server_check.status())
+
+
+@app.post('/api/security/server-check/run')
+@require_role('ADMIN')
+def api_server_check_run():
+    if server_check.start():
+        audit('SERVER_CHECK')
+    return jsonify(server_check.status())
 
 
 @app.get('/api/security/vulnerabilities')

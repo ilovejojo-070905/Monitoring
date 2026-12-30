@@ -6427,6 +6427,203 @@ def test_siem_forward():
         undo()
 
 
+CFG_SAMPLES = {
+    'cisco': """Building configuration...
+Current configuration : 900 bytes
+version 15.2
+no service password-encryption
+hostname SW
+enable password PlainSecret1
+username ops password 0 PlainSecret2
+ip http server
+snmp-server community TopSecretRW RW
+line con 0
+line vty 0 4
+ exec-timeout 0 0
+ login local
+ transport input telnet
+line vty 5 15
+ access-class 10 in
+ login local
+ transport input ssh
+end
+""",
+    'cisco-ok': """Current configuration : 900 bytes
+version 15.2
+service password-encryption
+hostname SW
+enable secret 5 $1$abcd$xyz
+username ops secret 5 $1$abcd$xyz
+no ip http server
+snmp-server community TopSecretRO RO
+logging host 10.0.0.9
+ntp server 10.0.0.8
+line vty 0 15
+ access-class 10 in
+ password 7 0822455D0A16
+ login local
+ transport input ssh
+end
+""",
+    'hp-comware': """#
+ version 7.1.070, Release 1
+ sysname HPC
+ telnet server enable
+ snmp-agent
+ snmp-agent community write TopSecretRW
+ snmp-agent community read TopSecretRO
+user-interface vty 0 15
+ authentication-mode none
+#
+return
+""",
+    'hp': """Running configuration:
+; J9776A Configuration Editor; Created on release #YA.16.06.0006
+hostname "Aruba"
+snmp-server community "public" unrestricted
+no web-management
+no telnet-server
+password manager
+ip authorized-managers 10.0.0.9 255.255.255.255 access manager
+sntp server priority 1 10.0.0.8
+logging 10.0.0.9
+""",
+    'juniper': """## Last commit: 2026-01-01 00:00:00 UTC by ops
+version 11.4R5.5;
+system {
+    services {
+        ssh {
+            root-login deny;
+        }
+        telnet;
+        web-management {
+            http;
+        }
+    }
+    syslog {
+        host 10.0.0.9 {
+            any notice;
+        }
+    }
+}
+snmp {
+    community TopSecretRO {
+        authorization read-only;
+    }
+}
+""",
+    'cisco-nxos': """!Command: show running-config
+version 9.3(5)
+feature telnet
+feature lldp
+snmp-server community TopSecretRO group network-operator
+ntp server 10.0.0.8
+logging server 10.0.0.9
+line vty
+  access-class MGMT in
+""",
+}
+
+
+def test_config_audit():
+    from collector import config_audit, device_control, state
+    undo = _ac_env()
+    saved = dict(device_control.LAST_ACCESS)
+    try:
+        keys = {}
+        for name, text in CFG_SAMPLES.items():
+            kind, findings, passed = config_audit.audit_text(text, 'generic')
+            keys[name] = {f['key'] for f in findings}
+            check(f'CA1 {name}: 설정 내용만으로 장비 종류를 안다', kind == name.replace('-ok', ''), kind)
+        check('CA2 Cisco의 위험한 설정을 모두 찾는다(vty 여러 묶음 중 하나만 문제여도)',
+              keys['cisco'] == {'telnet', 'snmprw', 'acl', 'web', 'plainpw', 'idle', 'ntp', 'syslog'}, keys['cisco'])
+        check('CA3 안전하게 설정한 Cisco는 문제가 없다', keys['cisco-ok'] == set(), keys['cisco-ok'])
+        check('CA4 Comware/ArubaOS-Switch/Junos/NX-OS', keys['hp-comware'] == {'telnet', 'snmprw', 'noauth', 'acl', 'ntp', 'syslog'} and keys['hp'] == {'snmprw', 'defcomm'}
+              and keys['juniper'] == {'telnet', 'web', 'ntp'} and keys['cisco-nxos'] == {'telnet'}, keys)
+        check('CA5 ArubaOS-Switch는 no telnet-server가 없으면 Telnet이 켜진 것이다',
+              'telnet' in {f['key'] for f in config_audit.audit_text(CFG_SAMPLES['hp'].replace('no telnet-server\n', ''))[1]})
+        check('CA6 문제마다 고치는 명령이 있다', all(f['fix'] for t in CFG_SAMPLES.values() for f in config_audit.audit_text(t)[1]))
+
+        storage.create_user('ca_view', 'Unittest-Pass-123!', 'VIEWER')
+        now = int(time.time() * 1000)
+        conn = storage.get_db()
+        for did, name in (('c1', 'SW-A'), ('c2', 'SW-B'), ('c3', 'SW-C'), ('c4', 'SW-D')):
+            conn.execute("INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES (?,'net',?,'ping','10.9.0.1',NULL,'{}',0)", (did, name))
+        rows = [('c1', now - 20 * 86400000, 1, 1, CFG_SAMPLES['cisco-ok']), ('c1', now - 1000, 1, 0, None),
+                ('c2', now - 20 * 86400000, 1, 1, CFG_SAMPLES['cisco-ok']), ('c2', now - 1000, 0, 0, None), ('c3', now - 1000, 1, 1, CFG_SAMPLES['cisco'])]
+        conn.executemany('INSERT INTO device_config_backups(device_id,captured_at,success,changed,content) VALUES (?,?,?,?,?)', rows)
+        conn.commit()
+        conn.close()
+        device_control.LAST_ACCESS['c3'] = {'protocol': 'telnet', 'sshError': '장비의 SSH가 응답하지 않음'}
+        r = _zt_client('ca_view', 'VIEWER', '10.3.0.1').get('/api/netsec/config-audit')
+        d = {x['name']: x for x in r.get_json()['devices']}
+        check('CA7 바뀐 것이 없어도 최근에 확인했으면 오래된 것이 아니다', d['SW-A']['status'] == 'good' and [f['key'] for f in d['SW-B']['findings']] == ['stale'], d)
+        check('CA8 받아 둔 설정이 없으면 양호가 아니라 확인 안 됨', d['SW-D']['status'] == 'unknown' and d['SW-D']['note'], d['SW-D'])
+        check('CA9 InfraSight가 Telnet으로 접속 중이고 SSH가 안 되면 알려준다', '백업이 멈춥니다' in d['SW-C']['findings'][0]['detail'], d['SW-C']['findings'][0])
+        check('CA10 비밀번호와 community는 결과에 나오지 않는다', not re.search('Secret|xyz|0822455', r.get_data(as_text=True)))
+        conn = storage.get_db()
+        conn.execute('INSERT INTO device_config_backups(device_id,captured_at,success,changed,content) VALUES (?,?,1,1,?)', ('c3', now + 5, CFG_SAMPLES['cisco-ok']))
+        conn.commit()
+        conn.close()
+        check('CA11 새 설정을 받으면 결과가 바뀐다', {x['name']: x for x in config_audit.overview()['devices']}['SW-C']['status'] == 'good')
+    finally:
+        device_control.LAST_ACCESS.clear()
+        device_control.LAST_ACCESS.update(saved)
+        undo()
+
+
+def test_server_check():
+    from collector import server_check as sc, zt_status
+    undo = _ac_env()
+    saved = (sc.collect, sc.start, sc._RETRY_AT)
+    try:
+        now = int(time.time() * 1000)
+        exe = r'C:\ERP\app.exe'
+        rules = [sc.parse_rule(r) for r in (r'v2.32|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|Profile=Private|LPort=8000|Name=ERP|',
+                                            r'v2.32|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort2_10=5050-5060|Name=IS|',
+                                            r'v2.32|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=9000|Name=OFF|',
+                                            r'v2.32|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=3389|RA4=10.0.0.5|Name=RDP|')]
+        check('SC1 방화벽 규칙: 프로필, 포트 범위, 꺼진 규칙', sc.rule_allows(rules[0], 8000, exe, 'Private') and not sc.rule_allows(rules[0], 8000, exe, 'Public')
+              and sc.rule_allows(rules[1], 5057, exe, 'Public') and not sc.rule_allows(rules[1], 5061, exe, 'Public') and not sc.rule_allows(rules[2], 9000, exe, 'Public'))
+        good = {'posture': {'av': [{'name': 'Defender', 'enabled': True, 'upToDate': True}], 'firewall': [{'name': 'Public', 'enabled': True}], 'bitlocker': 1, 'programs': ['7-Zip'],
+                            'lastUpdate': time.strftime('%Y-%m-%d'), 'os': {'product': 'Windows 11 Pro', 'edition': 'Professional', 'build': 99999}},
+                'firewall': {'active': [4], 'off': []}, 'account': 'PC\\svc', 'rules': rules, 'rdp': {'deny': 0, 'nla': 1, 'port': 3389}, 'lockout': 10, 'minLen': 10,
+                'noPwAdmins': [], 'ports': [(8000, 'app.exe', exe), (5057, 'python.exe', exe)], 'running': ['python.exe'], 'programDir': ('C:\\InfraSight', []),
+                'backup': {'enabled': True, 'dest': '\\\\nas\\b', 'unc': True, 'writable': None}}
+        r = {i['key']: i for i in sc.judge(good, now)}
+        check('SC2 모두 안전하면 모두 양호(IP를 제한한 원격 데스크톱 포함)', all(i['status'] == 'good' for i in r.values()) and len(r) == 12, {k: (v['status'], v['text']) for k, v in r.items() if v['status'] != 'good'})
+        bad = dict(good, firewall={'active': [4], 'off': [2, 4]}, lockout=0, minLen=0, noPwAdmins=['kim'], running=['uTorrent.exe', 'tailscaled.exe'],
+                   posture=dict(good['posture'], programs=['µTorrent', 'AnyDesk'], bitlocker=2),
+                   backup={'enabled': True, 'dest': 'E:\\B', 'unc': False, 'writable': ['로그인한 사용자']})
+        r = {i['key']: i for i in sc.judge(bad, now)}
+        check('SC3 위험한 상태를 위험으로 본다', all(r[k]['status'] == 'crit' for k in ('firewall', 'lockout', 'programs', 'backupdir'))
+              and all(r[k]['status'] == 'warn' for k in ('rdp', 'nopw', 'remote', 'bitlocker')), {k: v['status'] for k, v in r.items()})
+        check('SC4 방화벽을 켜면 막힐 포트를 미리 알려준다(이미 허용된 포트는 빼고)', '8000 (app.exe)' in r['firewall']['fix'][0] and '5057' not in r['firewall']['fix'][0], r['firewall'])
+        check('SC5 백업 폴더 권한은 서버 계정을 먼저 허용하는 순서로 안내한다', [l for l in r['backupdir']['fix'] if l.startswith('icacls')] ==
+              ['icacls "E:\\B" /grant "PC\\svc:(OI)(CI)M"', 'icacls "E:\\B" /inheritance:d', 'icacls "E:\\B" /remove:g *S-1-5-11'], r['backupdir'])
+        r = {i['key']: i for i in sc.judge(dict(good, firewall={'active': [4], 'off': [1]}), now)}
+        check('SC6 지금 쓰지 않는 네트워크만 꺼졌으면 주의', r['firewall']['status'] == 'warn' and r['rdp']['status'] == 'good', r['firewall'])
+        none = dict(good, posture={'error': 'x'}, firewall=None, rules=None, rdp={'deny': None, 'nla': None, 'port': 3389}, lockout=None, minLen=None, noPwAdmins=None, programDir=('C:\\I', None))
+        r = {i['key']: i for i in sc.judge(none, now)}
+        check('SC7 읽지 못한 것은 양호가 아니라 확인 안 됨', all(r[k]['status'] == 'unknown' for k in ('firewall', 'rdp', 'lockout', 'nopw', 'appdir', 'av', 'update', 'os', 'bitlocker')), {k: v['status'] for k, v in r.items()})
+        sc.collect = lambda: bad
+        sc.run(now)
+        zt = {i['key']: i for i in zt_status.overview()['items']}
+        check('SC8 제로 트러스트 현황에 나온다', os.name != 'nt' or (zt['serverpc']['status'] == 'crit' and 'Windows 방화벽' in zt['serverpc']['text']), zt.get('serverpc'))
+        calls = []
+        sc.start = lambda: calls.append(1) or True
+        sc._RETRY_AT = 0
+        check('SC9 6시간에 한 번만 점검하고, 실패해도 바로 되풀이하지 않는다', [sc.tick(now + 3600000), sc.tick(now + 7 * 3600000), sc.tick(now + 7 * 3600000 + 600000)] == [False, True, False] and len(calls) == 1, calls)
+        for u, role in (('sc_a', 'ADMIN'), ('sc_o', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', role)
+        a, o = _zt_client('sc_a', 'ADMIN', '10.3.0.1'), _zt_client('sc_o', 'OPERATOR', '10.3.0.1')
+        check('SC10 관리자만 보고 실행한다', a.get('/api/security/server-check').get_json()['total'] == 12 and a.post('/api/security/server-check/run', json={}, headers={'X-CSRF-Token': 'unittest-csrf'}).status_code == 200
+              and o.get('/api/security/server-check').status_code == 403 and o.post('/api/security/server-check/run', json={}, headers={'X-CSRF-Token': 'unittest-csrf'}).status_code == 403)
+    finally:
+        sc.collect, sc.start, sc._RETRY_AT = saved
+        undo()
+
+
 def test_zero_trust_status():
     from collector import zt_status
     undo = _ac_env()
@@ -7059,6 +7256,8 @@ def main():
         test_vuln_check,
         test_siem_forward,
         test_zero_trust_status,
+        test_config_audit,
+        test_server_check,
         test_reset_admin_2fa_tool,
         test_password_policy_and_session_max,
     ):

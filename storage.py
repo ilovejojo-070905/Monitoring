@@ -1895,6 +1895,19 @@ def load_config_backups(device_id, limit=50):
     return [dict(r) for r in rows]
 
 
+def config_backup_heads():
+    """({장비: 내용이 있는 가장 최근 백업의 id/시각}, {장비: 마지막으로 성공한 확인 시각}) -- 설정 내용은 읽지 않는다."""
+    conn = get_db()
+    try:
+        latest = {r['device_id']: dict(r) for r in conn.execute(
+            'SELECT device_id, id, MAX(captured_at) AS captured_at FROM device_config_backups WHERE content IS NOT NULL GROUP BY device_id')}
+        checked = {r['device_id']: r['at'] for r in conn.execute(
+            'SELECT device_id, MAX(captured_at) AS at FROM device_config_backups WHERE success=1 GROUP BY device_id')}
+    finally:
+        conn.close()
+    return latest, checked
+
+
 def get_config_backup(backup_id):
     conn = get_db()
     row = conn.execute('SELECT * FROM device_config_backups WHERE id=?', (backup_id,)).fetchone()

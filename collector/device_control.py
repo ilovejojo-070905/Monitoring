@@ -28,6 +28,7 @@ telnetOpen 동적 감지와 잘 맞물린다. 다만 reload/reboot의 대화형 
   - ArubaOS-Switch(클래식, ProCurve 계열): disable / enable
     ("shutdown"류 명령 자체가 없음)
 """
+import re
 import time
 
 from netmiko import ConnectHandler
@@ -162,6 +163,16 @@ def _safe_port(v):
         return None
 
 
+# 마지막으로 어떤 방식으로 접속됐는지(메모리에만) -- 설정 보안 점검(config_audit)이 "SSH가 왜 안 되는지"를 보여줄 때 쓴다.
+LAST_ACCESS = {}
+
+
+def _ssh_error_label(e):
+    if isinstance(e, NetmikoAuthenticationException):
+        return '로그인 거부됨'
+    return '장비의 SSH가 오래된 암호화 방식만 지원함' if re.search(r'incompatible|no acceptable|no matching|kex', str(e), re.I) else '장비의 SSH가 응답하지 않음'
+
+
 class DeviceControlError(Exception):
     """사용자에게 그대로 보여줘도 되는 메시지만 담는다 (스택트레이스 노출 안 함)."""
 
@@ -204,17 +215,21 @@ def _connect(device_row, profile):
     if not attempts:
         raise DeviceControlError('이 벤더는 아직 SSH/Telnet 자동화를 지원하지 않습니다.')
 
-    last_err = None
+    last_err = ssh_err = None
     for device_type, port in attempts:
+        telnet = device_type.endswith('_telnet')
         try:
             conn = ConnectHandler(
                 device_type=device_type, host=ip, username=username, password=password,
                 secret=enable_password or '', port=port, timeout=10, banner_timeout=10,
             )
             conn.enable()
+            LAST_ACCESS[device_id] = {'protocol': 'telnet' if telnet else 'ssh', 'sshError': ssh_err}
             return conn
         except (NetmikoTimeoutException, NetmikoAuthenticationException, OSError) as e:
             last_err = e
+            if not telnet:
+                ssh_err = _ssh_error_label(e)
             continue
     raise DeviceControlError(f'장비에 연결할 수 없습니다 (SSH/Telnet 둘 다 실패): {last_err}')
 

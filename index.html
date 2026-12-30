@@ -8102,8 +8102,8 @@ function renderPcSecPolicy(){
 }
 
 /* ================= 네트워크 보안 (제로 트러스트 C/D/E) ================= */
-let NETSEC = null, NETSEC_Q = [], NETSEC_SNMP = null, netSecLoadedAt = 0, netSecFilter = 'new', netSecSearch = '';
-const netSecSnmpOpen = new Set();
+let NETSEC = null, NETSEC_Q = [], NETSEC_SNMP = null, NETSEC_CFG = null, netSecLoadedAt = 0, netSecFilter = 'new', netSecSearch = '';
+const netSecSnmpOpen = new Set(), netSecCfgOpen = new Set();
 const NAC_LABEL = {new:'미등록', approved:'허용', quarantined:'격리 중'};
 const NAC_PILL = {new:'warn', approved:'good', quarantined:'crit'};
 function renderNetSecSkeleton(){
@@ -8112,6 +8112,7 @@ function renderNetSecSkeleton(){
       <button type="button" class="subtab" role="tab" data-tab="main">요약 · 격리</button>
       <button type="button" class="subtab" role="tab" data-tab="devices">네트워크에 연결된 기기 <span class="tab-badge" id="netsec-tab-new" title="미등록 기기 수"></span></button>
       <button type="button" class="subtab" role="tab" data-tab="snmp">장비 SNMP 보안 <span class="tab-badge" id="netsec-tab-snmp" title="위험·주의 장비 수"></span></button>
+      <button type="button" class="subtab" role="tab" data-tab="config">장비 설정 점검 <span class="tab-badge" id="netsec-tab-config" title="위험·주의 장비 수"></span></button>
     </div>
     <div class="card" data-netsec-tab="main">
       <div class="card-head"><div><h3>요약</h3><span class="sub">스위치 MAC 표(5분마다 SNMP 수집)에 처음 보이는 기기를 기록합니다. 허용하지 않은 기기가 새로 연결되면 이벤트/장애("SECURITY")에 기록되고 알림이 나갑니다.</span></div>
@@ -8147,6 +8148,10 @@ function renderNetSecSkeleton(){
       <div class="card-head"><div><h3>장비 SNMP 보안</h3><span class="sub">평문 SNMP(v1/v2c)는 community와 수집 데이터가 암호화 없이 오갑니다. 장비에 SNMPv3 사용자를 만든 뒤, 장비 목록 → 편집에서 SNMP 버전을 v3로 바꾸세요. 행을 누르면 벤더별 설정 예시가 보입니다.</span></div></div>
       <div id="netsec-snmp"><div class="empty-note">불러오는 중…</div></div>
     </div>
+    <div class="card" data-netsec-tab="config">
+      <div class="card-head"><div><h3>장비 설정 점검</h3><span class="sub">설정 자동 백업으로 받아 둔 장비 설정에서 Telnet, 쓰기 가능한 SNMP 같은 위험한 설정을 찾습니다. 장비에 접속하거나 설정을 바꾸지 않습니다. 행을 누르면 고치는 방법이 보입니다.</span></div></div>
+      <div id="netsec-config"><div class="empty-note">불러오는 중…</div></div>
+    </div>
     <div class="card" id="netsec-settings-card" data-netsec-tab="main" style="display:none">
       <div class="card-head"><div><h3>미등록 기기 탐지 설정</h3><span class="sub">관리자만 변경할 수 있습니다.</span></div></div>
       <div id="netsec-settings"></div>
@@ -8163,7 +8168,7 @@ function clearNetSecSearch(always){
   const s = $('#netsec-search'); if(s) s.value = '';
   if((had || always) && NETSEC) renderNetSecList();
 }
-let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안)
+let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안) / config(장비 설정 점검)
 function showNetSecTab(){
   $$('#netsec-tabs .subtab').forEach(b=>{ const on = b.dataset.tab === netSecTab; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
   $$('#view-netsec [data-netsec-tab]').forEach(c=>{
@@ -8175,12 +8180,13 @@ function showNetSecTab(){
 async function renderNetSec(force){
   if(!force && Date.now() - netSecLoadedAt < 30000 && qpSeenCount === QUARANTINE_PROPOSALS) return;
   netSecLoadedAt = Date.now(); qpSeenCount = QUARANTINE_PROPOSALS;
-  const [r1, r2, r3, r4] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp'), apiFetch('/api/netsec/proposals')]);
+  const [r1, r2, r3, r4, r5] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp'), apiFetch('/api/netsec/proposals'), apiFetch('/api/netsec/config-audit')]);
   if(r4.ok) renderQuarantineProposals(await r4.json());
   if(!r1.ok){ $('#netsec-list').innerHTML = '<div class="empty-note">불러오기 실패</div>'; netSecLoadedAt = 0; return; }
   NETSEC = await r1.json();
   NETSEC_Q = r2.ok ? ((await r2.json()).items||[]) : [];
   NETSEC_SNMP = r3.ok ? await r3.json() : null;
+  NETSEC_CFG = r5.ok ? await r5.json() : null;
   const c = NETSEC.counts || {}, sc = (NETSEC_SNMP && NETSEC_SNMP.counts) || {};
   netSecNavCount = (c.new||0) + (c.quarantined||0); refreshNetSecNav();
   // PC 보안 현황 요약과 같은 크기 (한 줄짜리 작은 칸)
@@ -8190,12 +8196,13 @@ async function renderNetSec(force){
     kpi('허용된 기기', c.approved, 'var(--good)') + kpi('SNMP 위험 장비', sc.crit, 'var(--crit)') + kpi('SNMP 주의 장비', sc.warn, 'var(--warn)');
   const badge = (id, n, bad)=>{ const b = $(id); b.textContent = n; b.classList.toggle('show', n > 0); b.style.background = bad ? 'var(--crit)' : ''; };
   badge('#netsec-tab-new', c.new||0); badge('#netsec-tab-snmp', (sc.crit||0) + (sc.warn||0), sc.crit > 0);
+  const cc = (NETSEC_CFG && NETSEC_CFG.counts) || {}; badge('#netsec-tab-config', (cc.crit||0) + (cc.warn||0), cc.crit > 0);
   const st = NETSEC.settings || {};
   $('#netsec-learn').innerHTML = !st.enabled ? '<span style="color:var(--text-dim)">미등록 기기 탐지가 꺼져 있습니다.</span>'
     : !NETSEC.started ? '<span style="color:var(--text-dim)">아직 스위치 MAC 표가 수집되지 않았습니다. 스위치 SNMP 응답이 들어오면 그때부터 학습 기간이 시작됩니다.</span>'
     : NETSEC.learning ? `<span class="pill neutral" style="font-size:13px">학습 중</span> ${escapeHtml(fmtWhen(NETSEC.learnUntil))}까지 보이는 기기는 기존 기기로 자동 허용합니다. 그 뒤로 새로 보이는 기기부터 "미등록"으로 알립니다.`
     : '<span class="pill good" style="font-size:13px">감시 중</span> 허용 목록에 없는 기기가 새로 보이면 알립니다.';
-  renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp();
+  renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp(); renderNetSecConfig();
   const card = $('#netsec-settings-card');
   if(CURRENT_ROLE==='ADMIN' && (force || !card.dataset.rendered)){ renderNetSecSettings(); card.dataset.rendered = '1'; }
   showNetSecTab();
@@ -8386,6 +8393,35 @@ function renderNetSecSnmp(){
     const id = tr.dataset.snmpRow;
     if(netSecSnmpOpen.has(id)) netSecSnmpOpen.delete(id); else netSecSnmpOpen.add(id);
     renderNetSecSnmp();
+  }));
+}
+const SEC_STATUS = {crit:['crit','위험'], warn:['warn','주의'], good:['good','양호'], unknown:['neutral','확인 안 됨']};
+function renderNetSecConfig(){
+  const el = $('#netsec-config'), d = NETSEC_CFG;
+  if(!d){ el.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  if(!d.devices.length){ el.innerHTML = '<div class="empty-note">등록된 네트워크 장비가 없습니다.</div>'; return; }
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>장비</th><th>IP</th><th>종류</th><th>설정 확인</th><th style="width:42%">문제</th></tr></thead><tbody>
+    ${pageSlice('netcfg', d.devices, '').map(x=>{
+      const s = SEC_STATUS[x.status], tel = x.findings.some(f=>f.key==='telnet');
+      const detail = !netSecCfgOpen.has(x.id) ? '' : `<tr class="pcsec-detail"><td colspan="6" style="background:var(--surface-2);padding:12px 14px;font-size:13px;white-space:normal">
+        ${x.note ? `<div style="color:var(--text-dim)">${escapeHtml(x.note)}</div>` : ''}
+        ${x.findings.some(f=>f.fix.length) ? `<div style="margin-bottom:8px;color:var(--text-dim)">명령은 예시입니다. 장비 버전마다 조금 다를 수 있으니 매뉴얼로 확인하고, &lt;...&gt;를 실제 값으로 바꾸세요. 적용한 뒤에는 장비에 저장해야 재부팅해도 남습니다.${tel ? ' <b style="color:var(--warn)">SSH로 접속되는 것을 확인하기 전에는 Telnet을 끄지 마세요.</b>' : ''}</div>` : ''}
+        ${x.findings.map(f=>`<div style="margin:6px 0"><span class="pill ${f.level}" style="font-size:13px;padding:1px 7px">${SEC_STATUS[f.level][1]}</span> <b>${escapeHtml(f.title)}</b> <span style="color:var(--text-dim)">— ${escapeHtml(f.detail)}</span>
+          ${f.fix.length ? `<details style="margin:4px 0 0 4px"><summary style="cursor:pointer;color:var(--info)">고치는 명령 보기</summary><pre style="margin:6px 0 0;padding:10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;font-size:13px">${escapeHtml(f.fix.join('\n'))}</pre></details>` : ''}</div>`).join('')}
+        ${x.passed.length ? `<div style="margin-top:8px;color:var(--text-dim)"><span class="pill good" style="font-size:13px;padding:1px 7px">이상 없음</span> ${x.passed.map(escapeHtml).join(' · ')}</div>` : ''}
+      </td></tr>`;
+      const probs = x.findings.map(f=>f.title);
+      return `<tr data-cfg-row="${escapeHtml(x.id)}" style="cursor:pointer">
+        <td><span class="pill ${s[0]}"><span class="dot"></span>${s[1]}</span></td><td><b>${escapeHtml(x.name)}</b></td><td class="mono">${escapeHtml(x.ip||'-')}</td>
+        <td>${escapeHtml(x.kind||'-')}</td><td>${x.checkedAt ? fmtWhen(x.checkedAt) : '-'}</td>
+        <td class="one-line" title="${escapeHtml(probs.join('\n') || x.note || '')}">${probs.map(escapeHtml).join(' · ') || `<span style="color:var(--text-dim)">${escapeHtml(x.note || '문제 없음')}</span>`}</td></tr>${detail}`;
+    }).join('')}</tbody></table></div><div class="list-pager" id="netcfg-pager"></div>`;
+  renderListPager('#netcfg-pager', 'netcfg', renderNetSecConfig);
+  fitPageRows();
+  el.querySelectorAll('[data-cfg-row]').forEach(tr=>tr.addEventListener('click', ()=>{
+    const id = tr.dataset.cfgRow;
+    if(netSecCfgOpen.has(id)) netSecCfgOpen.delete(id); else netSecCfgOpen.add(id);
+    renderNetSecConfig();
   }));
 }
 function renderNetSecSettings(){
@@ -11631,12 +11667,14 @@ function renderZtSkeleton(){
   $('#view-zerotrust').innerHTML = `
     <div class="card" id="zt-status"><div class="card-head"><div><h3>적용 현황</h3><span class="sub">기능이 있는지가 아니라, 지금 켜져 있고 제대로 되고 있는지를 봅니다.</span></div>
       <button type="button" class="btn" id="zt-reload" style="margin-left:auto">다시 확인</button></div><div id="zt-body"><div class="empty-note">불러오는 중…</div></div></div>
+    <div class="card" id="zt-server"><div class="card-head"><div><h3>서버 PC 점검</h3><span class="sub">InfraSight가 설치된 이 PC의 방화벽, 원격 데스크톱, 계정, 위험한 프로그램, 백업 폴더 권한을 6시간마다 확인합니다. 읽기만 하고 Windows 설정은 바꾸지 않습니다.</span></div></div><div id="srvchk-body"></div></div>
     <div class="card" id="zt-vuln"><div class="card-head"><div><h3>소프트웨어 취약점 점검</h3><span class="sub">InfraSight 서버가 쓰는 소프트웨어의 버전을 공개 취약점 DB(osv.dev)와 비교합니다. 밖으로 보내는 것은 소프트웨어 이름과 버전뿐입니다.</span></div></div><div id="vuln-body"></div></div>
     <div class="card" id="zt-siem"><div class="card-head"><div><h3>보안 로그 외부 전송 (SIEM)</h3><span class="sub">감사 로그와 보안 이벤트를 다른 로그 서버로 바로 보냅니다. 이 서버가 침해돼 로그가 지워져도 사본이 남습니다.</span></div></div><div id="siem-body"></div></div>`;
   $('#zt-reload').addEventListener('click', ()=> renderZtOverview());
   // 알림 채널 화면처럼 하위 항목을 화면 위쪽 탭으로 보여준다
   ztTabs = setupViewTabs($('#view-zerotrust'), 'zt-tabs', [
     {key:'zt-status', el:'#zt-status', label:'적용 현황'},
+    {key:'zt-server', el:'#zt-server', label:'서버 PC 점검'},
     {key:'zt-vuln', el:'#zt-vuln', label:'소프트웨어 취약점 점검'},
     {key:'zt-siem', el:'#zt-siem', label:'보안 로그 외부 전송'},
   ], ZT_TAB, k=>{ ZT_TAB = k; });
@@ -11645,7 +11683,7 @@ let ZT_TAB = 'zt-status', ztTabs = null;
 function renderZt(){
   if(ztEntered || CURRENT_ROLE !== 'ADMIN') return;
   ztEntered = true;
-  renderZtOverview(); renderVulns(); renderSiem();
+  renderZtOverview(); renderServerCheck(); renderVulns(); renderSiem();
 }
 async function ztGet(path, box){
   try{
@@ -11664,7 +11702,7 @@ async function ztSend(path, method, data){
 async function renderZtOverview(){
   const body = $('#zt-body'), d = await ztGet('/api/security/zero-trust', body);
   if(!d) return;
-  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln'},
+  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln', serverpc:'zt-server'}, tab = {devcfg:'config', snmp:'snmp', nac:'devices'},
     sec = {admin2fa:'policy', op2fa:'policy', adminip:'policy', risklogin:'policy', sessionip:'policy', trusted:'policy', agenttls:'agenttls', audit:'audit-log'};
   body.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px"><b>${d.total}개 항목 중 ${c.good}개 적용됨</b>
@@ -11674,11 +11712,33 @@ async function renderZtOverview(){
       ${d.items.filter(i=>i.pillar===p).map(i=>`<div style="display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--border);font-size:13px">
         <span class="pill ${ZT_LABEL[i.status][0]}" style="min-width:62px;justify-content:center">${ZT_LABEL[i.status][1]}</span><b style="min-width:170px">${escapeHtml(i.title)}</b>
         <span style="flex:1;min-width:200px;color:var(--text-dim)">${escapeHtml(i.text)}</span>
-        ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}" data-zt-sec="${sec[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
+        ${i.status!=='good' && (i.view || go[i.key]) ? `<button type="button" class="btn" style="padding:3px 10px;font-size:13px" data-zt-go="${i.view||''}" data-zt-card="${go[i.key]||''}" data-zt-sec="${sec[i.key]||''}" data-zt-tab="${tab[i.key]||''}">열기</button>` : ''}</div>`).join('')}</div>`).join('')}`;
   $$('#zt-body [data-zt-go]').forEach(b=> b.addEventListener('click', ()=>{
     if(b.dataset.ztCard){ if(ztTabs) ztTabs.show(b.dataset.ztCard); } else switchView(b.dataset.ztGo);
     if(b.dataset.ztSec) openSecCard(b.dataset.ztSec, true);
+    if(b.dataset.ztTab){ const t = $(`#netsec-tabs [data-tab="${b.dataset.ztTab}"]`); if(t) t.click(); }
   }));
+}
+async function renderServerCheck(given){
+  const body = $('#srvchk-body'), d = given || await ztGet('/api/security/server-check', body);
+  if(!d) return;
+  if(!d.supported){ body.innerHTML = '<div class="empty-note">Windows 서버에서만 점검할 수 있습니다.</div>'; return; }
+  const rank = {crit:0, warn:1, unknown:2, good:3}, c = d.counts;
+  body.innerHTML = `
+    <div style="display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:13px">
+      <button type="button" class="btn primary" id="srvchk-run" ${d.running?'disabled':''}>${d.running?'점검하는 중…':'지금 점검'}</button>
+      ${d.total ? `<b>${d.total}개 항목 중 ${c.good}개 양호</b>${c.crit?`<span class="pill crit">위험 ${c.crit}</span>`:''}${c.warn?`<span class="pill warn">주의 ${c.warn}</span>`:''}${c.unknown?`<span class="pill neutral">확인 안 됨 ${c.unknown}</span>`:''}` : ''}
+      <span style="color:var(--text-dim)">${d.checkedAt ? fmtWhen(d.checkedAt) + ' 기준' : '아직 점검한 적이 없습니다'}</span></div>
+    ${d.error ? `<div style="font-size:13px;color:var(--crit);margin-bottom:8px">${escapeHtml(d.error)}</div>` : ''}
+    ${[...d.items].sort((a,b)=>rank[a.status]-rank[b.status]).map(i=>`<div style="padding:8px 0;border-top:1px solid var(--border);font-size:13px">
+      <div style="display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap"><span class="pill ${SEC_STATUS[i.status][0]}" style="min-width:62px;justify-content:center">${SEC_STATUS[i.status][1]}</span><b style="min-width:170px">${escapeHtml(i.title)}</b>
+        <span style="flex:1;min-width:200px;color:var(--text-dim)">${escapeHtml(i.text)}</span></div>
+      ${i.fix.length ? `<details style="margin:4px 0 0 74px"><summary style="cursor:pointer;color:var(--info)">고치는 방법</summary>${i.fix.map(l=>/^(icacls|net) /.test(l) ? `<pre style="margin:4px 0;padding:6px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;font-size:13px">${escapeHtml(l)}</pre>` : `<div style="margin:4px 0">${escapeHtml(l)}</div>`).join('')}</details>` : ''}</div>`).join('')}`;
+  $('#srvchk-run').addEventListener('click', async ()=>{ try{ renderServerCheck(await ztSend('/api/security/server-check/run', 'POST')); }catch(e){ alert(e.message); } });
+  if(d.running) setTimeout(async ()=>{
+    if(!body.isConnected || CURRENT_ROLE !== 'ADMIN') return;
+    const n = await ztGet('/api/security/server-check', body); if(n){ renderServerCheck(n); if(!n.running) renderZtOverview(); }
+  }, 2000);
 }
 function verCmp(a, b){
   const x = (a.match(/\d+/g)||[]).map(Number), y = (b.match(/\d+/g)||[]).map(Number);
@@ -11901,6 +11961,8 @@ const MENU_TABS = [
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="setup"]', t:'PC 에이전트 설치', k:'agent 배포 다운로드 설치 파일', r:2},
   {v:'netsec', sel:'#netsec-tabs [data-tab="devices"]', t:'네트워크에 연결된 기기', k:'미등록 허용 격리 mac 맥 nac'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="snmp"]', t:'장비 SNMP 보안', k:'community 커뮤니티 v3 점검'},
+  {v:'netsec', sel:'#netsec-tabs [data-tab="config"]', t:'장비 설정 점검', k:'telnet 텔넷 ssh snmp ntp acl 스위치 config 보안'},
+  {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-server"]', t:'서버 PC 점검', k:'방화벽 원격 데스크톱 rdp 토렌트 백업 폴더 권한 윈도우 windows', r:2},
   {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-vuln"]', t:'소프트웨어 취약점 점검', k:'cve 보안 패치', r:2},
   {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-siem"]', t:'보안 로그 외부 전송', k:'siem syslog', r:2},
   {v:'security', sel:'#sec-tabs [data-tab="totp"]', t:'2단계 인증', k:'2fa otp totp 이중 인증'},

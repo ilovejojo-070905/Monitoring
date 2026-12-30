@@ -87,10 +87,23 @@ def _devices(now_ms):
                     f"전체 {c['total']}대 · 양호 {c['good']} · 주의 {c['warn']} · 위험 {c['crit']} · 확인 안 됨 {c['unknown']}", 'pcsecurity')
     else:
         yield _item('posture', '기기', '사용자 PC 보안 상태', 'warn', 'PC 에이전트를 설치한 PC가 없음', 'pcsecurity')
+    yield from _server_pc()
+
+
+def _server_pc():
+    from collector import server_check
+    s = server_check.status()
+    if not s['supported']:
+        return
+    bad = [i['title'] for i in s['items'] if i['status'] == 'crit']
+    c = s['counts']
+    yield _item('serverpc', '기기', 'InfraSight 서버 PC', 'unknown' if not s['total'] else 'crit' if c['crit'] else 'warn' if c['warn'] else 'good',
+                '아직 점검한 적 없음' if not s['total'] else (f"위험: {', '.join(bad)}" + (f" · 주의 {c['warn']}개" if c['warn'] else '') if bad else
+                                                  f"주의 {c['warn']}개" if c['warn'] else f"{s['total']}개 항목 이상 없음"), None)
 
 
 def _network(now_ms):
-    from collector import agent_tls, netsec, quarantine_proposals
+    from collector import agent_tls, config_audit, netsec, quarantine_proposals
     t = agent_tls.summary()
     yield _item('agenttls', '네트워크', '에이전트 통신 암호화', 'good' if t['require'] else 'warn',
                 f"암호화 {len(t['secure'])} / {t['total']}대 · 암호화되지 않은 통신 " + ('거부함' if t['require'] else '허용 중'), 'security')
@@ -102,6 +115,10 @@ def _network(now_ms):
     if s['total']:
         yield _item('snmp', '네트워크', '장비 SNMP 암호화', 'crit' if s['crit'] else 'warn' if s['warn'] else 'good',
                     f"전체 {s['total']}대 · 안전 {s['good']} · 평문 등 주의 {s['warn']} · 위험 {s['crit']}", 'netsec')
+    a = config_audit.overview(now_ms)['counts']
+    if a['total']:
+        yield _item('devcfg', '네트워크', '네트워크 장비 설정', 'crit' if a['crit'] else 'warn' if a['warn'] else 'unknown' if a['unknown'] else 'good',
+                    f"전체 {a['total']}대 · 양호 {a['good']} · 주의 {a['warn']} · 위험 {a['crit']} · 확인 안 됨 {a['unknown']}", 'netsec')
     q, n = quarantine_proposals.get_settings(), quarantine_proposals.open_count()
     yield _item('isolate', '네트워크', '위험 PC 격리', 'warn' if not q['enabled'] or n else 'good',
                 '제안 꺼짐' if not q['enabled'] else f'승인을 기다리는 제안 {n}건' if n else '해결되지 않는 위험 PC를 찾으면 격리를 제안', 'netsec')
