@@ -103,7 +103,7 @@ def _server_pc():
 
 
 def _network(now_ms):
-    from collector import agent_tls, config_audit, netsec, quarantine_proposals
+    from collector import agent_tls, config_audit, netsec, quarantine_proposals, threat_ip
     t = agent_tls.summary()
     yield _item('agenttls', '네트워크', '에이전트 통신 암호화', 'good' if t['require'] else 'warn',
                 f"암호화 {len(t['secure'])} / {t['total']}대 · 암호화되지 않은 통신 " + ('거부함' if t['require'] else '허용 중'), 'security')
@@ -119,6 +119,11 @@ def _network(now_ms):
     if a['total']:
         yield _item('devcfg', '네트워크', '네트워크 장비 설정', 'crit' if a['crit'] else 'warn' if a['warn'] else 'unknown' if a['unknown'] else 'good',
                     f"전체 {a['total']}대 · 양호 {a['good']} · 주의 {a['warn']} · 위험 {a['crit']} · 확인 안 됨 {a['unknown']}", 'netsec')
+    t = threat_ip.status(now_ms)
+    yield _item('threat', '네트워크', '악성 IP 통신 확인', 'crit' if t['recentCrit'] else 'warn' if t['recent'] or not t['total'] or t['stale'] or not t['exporters'] else 'good',
+                f"최근 하루 동안 악성으로 알려진 IP와의 통신 {t['recent']}건" if t['recent'] else '꺼짐 -- 비교할 목록이 없음' if not t['total']
+                else '목록을 일주일 넘게 새로 받지 못함' if t['stale'] else 'Flow를 보내는 장비가 없어 이 서버 PC의 통신만 확인 중' if not t['exporters']
+                else f"목록 {t['total']:,}개와 비교 중 · 찾은 것 없음", 'netsec')
     q, n = quarantine_proposals.get_settings(), quarantine_proposals.open_count()
     yield _item('isolate', '네트워크', '위험 PC 격리', 'warn' if not q['enabled'] or n else 'good',
                 '제안 꺼짐' if not q['enabled'] else f'승인을 기다리는 제안 {n}건' if n else '해결되지 않는 위험 PC를 찾으면 격리를 제안', 'netsec')

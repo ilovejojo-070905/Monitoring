@@ -61,6 +61,7 @@ from collector import siem
 from collector import vuln_check
 from collector import config_audit
 from collector import server_check
+from collector import threat_ip
 from collector import zt_status
 from collector import pc_groups
 from collector import pc_correlate
@@ -4723,6 +4724,59 @@ def api_netsec_snmp():
 @require_role('VIEWER')
 def api_netsec_config_audit():
     return jsonify(config_audit.overview())
+
+
+@app.get('/api/netsec/threats')
+@require_role('VIEWER')
+def api_threats():
+    return jsonify(threat_ip.status(admin=session.get('role') == 'ADMIN'))
+
+
+@app.put('/api/netsec/threats/settings')
+@require_role('ADMIN')
+@require_step_up
+def api_threats_settings():
+    body = request.get_json(force=True) or {}
+    before = threat_ip.status()
+    after = {'public': bool(body.get('public')), 'alert': bool(body.get('alert'))}
+    threat_ip.set_settings(**after)
+    audit('THREAT_IP_SETTINGS', details=_diff_str(before, after, ('public', 'alert')) or '변경 없음')
+    return jsonify(threat_ip.status(admin=True))
+
+
+@app.post('/api/netsec/threats/update')
+@require_role('ADMIN')
+def api_threats_update():
+    if not threat_ip.status()['public']:
+        return jsonify({'error': '공개 목록 사용을 먼저 켜주세요'}), 400
+    if threat_ip.start():
+        audit('THREAT_IP_UPDATE')
+    return jsonify(threat_ip.status(admin=True))
+
+
+@app.put('/api/netsec/threats/manual')
+@require_role('ADMIN')
+@require_step_up
+def api_threats_manual():
+    try:
+        n = threat_ip.save_manual((request.get_json(force=True) or {}).get('text'))
+    except threat_ip.ThreatError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('THREAT_IP_MANUAL', details=f'{n}개')
+    return jsonify(threat_ip.status(admin=True))
+
+
+@app.put('/api/netsec/threats/ignore/<ip>')
+@require_role('ADMIN')
+@require_step_up
+def api_threats_ignore(ip):
+    reason = str((request.get_json(force=True) or {}).get('reason') or '').strip()
+    try:
+        ip = threat_ip.set_ignored(ip, _current_username(), reason or None)
+    except threat_ip.ThreatError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('THREAT_IP_IGNORE' if reason else 'THREAT_IP_UNIGNORE', target=ip, details=reason[:200] or None)
+    return jsonify(threat_ip.status(admin=True))
 
 
 @app.delete('/api/pc-agents/<pc_id>')

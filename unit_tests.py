@@ -6624,6 +6624,125 @@ def test_server_check():
         undo()
 
 
+def test_threat_ip():
+    from collector import flow_listener, threat_ip as ti, zt_status
+    undo = _ac_env()
+    saved = (ti._download, ti.start, ti.check_server, ti._RETRY_AT, dict(flow_listener._device_ip_cache))
+    now = int(time.time() * 1000)
+    H = {'headers': {'X-CSRF-Token': 'unittest-csrf'}}
+    try:
+        ti.start = lambda: True
+        ti.check_server = lambda n: None
+        ti._PENDING.clear()
+        for u, r in (('ti_a', 'ADMIN'), ('ti_v', 'VIEWER')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, v = _zt_client('ti_a', 'ADMIN', '10.3.0.1'), _zt_client('ti_v', 'VIEWER', '10.3.0.1')
+        drop = '\n'.join(['{"cidr":"45.0.%d.0/24","sblid":"SBL1"}' % i for i in range(250)] + ['{"cidr":"10.0.0.0/8"}', '{"cidr":"0.0.0.0/0"}', '{"type":"metadata"}', 'broken'])
+        ipsum = '\n'.join('46.1.1.%d' % i for i in range(1, 251)) + '\n45.0.1.7\n192.168.0.1\n'
+        check('TI1 목록 해석: 사설 IP, 전체 대역, 깨진 줄은 버린다', len(ti.parse_public('drop', drop)) == 250 and len(ti.parse_public('ipsum', ipsum)) == 251)
+
+        ti._download = lambda s: {'drop': drop, 'ipsum': ipsum}[s]
+        ti.reload()
+        ti.tick(now)
+        check('TI2 켜기 전에는 내려받지 않고 아무것도 비교하지 않는다', ti.status()['total'] == 0 and not ti._INDEX)
+        r = a.put('/api/netsec/threats/settings', json={'public': True, 'alert': True}, **H)
+        ti.update(now)
+        st = ti.status(now)
+        check('TI3 켜면 목록을 받는다', r.status_code == 200 and {x['key']: x['count'] for x in st['lists']} == {'manual': 0, 'drop': 250, 'ipsum': 251}, st['lists'])
+        ti._download = lambda s: '<html>blocked</html>'
+        ti.update(now + 2 * 3600000)
+        st = ti.status(now)
+        check('TI4 이상한 내용이 오면 예전 목록을 계속 쓰고 이유를 보여준다', st['total'] == 501 and all(x['error'] for x in st['lists'] if x['key'] != 'manual'), st['lists'])
+        calls = []
+        ti._download = lambda s: calls.append(s) or drop
+        ti.update(now + 60000)
+        check('TI5 받은 지 1시간이 안 됐으면 다시 받지 않는다', calls == [], calls)
+
+        bad = [a.put('/api/netsec/threats/manual', json={'text': t}, **H) for t in ('192.168.1.5', '1.2.3.4\nabc', '0.0.0.0/0', '2001:db8::1')]
+        check('TI6 직접 입력: 사설 IP·잘못된 줄은 몇 번째 줄인지 알려주고 저장하지 않는다', all(r.status_code == 400 for r in bad) and '2번째 줄' in bad[1].get_json()['error'] and ti.status()['total'] == 501,
+              [r.get_json() for r in bad])
+        r = a.put('/api/netsec/threats/manual', json={'text': '# KISA\n47.5.5.0/24  # 메모\n46.1.1.1\n'}, **H).get_json()
+        check('TI7 직접 입력한 목록이 공개 목록보다 먼저다', r['manual'].startswith('# KISA') and ti._match('47.5.5.200') == 'manual' and ti._match('46.1.1.1') == 'manual' and ti._match('46.1.1.2') == 'ipsum'
+              and ti._match('45.0.1.7') == 'drop' and ti._match('8.8.8.8') is None and ti._match('fe80::1') is None)
+
+        conn = storage.get_db()
+        conn.execute("INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES ('sw1','net','SW-1','snmp','10.3.0.9',NULL,'{}',0)")
+        conn.commit()
+        conn.close()
+        storage.enroll_pc_agent('ti-mid', 'SALES-PC', 'aa:bb:cc:00:00:02', 'Windows 11', 'ti-token')
+        conn = storage.get_db()
+        conn.execute("UPDATE pc_agents SET ip='10.3.0.50'")
+        conn.commit()
+        conn.close()
+        flow_listener._refresh_device_cache()
+
+        def flow(src, dst, n=100):
+            flow_listener._record_flow({'exporter_ip': '10.3.0.9', 'src_ip': src, 'dst_ip': dst, 'bytes': n, 'packets': 1, 'protocol': 'TCP', 'ts': 5}, 'sflow')
+        flow('10.3.0.50', '45.0.3.3')
+        flow('45.0.3.3', '10.3.0.50', 900)
+        flow('46.1.1.9', '10.3.0.60')
+        flow('10.3.0.50', '8.8.8.8')
+        ti.flush(now)
+        st = v.get('/api/netsec/threats').get_json()
+        h = {x['remote']: x for x in st['hits']}
+        check('TI8 Flow에서 찾고, PC 이름과 본 장비를 붙인다', set(h) == {'45.0.3.3', '46.1.1.9'} and h['45.0.3.3']['name'] == 'SALES-PC' and h['45.0.3.3']['detail'] == 'SW-1'
+              and h['45.0.3.3']['bytes'] == 1000 and h['45.0.3.3']['status'] == 'crit', h)
+        inc = [i for i in storage.load_open_incidents() if i['event_type'] == ti.EVENT_TYPE]
+        check('TI9 우리 쪽에서 보낸 것만 알리고, 들어오기만 한 것은 기록만 한다', h['46.1.1.9']['status'] == 'in' and st['recent'] == 1 and len(inc) == 1 and 'SALES-PC' in inc[0]['message'] and inc[0]['severity'] == 'crit', inc)
+        check('TI10 조회 권한에는 직접 입력한 목록 원문을 주지 않고, 바꾸는 것은 관리자만', 'manual' not in st and [v.put('/api/netsec/threats/' + p, json={}, **H).status_code for p in ('settings', 'manual', 'ignore/45.0.3.3')] == [403] * 3
+              and v.post('/api/netsec/threats/update', json={}, **H).status_code == 403)
+
+        conn = storage.get_db()
+        conn.execute("UPDATE incidents SET status='resolved' WHERE event_type=?", (ti.EVENT_TYPE,))
+        conn.commit()
+        conn.close()
+        flow('10.3.0.50', '45.0.3.3')
+        ti.flush(now + 60000)
+        check('TI11 사람이 닫은 알림을 1분마다 다시 열지 않는다', not storage.has_open_incident('threat:10.3.0.50', ti.EVENT_TYPE))
+        flow('10.3.0.60', '46.1.1.9')
+        ti.flush(now + 120000)
+        check('TI12 들어오기만 하던 상대에게 처음 보내면 그때 알린다', storage.has_open_incident('threat:10.3.0.60', ti.EVENT_TYPE))
+        a.put('/api/netsec/threats/ignore/46.1.1.9', json={'reason': '확인함'}, **H)
+        flow('10.3.0.60', '46.1.1.9')
+        ti.flush(now + 180000)
+        st = {x['remote']: x for x in ti.status(now)['hits']}
+        check('TI13 예외로 표시하면 알림이 닫히고 다시 알리지 않는다', not storage.has_open_incident('threat:10.3.0.60', ti.EVENT_TYPE) and st['46.1.1.9']['status'] == 'ignored', st)
+        for i in range(8):
+            flow(f'10.3.1.{i}', '45.0.9.9')
+        ti.flush(now + 240000)
+        opened = [i['device_id'] for i in storage.load_open_incidents() if i['event_type'] == ti.EVENT_TYPE]
+        check('TI14 여러 대가 한꺼번에 걸리면 한 건으로 묶는다', opened == ['threat:many'], opened)
+        ti._close_quiet(now + 3 * 86400000)
+        check('TI15 하루 넘게 보이지 않으면 알림이 닫힌다', not storage.has_open_incident('threat:many', ti.EVENT_TYPE))
+        z = {i['key']: i for i in zt_status.overview()['items']}['threat']
+        check('TI16 제로 트러스트 현황: 하루 안에 통신이 있으면 위험', z['status'] == 'crit' and z['view'] == 'netsec', z)
+
+        class C:
+            def __init__(s, status, l, r=None, pid=0):
+                s.status, s.laddr, s.raddr, s.pid = status, type('A', (), {'ip': l[0], 'port': l[1]}), r and type('A', (), {'ip': r[0], 'port': r[1]}), pid
+        import psutil
+        real, ti.check_server = psutil.net_connections, saved[2]
+        try:
+            psutil.net_connections = lambda k: [C('LISTEN', ('0.0.0.0', 443)), C('ESTABLISHED', ('10.3.0.2', 50000), ('45.0.20.1', 443), os.getpid()), C('ESTABLISHED', ('10.3.0.2', 443), ('45.0.21.1', 55555)),
+                                                C('ESTABLISHED', ('10.3.0.2', 50001), ('8.8.8.8', 443)), C('TIME_WAIT', ('10.3.0.2', 50002), ('45.0.22.1', 443))]
+            ti.check_server(now + 300000)
+        finally:
+            psutil.net_connections = real
+        ti.flush(now + 300000)
+        st = {x['remote']: x for x in ti.status(now)['hits']}
+        check('TI17 이 서버의 연결: 프로그램 이름과 방향을 구분한다', st['45.0.20.1']['status'] == 'crit' and 'python' in st['45.0.20.1']['detail'].lower() and st['45.0.21.1']['status'] == 'in' and '45.0.22.1' not in st, st)
+        a.put('/api/netsec/threats/settings', json={'public': False, 'alert': True}, **H)
+        check('TI18 끄면 공개 목록을 지우고 직접 입력한 목록만 쓴다', ti.status()['total'] == 2 and ti._match('45.0.3.3') is None and ti._match('47.5.5.1') == 'manual')
+    finally:
+        ti._download, ti.start, ti.check_server, ti._RETRY_AT = saved[:4]
+        flow_listener._device_ip_cache.clear()
+        flow_listener._device_ip_cache.update(saved[4])
+        ti._PENDING.clear()
+        ti._INDEX, ti._IGNORED = None, frozenset()
+        ti._match.cache_clear()
+        undo()
+
+
 def test_zero_trust_status():
     from collector import zt_status
     undo = _ac_env()
@@ -7258,6 +7377,7 @@ def main():
         test_zero_trust_status,
         test_config_audit,
         test_server_check,
+        test_threat_ip,
         test_reset_admin_2fa_tool,
         test_password_policy_and_session_max,
     ):

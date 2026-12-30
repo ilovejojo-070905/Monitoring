@@ -276,6 +276,15 @@ def _run_vuln_tick():
         health.record_tick_error('scheduler', f"vuln_check: {e}")
 
 
+def _run_threat_ip_tick():
+    from collector import threat_ip
+    try:
+        threat_ip.tick()
+        health.record_tick_success('scheduler')
+    except Exception as e:
+        health.record_tick_error('scheduler', f"threat_ip: {e}")
+
+
 def _run_server_check_tick():
     from collector import server_check
     try:
@@ -395,6 +404,7 @@ def start():
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_run_siem_tick, 'interval', seconds=10, id='siem', replace_existing=True, max_instances=1, coalesce=True)
     _scheduler.add_job(_run_vuln_tick, 'interval', minutes=60, id='vuln_check', replace_existing=True, max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_threat_ip_tick, 'interval', seconds=60, id='threat_ip', replace_existing=True, max_instances=1, coalesce=True)
     _scheduler.add_job(_run_server_check_tick, 'interval', minutes=10, id='server_check', replace_existing=True, max_instances=1, coalesce=True)
     _scheduler.add_job(_run_backup_vault_tick, 'interval', minutes=30, id='backup_vault', replace_existing=True,
                        max_instances=1, coalesce=True)

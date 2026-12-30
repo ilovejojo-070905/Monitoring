@@ -745,6 +745,14 @@ def init_db():
     # 기기 목록과 허용 여부. status: new(미등록, 확인 필요) / approved(허용) / quarantined(격리 중).
     # 위치(device_id/if_index...)는 그 MAC을 학습한 포트 중 MAC 수가 가장 적은(=PC가 직접
     # 꽂힌 쪽일 가능성이 큰) 포트로 갱신한다.
+    # 악성 IP 대조(collector/threat_ip.py, 2026-12-30): 목록은 한 줄에 하나씩 이어 붙여 저장하고, 찾은 통신은
+    # (내부 IP, 악성 IP)마다 한 행만 둔다. last_sent = 우리 쪽에서 보낸 마지막 시각(들어오기만 했으면 NULL).
+    conn.execute('''CREATE TABLE IF NOT EXISTS threat_lists(
+        source TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, count INTEGER NOT NULL, nets TEXT NOT NULL, note TEXT)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS threat_hits(
+        local_ip TEXT NOT NULL, remote_ip TEXT NOT NULL, source TEXT NOT NULL, via TEXT, detail TEXT, bytes INTEGER NOT NULL DEFAULT 0,
+        first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, last_sent INTEGER, PRIMARY KEY (local_ip, remote_ip))''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_threat_hits_seen ON threat_hits(last_seen)')
     conn.execute('''CREATE TABLE IF NOT EXISTS nac_devices(
         mac TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -3002,6 +3010,76 @@ def record_flow_parse_errors(rows):
     conn.close()
 
 
+def threat_list_save(source, nets, note, fetched_at):
+    conn = get_db()
+    try:
+        conn.execute('INSERT OR REPLACE INTO threat_lists(source,fetched_at,count,nets,note) VALUES (?,?,?,?,?)', (source, fetched_at, len(nets), '\n'.join(nets), note))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def threat_list_delete(source):
+    conn = get_db()
+    try:
+        conn.execute('DELETE FROM threat_lists WHERE source=?', (source,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def threat_lists():
+    """{목록: [네트워크, ...]}"""
+    conn = get_db()
+    try:
+        return {r['source']: r['nets'].split('\n') for r in conn.execute('SELECT source, nets FROM threat_lists') if r['nets']}
+    finally:
+        conn.close()
+
+
+def threat_list_heads():
+    conn = get_db()
+    try:
+        return [dict(r) for r in conn.execute('SELECT source, fetched_at, count FROM threat_lists')]
+    finally:
+        conn.close()
+
+
+def threat_list_text(source):
+    conn = get_db()
+    try:
+        r = conn.execute('SELECT note FROM threat_lists WHERE source=?', (source,)).fetchone()
+        return (r['note'] if r else None) or ''
+    finally:
+        conn.close()
+
+
+def threat_hits_save(rows):
+    """[(내부 IP, 악성 IP, 값)] 저장 -> {(내부 IP, 악성 IP): 저장하기 전의 마지막 보낸 시각}"""
+    before = {}
+    conn = get_db()
+    try:
+        for local, remote, v in rows:
+            r = conn.execute('SELECT last_sent FROM threat_hits WHERE local_ip=? AND remote_ip=?', (local, remote)).fetchone()
+            before[(local, remote)] = r['last_sent'] if r else None
+            conn.execute("""INSERT INTO threat_hits(local_ip,remote_ip,source,via,detail,bytes,first_seen,last_seen,last_sent) VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(local_ip,remote_ip) DO UPDATE SET source=excluded.source, via=excluded.via, detail=COALESCE(excluded.detail,detail),
+                bytes=bytes+excluded.bytes, last_seen=excluded.last_seen, last_sent=COALESCE(excluded.last_sent,last_sent)""",
+                         (local, remote, v['source'], v['via'], v['detail'], v['bytes'], v['first'], v['last'], v['last'] if v['sent'] else None))
+        conn.commit()
+    finally:
+        conn.close()
+    return before
+
+
+def threat_hits(since_ms):
+    conn = get_db()
+    try:
+        return [dict(r) for r in conn.execute('SELECT * FROM threat_hits WHERE last_seen>=? ORDER BY last_seen DESC LIMIT 5000', (since_ms,))]
+    finally:
+        conn.close()
+
+
 def run_flow_retention():
     """Purges flow_*_1m rows (and exporters not heard from in a while) past
     FLOW_RETENTION_MS. Called from the same daily cron as
@@ -3015,6 +3093,7 @@ def run_flow_retention():
         conn.execute('DELETE FROM flow_top_pairs_1m WHERE bucket_ts < ?', (cutoff,))
         conn.execute('DELETE FROM flow_exporters WHERE last_seen_at < ?', (cutoff,))
         conn.execute('DELETE FROM flow_parse_errors WHERE last_seen_at < ?', (cutoff,))
+        conn.execute('DELETE FROM threat_hits WHERE last_seen < ?', (now - 90 * 86400000,))
         conn.commit()
     finally:
         conn.close()

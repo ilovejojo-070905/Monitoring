@@ -19,7 +19,7 @@ from collections import defaultdict
 
 import storage
 from applog import app_logger
-from collector import netflow_parser, sflow_parser
+from collector import netflow_parser, sflow_parser, threat_ip
 
 # Per-bucket safety valve: a pathological burst (e.g. a port scan) could
 # otherwise create unbounded distinct (src,dst) pairs in memory before the
@@ -87,6 +87,8 @@ def _record_flow(flow, protocol_label):
         exp[0] = protocol_label
         exp[1] = flow['ts']
         exp[2] += 1
+    # 위의 MAX_PAIRS_PER_BUCKET 제한과 상관없이 모든 흐름을 대조한다(악성 통신은 양이 적은 경우가 많다)
+    threat_ip.observe(flow['src_ip'], flow['dst_ip'], b, int(time.time() * 1000), device_id)
 
 
 def _record_parse_error(exporter_ip, protocol_label, ts, message):

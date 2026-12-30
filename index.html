@@ -8102,7 +8102,7 @@ function renderPcSecPolicy(){
 }
 
 /* ================= 네트워크 보안 (제로 트러스트 C/D/E) ================= */
-let NETSEC = null, NETSEC_Q = [], NETSEC_SNMP = null, NETSEC_CFG = null, netSecLoadedAt = 0, netSecFilter = 'new', netSecSearch = '';
+let NETSEC = null, NETSEC_Q = [], NETSEC_SNMP = null, NETSEC_CFG = null, NETSEC_THREAT = null, netSecLoadedAt = 0, netSecFilter = 'new', netSecSearch = '';
 const netSecSnmpOpen = new Set(), netSecCfgOpen = new Set();
 const NAC_LABEL = {new:'미등록', approved:'허용', quarantined:'격리 중'};
 const NAC_PILL = {new:'warn', approved:'good', quarantined:'crit'};
@@ -8112,6 +8112,7 @@ function renderNetSecSkeleton(){
       <button type="button" class="subtab" role="tab" data-tab="main">요약 · 격리</button>
       <button type="button" class="subtab" role="tab" data-tab="devices">네트워크에 연결된 기기 <span class="tab-badge" id="netsec-tab-new" title="미등록 기기 수"></span></button>
       <button type="button" class="subtab" role="tab" data-tab="snmp">장비 SNMP 보안 <span class="tab-badge" id="netsec-tab-snmp" title="위험·주의 장비 수"></span></button>
+      <button type="button" class="subtab" role="tab" data-tab="threat">악성 IP 통신 <span class="tab-badge" id="netsec-tab-threat" title="최근 하루 동안 찾은 통신 수"></span></button>
       <button type="button" class="subtab" role="tab" data-tab="config">장비 설정 점검 <span class="tab-badge" id="netsec-tab-config" title="위험·주의 장비 수"></span></button>
     </div>
     <div class="card" data-netsec-tab="main">
@@ -8148,6 +8149,15 @@ function renderNetSecSkeleton(){
       <div class="card-head"><div><h3>장비 SNMP 보안</h3><span class="sub">평문 SNMP(v1/v2c)는 community와 수집 데이터가 암호화 없이 오갑니다. 장비에 SNMPv3 사용자를 만든 뒤, 장비 목록 → 편집에서 SNMP 버전을 v3로 바꾸세요. 행을 누르면 벤더별 설정 예시가 보입니다.</span></div></div>
       <div id="netsec-snmp"><div class="empty-note">불러오는 중…</div></div>
     </div>
+    <div class="card" data-netsec-tab="threat">
+      <div class="card-head"><div><h3>악성 IP 통신</h3><span class="sub">외부와 주고받은 통신의 상대 IP를 악성으로 알려진 목록과 비교합니다. 찾으면 알리기만 하고 막지는 않습니다(차단은 방화벽에서).</span></div></div>
+      <div id="threat-state" style="font-size:13px"></div>
+      <div id="threat-list"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card" id="threat-settings-card" data-netsec-tab="threat">
+      <div class="card-head"><div><h3>비교할 목록</h3><span class="sub">관리자만 변경할 수 있습니다.</span></div></div>
+      <div id="threat-settings"></div>
+    </div>
     <div class="card" data-netsec-tab="config">
       <div class="card-head"><div><h3>장비 설정 점검</h3><span class="sub">설정 자동 백업으로 받아 둔 장비 설정에서 Telnet, 쓰기 가능한 SNMP 같은 위험한 설정을 찾습니다. 장비에 접속하거나 설정을 바꾸지 않습니다. 행을 누르면 고치는 방법이 보입니다.</span></div></div>
       <div id="netsec-config"><div class="empty-note">불러오는 중…</div></div>
@@ -8168,25 +8178,26 @@ function clearNetSecSearch(always){
   const s = $('#netsec-search'); if(s) s.value = '';
   if((had || always) && NETSEC) renderNetSecList();
 }
-let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안) / config(장비 설정 점검)
+let netSecTab = 'main';   // main(요약·격리·탐지 설정) / devices(연결된 기기) / snmp(장비 SNMP 보안) / config(장비 설정 점검) / threat(악성 IP 통신)
 function showNetSecTab(){
   $$('#netsec-tabs .subtab').forEach(b=>{ const on = b.dataset.tab === netSecTab; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
   $$('#view-netsec [data-netsec-tab]').forEach(c=>{
     // 탐지 설정 카드는 관리자에게만 -- 역할을 모르는 로그인 전에는 숨긴 채로 둔다
-    c.style.display = c.dataset.netsecTab === netSecTab && (c.id !== 'netsec-settings-card' || CURRENT_ROLE === 'ADMIN') ? '' : 'none';
+    c.style.display = c.dataset.netsecTab === netSecTab && (!['netsec-settings-card','threat-settings-card'].includes(c.id) || CURRENT_ROLE === 'ADMIN') ? '' : 'none';
   });
   fitPageRows();
 }
 async function renderNetSec(force){
   if(!force && Date.now() - netSecLoadedAt < 30000 && qpSeenCount === QUARANTINE_PROPOSALS) return;
   netSecLoadedAt = Date.now(); qpSeenCount = QUARANTINE_PROPOSALS;
-  const [r1, r2, r3, r4, r5] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp'), apiFetch('/api/netsec/proposals'), apiFetch('/api/netsec/config-audit')]);
+  const [r1, r2, r3, r4, r5, r6] = await Promise.all([apiFetch('/api/netsec/devices'), apiFetch('/api/netsec/quarantine'), apiFetch('/api/netsec/snmp'), apiFetch('/api/netsec/proposals'), apiFetch('/api/netsec/config-audit'), apiFetch('/api/netsec/threats')]);
   if(r4.ok) renderQuarantineProposals(await r4.json());
   if(!r1.ok){ $('#netsec-list').innerHTML = '<div class="empty-note">불러오기 실패</div>'; netSecLoadedAt = 0; return; }
   NETSEC = await r1.json();
   NETSEC_Q = r2.ok ? ((await r2.json()).items||[]) : [];
   NETSEC_SNMP = r3.ok ? await r3.json() : null;
   NETSEC_CFG = r5.ok ? await r5.json() : null;
+  NETSEC_THREAT = r6.ok ? await r6.json() : null;
   const c = NETSEC.counts || {}, sc = (NETSEC_SNMP && NETSEC_SNMP.counts) || {};
   netSecNavCount = (c.new||0) + (c.quarantined||0); refreshNetSecNav();
   // PC 보안 현황 요약과 같은 크기 (한 줄짜리 작은 칸)
@@ -8202,7 +8213,7 @@ async function renderNetSec(force){
     : !NETSEC.started ? '<span style="color:var(--text-dim)">아직 스위치 MAC 표가 수집되지 않았습니다. 스위치 SNMP 응답이 들어오면 그때부터 학습 기간이 시작됩니다.</span>'
     : NETSEC.learning ? `<span class="pill neutral" style="font-size:13px">학습 중</span> ${escapeHtml(fmtWhen(NETSEC.learnUntil))}까지 보이는 기기는 기존 기기로 자동 허용합니다. 그 뒤로 새로 보이는 기기부터 "미등록"으로 알립니다.`
     : '<span class="pill good" style="font-size:13px">감시 중</span> 허용 목록에 없는 기기가 새로 보이면 알립니다.';
-  renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp(); renderNetSecConfig();
+  renderNetSecQuarantine(); renderNetSecList(); renderNetSecSnmp(); renderNetSecConfig(); renderThreats(); renderThreatSettings();
   const card = $('#netsec-settings-card');
   if(CURRENT_ROLE==='ADMIN' && (force || !card.dataset.rendered)){ renderNetSecSettings(); card.dataset.rendered = '1'; }
   showNetSecTab();
@@ -8423,6 +8434,64 @@ function renderNetSecConfig(){
     if(netSecCfgOpen.has(id)) netSecCfgOpen.delete(id); else netSecCfgOpen.add(id);
     renderNetSecConfig();
   }));
+}
+const THREAT_STATUS = {crit:['crit','위험'], warn:['warn','주의'], in:['neutral','들어온 시도'], ignored:['neutral','예외']};
+let threatPoll = null;
+function renderThreats(){
+  const el = $('#threat-list'), st = $('#threat-state'), d = NETSEC_THREAT;
+  if(!d){ el.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  const bd = $('#netsec-tab-threat'); bd.textContent = d.recent; bd.classList.toggle('show', d.recent > 0); bd.style.background = d.recentCrit ? 'var(--crit)' : '';
+  const box = (color, html)=> `<div style="padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-left:3px solid ${color};border-radius:8px;background:var(--surface-2);line-height:1.6">${html}</div>`;
+  st.innerHTML = !d.total ? box('var(--warn)', '<b>아직 비교할 목록이 없습니다.</b> ' + (CURRENT_ROLE==='ADMIN' ? '아래에서 공개 목록 사용을 켜거나, 받은 IP 목록을 직접 넣으세요.' : '관리자가 목록을 켜야 확인을 시작합니다.'))
+    : `<div style="margin-bottom:10px">목록 <b>${fmt0(d.total)}개</b>와 비교 중 · Flow를 보내는 장비 <b>${d.exporters}대</b> · 이 서버 PC의 외부 연결 ${d.server.at ? `<b>${d.server.connections}개</b> 확인 (${fmtWhen(d.server.at)})` : '확인 대기 중'}</div>`
+      + (d.exporters ? '' : box('var(--warn)', '<b>지금은 이 서버 PC의 통신만 확인하고 있습니다.</b> 사용자 PC까지 보려면 인터넷으로 나가는 길목의 스위치나 라우터에서 Flow(NetFlow/sFlow)를 이 서버로 보내야 합니다. 보내기 시작하면 자동으로 함께 비교합니다.'));
+  if(!d.hits.length){ el.innerHTML = d.total ? '<div class="empty-note">악성으로 알려진 IP와의 통신이 없습니다.</div>' : ''; $('#threat-list').dataset.n = 0; return; }
+  const admin = CURRENT_ROLE === 'ADMIN';
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>내부 기기</th><th>악성 IP</th><th>목록</th><th>프로그램 / 본 장비</th><th>전송량</th><th>처음</th><th>마지막</th>${admin?'<th></th>':''}</tr></thead><tbody>
+    ${pageSlice('threat', d.hits, '').map(h=>{ const s = THREAT_STATUS[h.status];
+      return `<tr><td><span class="pill ${s[0]}" ${h.status==='in'?'title="밖에서 접속을 시도했을 뿐, 이쪽에서 보낸 통신은 보이지 않았습니다"':h.ignored?`title="${escapeHtml(h.ignored.reason)} (${escapeHtml(h.ignored.by||'')})"`:''}><span class="dot"></span>${s[1]}</span></td>
+        <td>${h.name?`<b>${escapeHtml(h.name)}</b> `:''}<span class="mono">${escapeHtml(h.local)}</span></td><td class="mono">${escapeHtml(h.remote)}</td><td>${escapeHtml(h.list)}</td>
+        <td>${escapeHtml(h.detail||'-')}</td><td class="mono">${h.via==='flow' ? fmtBytes(h.bytes) : '-'}</td><td>${fmtWhen(h.firstSeen)}</td><td>${fmtWhen(h.lastSeen)}</td>
+        ${admin?`<td><button type="button" class="btn" data-threat-ign="${escapeHtml(h.remote)}" data-undo="${h.ignored?'1':''}">${h.ignored?'예외 취소':'예외'}</button></td>`:''}</tr>`; }).join('')}
+    </tbody></table></div><div class="list-pager" id="threat-pager"></div><div id="threat-ign-form"></div>`;
+  renderListPager('#threat-pager', 'threat', renderThreats);
+  fitPageRows();
+  el.querySelectorAll('[data-threat-ign]').forEach(b=> b.addEventListener('click', ()=>{
+    const ip = b.dataset.threatIgn, f = $('#threat-ign-form');
+    if(b.dataset.undo) return threatSend(`ignore/${ip}`, 'PUT', {reason:''}, f);
+    f.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:13px"><b class="mono">${escapeHtml(ip)}</b> 예외로 두는 이유 <input type="text" id="threat-ign-why" maxlength="200" placeholder="예: 거래처 서버로 확인함" style="flex:1;min-width:180px;max-width:360px"><button type="button" class="btn primary" id="threat-ign-ok">예외로 표시</button><span data-msg></span></div>`;
+    $('#threat-ign-why').focus();
+    $('#threat-ign-ok').addEventListener('click', ()=>{ const why = $('#threat-ign-why').value.trim(); if(!why){ $('#threat-ign-why').focus(); return; } threatSend(`ignore/${ip}`, 'PUT', {reason: why}, f); });
+  }));
+}
+async function threatSend(path, method, data, box){
+  const msg = box.querySelector('[data-msg]') || box.appendChild(document.createElement('div'));
+  msg.style.color = 'var(--text-dim)'; msg.textContent = '저장 중…';
+  try{ NETSEC_THREAT = await ztSend('/api/netsec/threats/' + path, method, data); renderThreats(); renderThreatSettings(); return true; }
+  catch(e){ msg.style.color = 'var(--crit)'; msg.textContent = e.message; return false; }
+}
+function renderThreatSettings(){
+  const el = $('#threat-settings'), d = NETSEC_THREAT;
+  if(CURRENT_ROLE !== 'ADMIN' || !d){ el.innerHTML = ''; return; }
+  el.innerHTML = `
+    <label style="display:flex;gap:8px;align-items:center;font-size:13px"><input type="checkbox" id="threat-public" ${d.public?'checked':''}> 공개 목록 사용 (하루에 한 번 인터넷에서 내려받습니다. 이 서버가 본 IP는 밖으로 보내지 않습니다)</label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:13px"><input type="checkbox" id="threat-alert" ${d.alert?'checked':''}> 찾으면 이벤트/장애 기록 + 알림 (기기마다 1건으로 묶음)</label>
+    <div style="display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap"><button type="button" class="btn primary" id="threat-save">저장</button>
+      ${d.public?`<button type="button" class="btn" id="threat-update" ${d.running?'disabled':''}>${d.running?'받는 중…':'지금 목록 받기'}</button>`:''}<span id="threat-msg" data-msg style="font-size:13px"></span></div>
+    ${d.lists.filter(l=>l.key!=='manual').map(l=>`<div style="padding:8px 0;border-top:1px solid var(--border);font-size:13px"><b>${escapeHtml(l.name)}</b> <span style="color:var(--text-dim)">${escapeHtml(l.desc)} · <a href="${l.home}" target="_blank" rel="noopener noreferrer" style="color:var(--info)">제공처</a></span>
+      <span style="margin-left:6px">${l.fetchedAt ? `${fmt0(l.count)}개 · ${fmtWhen(l.fetchedAt)}에 받음` : d.public ? '아직 받지 못함' : '사용 안 함'}</span>${l.error?`<div style="color:var(--crit)">${escapeHtml(l.error.why)} (${fmtWhen(l.error.at)})${l.count?' -- 예전에 받은 목록을 계속 씁니다':''}</div>`:''}</div>`).join('')}
+    <div style="padding-top:10px;border-top:1px solid var(--border);font-size:13px"><b>직접 입력한 목록</b> <span style="color:var(--text-dim)">KISA나 보안업체에서 받은 악성 IP를 한 줄에 하나씩 넣으세요. IP(203.0.113.5) 또는 대역(198.51.100.0/24), # 뒤는 메모입니다.</span>
+      <textarea id="threat-manual" rows="5" spellcheck="false" class="mono" style="width:100%;margin-top:6px;font-size:13px"></textarea>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px"><button type="button" class="btn primary" id="threat-manual-save">목록 저장</button><span data-msg></span></div></div>`;
+  $('#threat-manual').value = d.manual || '';
+  $('#threat-save').addEventListener('click', ()=> threatSend('settings', 'PUT', {public: $('#threat-public').checked, alert: $('#threat-alert').checked}, el));
+  $('#threat-manual-save').addEventListener('click', e=> threatSend('manual', 'PUT', {text: $('#threat-manual').value}, e.target.parentElement));
+  if($('#threat-update')) $('#threat-update').addEventListener('click', ()=> threatSend('update', 'POST', {}, el));
+  clearTimeout(threatPoll);
+  if(d.running) threatPoll = setTimeout(async ()=>{
+    const r = await apiFetch('/api/netsec/threats').catch(()=>null); if(!r || !r.ok) return;
+    const typed = $('#threat-manual').value; NETSEC_THREAT = await r.json(); renderThreats(); renderThreatSettings(); $('#threat-manual').value = typed;
+  }, 1500);
 }
 function renderNetSecSettings(){
   const el = $('#netsec-settings');
@@ -11702,7 +11771,7 @@ async function ztSend(path, method, data){
 async function renderZtOverview(){
   const body = $('#zt-body'), d = await ztGet('/api/security/zero-trust', body);
   if(!d) return;
-  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln', serverpc:'zt-server'}, tab = {devcfg:'config', snmp:'snmp', nac:'devices'},
+  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln', serverpc:'zt-server'}, tab = {threat:'threat', devcfg:'config', snmp:'snmp', nac:'devices'},
     sec = {admin2fa:'policy', op2fa:'policy', adminip:'policy', risklogin:'policy', sessionip:'policy', trusted:'policy', agenttls:'agenttls', audit:'audit-log'};
   body.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px"><b>${d.total}개 항목 중 ${c.good}개 적용됨</b>
@@ -11961,6 +12030,7 @@ const MENU_TABS = [
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="setup"]', t:'PC 에이전트 설치', k:'agent 배포 다운로드 설치 파일', r:2},
   {v:'netsec', sel:'#netsec-tabs [data-tab="devices"]', t:'네트워크에 연결된 기기', k:'미등록 허용 격리 mac 맥 nac'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="snmp"]', t:'장비 SNMP 보안', k:'community 커뮤니티 v3 점검'},
+  {v:'netsec', sel:'#netsec-tabs [data-tab="threat"]', t:'악성 IP 통신', k:'위협 해킹 악성코드 c2 봇넷 차단 목록 threat flow'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="config"]', t:'장비 설정 점검', k:'telnet 텔넷 ssh snmp ntp acl 스위치 config 보안'},
   {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-server"]', t:'서버 PC 점검', k:'방화벽 원격 데스크톱 rdp 토렌트 백업 폴더 권한 윈도우 windows', r:2},
   {v:'zerotrust', sel:'#zt-tabs [data-tab="zt-vuln"]', t:'소프트웨어 취약점 점검', k:'cve 보안 패치', r:2},
