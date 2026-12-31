@@ -4229,7 +4229,7 @@ def api_pc_agent_report():
         try:
             if watch_events:
                 pc_watch.ingest(dict(pc_row, hostname=body.get('hostname') or pc_row.get('hostname')), watch_events, request.remote_addr, skew or 0)
-            resp['watch'] = pc_watch.agent_config()
+            resp['watch'] = pc_watch.agent_config(pc_row['id'])
         except Exception as e:
             app_logger.warning('PC 위험 감시 처리 실패 (%s): %s', pc_row.get('id'), e)
             resp['ok'] = not watch_events
@@ -4279,8 +4279,19 @@ def api_pc_watch_ack():
 def api_pc_watch_settings():
     before = pc_watch.get_settings()
     after = pc_watch.set_settings(request.get_json(force=True) or {})
-    audit('PC_WATCH_SETTINGS', details=_diff_str(before, after, tuple(after)) or '변경 없음')
+    flat = lambda s: {**s, 'blockExempt': ', '.join(s['blockExempt'])}
+    audit('PC_WATCH_SETTINGS', details=_diff_str(flat(before), flat(after), tuple(after)) or '변경 없음')
     return jsonify(pc_watch.status())
+
+
+@app.post('/api/pc-watch/block-preview')
+@require_role('ADMIN')
+def api_pc_watch_block_preview():
+    """금지 프로그램 자동 종료를 켜거나 목록을 바꾸기 전에 어떤 프로그램이 종료되는지 보여준다(읽기만)."""
+    try:
+        return jsonify({'words': pc_watch.block_preview((request.get_json(force=True) or {}).get('words'))})
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
 
 @app.put('/api/pc-agents/rollout')

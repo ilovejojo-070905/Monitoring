@@ -2,7 +2,8 @@
 
 사용자 요청: "에이전트로 PC에 악성코드나 악성 프로그램, 랜섬웨어 ... 감시, 차단 기능 가능해" -> 1단계: 보기만.
 에이전트(1.10.0+)가 보낸 사실(agent.SecurityWatch)을 여기서 위험/주의/기록으로 나누고, 위험·주의는 이벤트/장애에
-한 건씩 남긴다(알림 채널로도 나감). 담당자가 "확인"을 누르면 닫힌다. 막는 것은 백신이 하고, 여기서는 아무것도 막지 않는다.
+한 건씩 남긴다(알림 채널로도 나감). 담당자가 "확인"을 누르면 닫힌다. 악성코드를 막는 것은 백신이 한다.
+3단계(에이전트 1.12.0+): 관리자가 켠 경우에만 금지 프로그램을 PC에서 자동으로 종료한다. 기본은 꺼짐, PC별 예외 가능.
 
 같은 일은 (PC, key)마다 한 줄로 모은다. 악성 IP 통신은 threat_ip로 넘겨 네트워크 보안 → 악성 IP 통신에 함께 보인다.
 """
@@ -15,9 +16,13 @@ import storage
 from collector import pc_security
 
 SETTING_KEY = 'pc_watch'
-DEFAULTS = {'canary': True, 'av': True, 'forbidden': True, 'autorun': True, 'threat': True}
+DEFAULTS = {'canary': True, 'av': True, 'forbidden': True, 'autorun': True, 'threat': True, 'block': False}
 MIN_AGENT = (1, 10, 0)
 MIN_AGENT_CANARY = (1, 11, 0)       # 2단계: 랜섬웨어 의심 감지(미끼 파일)
+MIN_AGENT_BLOCK = (1, 12, 0)        # 3단계: 금지 프로그램 자동 종료
+BLOCK_RESULT = {'closed': ('종료함', ''), 'killed': ('종료함', ''), 'denied': ('종료하지 못함', '관리자 권한이나 다른 사용자로 실행돼 끌 수 없습니다. 직접 확인하세요'),
+                'protected': ('종료하지 않음', 'Windows나 보안 프로그램, InfraSight라서 끄지 않았습니다. 금지 프로그램 단어를 확인하세요'),
+                'weak': ('종료하지 않음', '금지 프로그램 단어가 너무 짧아 끄지 않았습니다. 더 정확한 이름으로 바꾸세요')}
 EVENT_PREFIX = 'PC_WATCH:'
 KEEP_DAYS = 90
 KIND_LABEL = {'ransomware': '랜섬웨어 의심', 'decoy': '미끼 파일', 'decoygone': '미끼 파일', 'malware': '악성코드 탐지', 'avoff': '백신 꺼짐', 'av': '백신 상태', 'exclusion': '백신 제외 추가', 'ransom': '랜섬웨어 보호',
@@ -34,21 +39,55 @@ def get_settings():
         saved = json.loads(storage.get_setting(SETTING_KEY) or '{}')
     except ValueError:
         saved = {}
-    return {k: bool(saved.get(k, d)) for k, d in DEFAULTS.items()}
+    s = {k: bool(saved.get(k, d)) for k, d in DEFAULTS.items()}
+    s['blockExempt'] = [str(x) for x in saved.get('blockExempt') or []]
+    return s
 
 
 def set_settings(body):
-    s = {k: bool((body or {}).get(k)) for k in DEFAULTS}
+    body = body or {}
+    s = {k: bool(body.get(k)) for k in DEFAULTS}
+    s['block'] = body.get('block') is True and s['forbidden']      # 실행 감시를 끄면 자동 종료도 꺼진다
+    exempt = body['blockExempt'] if isinstance(body.get('blockExempt'), list) else get_settings()['blockExempt']
+    known = {p['id'] for p in storage.list_pc_agents()}
+    s['blockExempt'] = sorted({x for x in exempt if isinstance(x, str) and x in known})
     storage.set_setting(SETTING_KEY, json.dumps(s))
     return s
 
 
-def agent_config():
+def agent_config(pc_id=None):
     """보고 응답에 실어 보내는 감시 설정."""
     from collector import threat_ip
     s = get_settings()
     return {'canary': s['canary'], 'av': s['av'], 'autorun': s['autorun'], 'forbidden': pc_security.get_policy()['forbiddenPrograms'] if s['forbidden'] else [],
-            'threatRev': threat_ip.agent_list()['rev'] if s['threat'] else None}
+            'block': s['block'] and s['forbidden'] and pc_id not in s['blockExempt'], 'threatRev': threat_ip.agent_list()['rev'] if s['threat'] else None}
+
+
+def block_word_ok(word):
+    """agent.block_word_ok와 같은 기준: 짧은 단어는 엉뚱한 프로그램까지 맞으므로 종료에는 쓰지 않는다."""
+    return len(word) >= (3 if word.isascii() else 2)
+
+
+def block_preview(words=None):
+    """자동 종료를 켜면 어떤 프로그램이 대상인지 미리 보기. 마지막 보안 점검의 설치 프로그램과 실행 기록에서 찾는다.
+    words가 None이면 지금 저장된 금지 프로그램 목록."""
+    words = pc_security.get_policy()['forbiddenPrograms'] if words is None else pc_security.normalize_policy({'forbiddenPrograms': words})['forbiddenPrograms']
+    seen = {}               # 프로그램 이름 -> {pc_id}
+    for r in storage.list_pc_security():
+        try:
+            programs = json.loads(r['posture'] or '{}').get('programs') or []
+        except ValueError:
+            continue
+        for n in programs if isinstance(programs, list) else []:
+            seen.setdefault(_s(n, 120), set()).add(r['pc_id'])
+    for r in storage.pc_watch_list(0):
+        if r['kind'] == 'forbidden':
+            seen.setdefault(r['key'].split(':', 1)[-1][:120], set()).add(r['pc_id'])
+    out = []
+    for w in words:
+        hit = {n: ids for n, ids in seen.items() if w.lower() in n.lower()}
+        out.append({'word': w, 'usable': block_word_ok(w), 'programs': sorted(hit, key=lambda n: -len(hit[n]))[:8], 'total': len(hit), 'pcs': len(set().union(*hit.values()))})
+    return out
 
 
 def _s(v, n=300):
@@ -96,7 +135,8 @@ def judge(ev, other_av=False):
     if kind == 'ransom':
         return 'warn', '랜섬웨어 보호가 폴더 변경을 막음', ' → '.join(x for x in (_s(d.get('process')), _s(d.get('path'))) if x)
     if kind == 'forbidden':
-        return 'warn', f"금지 프로그램 실행: {_s(d.get('process'), 80)}", ' · '.join(x for x in (_s(d.get('product'), 80), _s(d.get('path')), _s(d.get('user'), 60)) if x)
+        what, why = BLOCK_RESULT.get(_s(d.get('result')), ('실행', ''))
+        return 'warn', f"금지 프로그램 {what}: {_s(d.get('process'), 80)}", ' · '.join(x for x in (why, _s(d.get('product'), 80), _s(d.get('path')), _s(d.get('user'), 60)) if x)
     if kind == 'autorun':
         file, cmd = _s(d.get('file'), 400), _s(d.get('command'), 400)
         base = file.replace('/', '\\').rsplit('\\', 1)[-1].lower()
@@ -235,4 +275,6 @@ def status(now_ms=None):
     return {'items': items, 'open': len(todo), 'openCrit': sum(1 for i in todo if i['level'] == 'crit'), 'settings': get_settings(),
             'pcs': len(pcs), 'supported': sum(1 for p in pcs.values() if supported(p.get('agentVersion'))),
             'canaryPcs': sum(1 for p in pcs.values() if supported(p.get('agentVersion'), MIN_AGENT_CANARY)), 'minAgentCanary': '.'.join(map(str, MIN_AGENT_CANARY)),
+            'blockPcs': sum(1 for p in pcs.values() if supported(p.get('agentVersion'), MIN_AGENT_BLOCK)), 'minAgentBlock': '.'.join(map(str, MIN_AGENT_BLOCK)),
+            'pcList': sorted(({'id': p['id'], 'hostname': p.get('hostname'), 'user': p.get('user')} for p in pcs.values()), key=lambda p: str(p['hostname']).lower()),
             'proposals': _proposals_on(), 'minAgent': '.'.join(map(str, MIN_AGENT)), 'forbiddenWords': len(pc_security.get_policy()['forbiddenPrograms'])}

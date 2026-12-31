@@ -7782,7 +7782,7 @@ function renderPcSecSkeleton(){
       <div id="pcsec-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
     </div>
     <div class="card" data-pcsec-tab="watch">
-      <div class="card-head"><div><h3>위험 감시</h3><span class="sub">랜섬웨어 의심은 10~20초, 백신이 찾은 악성코드·백신 끔·금지 프로그램 실행은 1~2분, 새로 등록된 자동 실행은 최대 30분 안에 알려줍니다. 알리기만 하고 막지는 않습니다 -- 막는 것은 PC의 백신이 합니다.</span></div></div>
+      <div class="card-head"><div><h3>위험 감시</h3><span class="sub">랜섬웨어 의심은 10~20초, 백신이 찾은 악성코드·백신 끔·금지 프로그램 실행은 1~2분, 새로 등록된 자동 실행은 최대 30분 안에 알려줍니다. 악성코드를 막는 것은 PC의 백신이 합니다. 금지 프로그램은 아래에서 켜면 자동으로 종료합니다.</span></div></div>
       <div id="pcw-state" style="font-size:13px"></div>
       <div id="pcw-list"><div class="empty-note">불러오는 중…</div></div>
     </div>
@@ -7854,6 +7854,7 @@ function renderPcWatch(){
     + (d.supported < d.pcs ? note(`<b>${d.pcs - d.supported}대는 아직 감시하지 못합니다.</b> 에이전트 ${escapeHtml(d.minAgent)} 이상이 필요합니다. PC 찾기 → PC 에이전트 설치에서 업데이트 상태를 확인하세요.`) : '')
     + (d.settings.canary && d.supported > d.canaryPcs ? note(`<b>랜섬웨어 의심 감지는 ${d.canaryPcs}대에서만 하고 있습니다.</b> 에이전트 ${escapeHtml(d.minAgentCanary)} 이상이 필요합니다.`) : '')
     + (d.settings.canary && !d.proposals ? note('<b>격리 제안이 꺼져 있습니다.</b> 랜섬웨어가 의심되면 알림만 갑니다. 네트워크 보안 → 요약 · 격리에서 켜면 그 PC의 포트를 끄자는 제안도 바로 올라옵니다(끄는 것은 관리자가 승인할 때만).') : '')
+    + (d.settings.block && d.forbiddenWords ? note(`<b>금지 프로그램 자동 종료가 켜져 있습니다.</b> ${d.blockPcs}대에서 동작${d.settings.blockExempt.length ? ` · 예외 ${d.settings.blockExempt.length}대` : ''}${d.supported > d.blockPcs ? ` · 나머지는 에이전트 ${escapeHtml(d.minAgentBlock)} 이상이 필요해 알림만 갑니다` : ''}`) : '')
     + (d.settings.forbidden && !d.forbiddenWords ? note('<b>금지 프로그램 목록이 비어 있어 실행 감시를 하지 않습니다.</b> 그룹 · 점검 기준 탭에서 이름(예: uTorrent)을 넣으면 시작합니다.') : '')
     + `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px"><div class="chip-row">${[['open','확인 필요'],['done','확인함'],['info','기록']].map(([k,t])=>`<button type="button" class="chip-btn ${pcwFilter===k?'active':''}" data-pcw-f="${k}">${t} ${list[k].length}</button>`).join('')}</div>
       ${canAck && pcwFilter==='open' && list.open.length > 1 ? `<button type="button" class="btn" id="pcw-all" style="margin-left:auto">모두 확인 (${list.open.length}건)</button>` : ''}<span id="pcw-msg"></span></div>`;
@@ -7873,6 +7874,12 @@ function renderPcWatch(){
   fitPageRows();
   el.querySelectorAll('[data-pcw-ack]').forEach(b=> b.addEventListener('click', ()=>{ b.disabled = true; ack({pcId: b.dataset.pc, key: b.dataset.pcwAck}); }));
 }
+/* 자동 종료를 켜거나 목록을 바꾸기 전에 어떤 프로그램이 꺼지는지 보여주고 묻는다. words가 null이면 저장된 목록 */
+async function confirmBlock(words){
+  const list = (await ztSend('/api/pc-watch/block-preview', 'POST', words ? {words} : {})).words;
+  const lines = list.map(w=> `• ${w.word}: ` + (!w.usable ? '너무 짧은 단어라 종료하지 않음' : w.total ? `${w.programs.join(', ')}${w.total > w.programs.length ? ` 외 ${w.total - w.programs.length}개` : ''} (PC ${w.pcs}대)` : '지금은 설치된 PC 없음'));
+  return showConfirm(`이름이나 제품 이름에 아래 단어가 든 프로그램은 실행되는 대로 종료됩니다.\n\n${lines.join('\n') || '금지 프로그램 목록이 비어 있어 아직 종료할 것이 없습니다.'}\n\n업무에 쓰는 프로그램이 섞여 있지 않은지 확인하세요.`, {title:'금지 프로그램 자동 종료', okText:'종료하기로 저장'});
+}
 function renderPcWatchSettings(){
   const el = $('#pcw-settings'), d = PCWATCH;
   if(CURRENT_ROLE !== 'ADMIN' || !d) return;
@@ -7881,13 +7888,22 @@ function renderPcWatchSettings(){
   el.innerHTML = row('canary', '랜섬웨어 의심', '문서·바탕 화면·사진·다운로드 폴더에 숨김 미끼 파일을 두고, 바뀌거나 문서 파일의 확장자가 한꺼번에 바뀌면 알림. 끄면 미끼 파일도 지웁니다. 파일 이름과 내용은 모으지 않습니다')
     + row('av', '백신 기록', 'Defender가 찾은 악성코드, 치료 실패, 검사 제외 추가, 백신 끔. 알약 같은 다른 백신은 켜짐·꺼짐만 볼 수 있습니다')
     + row('forbidden', '금지 프로그램 실행', '그룹 · 점검 기준 탭의 금지 프로그램 목록과 비교')
+    + `<div style="margin-left:22px">${row('block', '실행되면 자동으로 종료', '창을 닫으라고 한 뒤 10초가 지나도 켜져 있으면 끕니다. 저장하지 않은 내용은 사라질 수 있습니다. 사용자에게 안내 창이 뜨고, Windows·보안 프로그램·InfraSight는 끄지 않습니다')}
+      <details id="pcw-exempt" style="margin:6px 0 0 22px;font-size:13px"><summary style="cursor:pointer">종료하지 않을 PC <b id="pcw-exempt-n">${d.settings.blockExempt.length}대</b></summary>
+        ${d.pcList.length > 20 ? '<input type="search" id="pcw-exempt-q" placeholder="PC 이름·사용자 검색" style="margin-top:6px;width:220px">' : ''}
+        <div style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:6px;max-height:140px;overflow:auto">${d.pcList.map(p=>`<label style="display:flex;gap:5px;align-items:center"><input type="checkbox" data-pcw-exempt="${escapeHtml(p.id)}" ${d.settings.blockExempt.includes(p.id)?'checked':''}> ${escapeHtml(p.hostname||p.id)}${p.user?` <span style="color:var(--text-dim)">${escapeHtml(p.user)}</span>`:''}</label>`).join('') || '등록된 PC가 없습니다.'}</div></details></div>`
     + row('autorun', '새로 등록된 자동 실행', '시작 프로그램, 서비스, 예약 작업. 만든 곳이 확인된 프로그램은 기록만 남깁니다')
     + row('threat', '악성 IP 통신', '네트워크 보안 → 악성 IP 통신의 목록과 PC 안에서 비교. 결과도 그 화면에 나옵니다')
     + '<div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button type="button" class="btn primary" id="pcw-save">저장</button><span id="pcw-set-msg" style="font-size:13px"></span></div>';
+  const fb = el.querySelector('[data-pcw-set=forbidden]'), bl = el.querySelector('[data-pcw-set=block]');
+  const sync = ()=>{ bl.disabled = !fb.checked; if(!fb.checked) bl.checked = false; $('#pcw-exempt').style.display = bl.checked ? '' : 'none'; $('#pcw-exempt-n').textContent = el.querySelectorAll('[data-pcw-exempt]:checked').length + '대'; };
+  el.addEventListener('change', sync); sync();
+  if($('#pcw-exempt-q')) $('#pcw-exempt-q').addEventListener('input', e=>{ const q = e.target.value.trim().toLowerCase(); el.querySelectorAll('[data-pcw-exempt]').forEach(c=>{ c.parentElement.style.display = c.parentElement.textContent.toLowerCase().includes(q) ? 'flex' : 'none'; }); });
   $('#pcw-save').addEventListener('click', async ()=>{
-    const m = $('#pcw-set-msg'), body = {};
+    const m = $('#pcw-set-msg'), body = {blockExempt: [...el.querySelectorAll('[data-pcw-exempt]:checked')].map(c=>c.dataset.pcwExempt)};
     el.querySelectorAll('[data-pcw-set]').forEach(c=>{ body[c.dataset.pcwSet] = c.checked; });
-    try{ PCWATCH = await ztSend('/api/pc-watch/settings', 'PUT', body); renderPcWatch(); m.style.color = 'var(--good)'; m.textContent = '저장했습니다 (PC에는 1분 안에 적용)'; }
+    try{ if(body.block && !PCWATCH.settings.block && !await confirmBlock(null)) return;
+      PCWATCH = await ztSend('/api/pc-watch/settings', 'PUT', body); renderPcWatch(); m.style.color = 'var(--good)'; m.textContent = '저장했습니다 (PC에는 1분 안에 적용)'; }
     catch(e){ m.style.color = 'var(--crit)'; m.textContent = e.message; }
   });
 }
@@ -8175,6 +8191,7 @@ function renderPcSecPolicy(){
     <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:13px"><input type="checkbox" id="pcsec-alert" ${p.alertOnCrit!==false?'checked':''} ${ro}> 위험 판정이 새로 생기면 이벤트/장애 기록 + 알림</label>
     <div class="field" style="margin-top:10px"><label>금지 프로그램 (한 줄에 하나, 프로그램 이름에 이 단어가 들어 있으면 "위험")</label>
       <textarea id="pcsec-forbid" rows="4" placeholder="예)&#10;uTorrent&#10;TeamViewer" style="width:100%;box-sizing:border-box" ${ro}>${escapeHtml((p.forbiddenPrograms||[]).join('\n'))}</textarea></div>
+    ${PCWATCH && PCWATCH.settings.block ? '<div style="font-size:13px;color:var(--crit);margin-top:4px">금지 프로그램 자동 종료가 켜져 있습니다. 여기에 넣은 프로그램은 PC에서 실행되는 대로 종료됩니다.</div>' : ''}
     <div style="font-size:13px;color:var(--text-dim);margin-top:4px">판정 기준: 백신 꺼짐 · 방화벽 전부 꺼짐 · 금지 프로그램 = 위험 / 백신·Windows 업데이트 오래됨 · 방화벽 일부 꺼짐 · 지원 종료 OS · (필수일 때) 암호화 안 됨 = 주의. 점수는 100에서 위험 1건당 30, 주의 1건당 10을 뺀 값입니다.</div>
     ${ro?'':`<div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button type="button" class="btn primary" id="pcsec-save">저장</button><span id="pcsec-msg" style="font-size:13px"></span></div>`}`;
   const btn = $('#pcsec-save');
@@ -8184,6 +8201,9 @@ function renderPcSecPolicy(){
     const body = {sigMaxDays: $('#pcsec-sig').value, updateMaxDays: $('#pcsec-upd').value, requireBitlocker: $('#pcsec-bl').checked,
                   alertOnCrit: $('#pcsec-alert').checked, forbiddenPrograms: $('#pcsec-forbid').value};
     try{
+      const words = body.forbiddenPrograms.split(/[\n,]/).map(w=>w.trim()).filter(Boolean), had = (p.forbiddenPrograms||[]).map(w=>w.toLowerCase());
+      const added = words.filter(w=>!had.includes(w.toLowerCase()));
+      if(PCWATCH && PCWATCH.settings.block && added.length && !await confirmBlock(added)){ msg.textContent = '저장하지 않았습니다'; return; }
       const rr = await apiFetch('/api/pc-security/policy', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
       const j = await rr.json();
       if(!rr.ok){ msg.style.color = 'var(--crit)'; msg.textContent = j.error || '저장 실패'; return; }
@@ -12120,7 +12140,7 @@ const MENU_KEYWORDS = {
 const MENU_TABS = [
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="list"]', t:'설치된 PC 목록', k:'에이전트 버전 agent 온라인 오프라인'},
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="setup"]', t:'PC 에이전트 설치', k:'agent 배포 다운로드 설치 파일', r:2},
-  {v:'pcsecurity', sel:'#pcsec-tabs [data-tab="watch"]', t:'위험 감시 (PC)', k:'악성코드 바이러스 랜섬웨어 백신 토렌트 금지 프로그램 실행 자동 실행 시작 프로그램 malware'},
+  {v:'pcsecurity', sel:'#pcsec-tabs [data-tab="watch"]', t:'위험 감시 (PC)', k:'악성코드 바이러스 랜섬웨어 백신 토렌트 금지 프로그램 실행 차단 자동 종료 자동 실행 시작 프로그램 malware'},
   {v:'pcsecurity', sel:'#pcsec-tabs [data-tab="policy"]', t:'그룹 · 점검 기준 (PC)', k:'금지 프로그램 목록 부서 위치 기준 설정'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="devices"]', t:'네트워크에 연결된 기기', k:'미등록 허용 격리 mac 맥 nac'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="snmp"]', t:'장비 SNMP 보안', k:'community 커뮤니티 v3 점검'},

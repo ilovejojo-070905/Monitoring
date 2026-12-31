@@ -6868,7 +6868,7 @@ def test_pc_watch():
               and hits['45.0.1.9']['status'] == 'crit' and hits['46.1.1.1']['status'] == 'in' and ti.status(now)['agents'] == 1, hits)
         rc = [c.put('/api/pc-watch/settings', json={'av': True, 'forbidden': False, 'autorun': False, 'threat': False}, **H).status_code for c in (o, a)]
         r2 = report([ev('forbidden', 'forbidden:q', process='q.exe')])
-        check('PW20 끈 감시는 PC에도 알려주고, 와도 저장하지 않는다', rc == [403, 200] and r2['watch'] == {'canary': False, 'av': True, 'autorun': False, 'forbidden': [], 'threatRev': None}
+        check('PW20 끈 감시는 PC에도 알려주고, 와도 저장하지 않는다', rc == [403, 200] and r2['watch'] == {'canary': False, 'av': True, 'autorun': False, 'forbidden': [], 'block': False, 'threatRev': None}
               and 'forbidden:q' not in [i['key'] for i in v.get('/api/pc-watch').get_json()['items']], r2)
         z = {i['key']: i for i in zt_status.overview()['items']}
         check('PW21 제로 트러스트 현황 항목', z['pcwatch']['status'] == 'good' and z['pcwatch']['view'] == 'pcsecurity', z.get('pcwatch'))
@@ -7088,6 +7088,130 @@ def test_ransomware_alarm_and_proposal():
         netsec.server_macs, netsec.quarantine_plan, storage._dispatch_alert, pc_watch._propose_now, pc_agents._LATEST = saved
         pc_security.reset_alert_limiter()
         undo()
+
+
+def test_block_forbidden():
+    import subprocess
+    import sys
+    import agent
+    from collector import pc_agents, pc_security, pc_watch
+    d = tempfile.mkdtemp(prefix='infrasight_bl_')
+    saved = (agent.show_block_notice, pc_agents._LATEST)
+    notices, procs, undo = [], [], _ac_env()
+    H = {'headers': {'X-CSRF-Token': 'unittest-csrf'}}
+    try:
+        for w, want in (('utorrent', True), ('곰플', True), ('pc', False), ('곰', False)):
+            check(f'BL1 종료에 쓸 수 있는 단어인지 에이전트와 서버의 기준이 같다: {w}', agent.block_word_ok(w) is want and pc_watch.block_word_ok(w) is want)
+        win = os.environ.get('SystemRoot', r'C:\Windows')
+        check('BL2 Windows·Defender·InfraSight는 끄지 않는다', os.name != 'nt' or (agent.block_protected('notepad.exe', os.path.join(win, 'System32', 'notepad.exe')) and agent.block_protected('InfraSightAgent.exe', r'D:\x\InfraSightAgent.exe')
+              and agent.block_protected('python.exe', r'C:\InfraSight\python\python.exe') and agent.block_protected('MsMpEng.exe', r'C:\ProgramData\Microsoft\Windows Defender\Platform\1\MsMpEng.exe')
+              and not agent.block_protected('uTorrent.exe', r'C:\Users\u\AppData\Roaming\uTorrent\uTorrent.exe') and not agent.block_protected('x.exe', r'C:\Windows2\x.exe')))
+        if os.name == 'nt':
+            agent.show_block_notice = notices.append
+            exe = os.path.join(d, 'itblockdemo.exe')           # 이 시험만 쓰는 이름의 복사본. 다른 프로그램은 맞을 수 없다
+            shutil.copy(os.path.join(win, 'System32', 'PING.EXE'), exe)
+
+            def run():
+                p = subprocess.Popen([exe, '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                procs.append(p)
+                return p
+            w = agent.SecurityWatch('http://x', 't', path=os.path.join(d, 'w.json'))
+            words, T = ['itblockdemo'], 100000
+            p1 = run()
+            time.sleep(0.3)
+            w.check_forbidden(words, T)
+            check('BL3 자동 종료가 꺼져 있으면 알리기만 한다', [e['data'].get('result') for e in w.queue] == [None] and p1.poll() is None and not w.closing, w.queue)
+            w.check_forbidden(words, T + 5, True)
+            check('BL4 켜는 순간 이미 실행 중이던 것도 대상이고, 바로 끄지 않고 먼저 알린다', len(w.closing) == 1 and p1.poll() is None and (time.sleep(0.2), notices)[1] == ['itblockdemo.exe'], (w.closing, notices))
+            w.check_forbidden(words, T + 10, False)
+            w.check_forbidden(words, T + 30, False)
+            check('BL5 기다리는 동안 관리자가 끄면 종료하지 않는다', p1.poll() is None and not w.closing)
+            w.check_forbidden(words, T + 40, True)
+            w.check_forbidden(words, T + 45, True)
+            alive = p1.poll() is None
+            w.check_forbidden(words, T + 51, True)
+            check('BL6 10초가 지나면 종료하고 결과를 보낸다', alive and p1.poll() is not None and w.queue[-1]['data']['result'] == 'killed' and w.queue[-1]['key'] == 'forbidden:itblockdemo.exe', w.queue)
+            n = len(w.queue)
+            p2 = run()
+            time.sleep(0.3)
+            w.check_forbidden(words, T + 60, True)
+            w.check_forbidden(words, T + 71, True)
+            check('BL7 다시 실행해도 또 종료하고, 같은 알림은 한 시간에 한 번만', p2.poll() is not None and len(w.queue) == n)
+            p3 = run()
+            time.sleep(0.3)
+            w.check_forbidden(['zzz-none'], T + 80, True)
+            w.check_forbidden(['zzz-none'] + words, T + 85, True)
+            w.check_forbidden(['zzz-none'] + words, T + 96, True)
+            check('BL8 목록에 새로 넣은 프로그램은 이미 실행 중이어도 종료한다', p3.poll() is not None)
+
+            class Denied:
+                pid = 999999
+                def is_running(self): return True
+                def terminate(self): raise agent.psutil.AccessDenied(1)
+            data = lambda word, path: {'process': 'x.exe', 'product': '', 'path': path, 'user': None, 'word': word}
+            w.queue.clear()
+            w._block(Denied(), (1, 1), data('xx', r'D:\x.exe'), T)
+            w._block(Denied(), (2, 1), data('xxx', ''), T)
+            w._block(Denied(), (3, 1), data('xxx', os.path.join(win, 'x.exe')), T)
+            r1 = [e['data']['result'] for e in w.queue]
+            w._block(Denied(), (4, 1), dict(data('xxx', r'D:\x.exe'), process='y.exe'), T)
+            w._finish_closing(T + 11)
+            check('BL9 짧은 단어·Windows 프로그램은 끄지 않고, 권한이 없어 못 끈 것은 알린다', r1 == ['weak', 'denied', 'protected'] and w.queue[-1]['data']['result'] == 'denied' and not w.closing, w.queue)
+            w.configure({'forbidden': words, 'block': 'yes'})
+            w.step_block(T + 200)
+            check('BL10 서버가 분명하게 켜 준 경우(true)에만 종료한다', not w.blocking)
+
+        # ---- 서버
+        storage.set_setting('pc_agent_auto_update', '0')
+        pc_agents._LATEST = {}
+        for u, r in (('bl_a', 'ADMIN'), ('bl_o', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, o = _zt_client('bl_a', 'ADMIN', '10.7.0.1'), _zt_client('bl_o', 'OPERATOR', '10.7.0.1')
+        nostep = _zt_client('bl_a', 'ADMIN', '10.7.0.1', stepped_up=False)
+        ids = {}
+        for i, h in enumerate(('BL-1', 'BL-2')):
+            storage.enroll_pc_agent(f'bl-{i}', h, f'aa:bb:cc:00:07:0{i}', 'Windows 11', f'bl-token-{i}')
+            ids[h] = storage.find_pc_by_token(f'bl-token-{i}')['id']
+        pc_security.set_policy(dict(pc_security.get_policy(), forbiddenPrograms=['uTorrent', 'pc']))
+        cl, seq = server.app.test_client(), [0]
+
+        def report(i, events=(), **k):
+            seq[0] += 1
+            now = int(time.time() * 1000)
+            return cl.post('/api/pc-agent/report', json={'token': f'bl-token-{i}', 'ts': now + seq[0], 'agentVersion': '1.12.0', 'hostname': f'BL-{i + 1}', 'net': {'ip': f'10.7.0.{i + 5}'},
+                                                       'watchEvents': [dict(e, ts=now) for e in events], **k}).get_json()['watch']
+        on = {'av': True, 'forbidden': True, 'autorun': True, 'threat': True, 'canary': True, 'block': True}
+        put = lambda c, b: c.put('/api/pc-watch/settings', json=b, **H)
+        check('BL11 처음에는 꺼져 있다', report(0)['block'] is False and a.get('/api/pc-watch').get_json()['settings']['block'] is False)
+        rc = [put(o, on).status_code, bool(put(nostep, on).get_json().get('stepUp')), report(0)['block']]
+        check('BL12 관리자가 본인 확인을 해야만 켤 수 있다', rc == [403, True, False], rc)
+        report(0, posture={'av': [{'name': 'Defender', 'enabled': True, 'upToDate': True}], 'programs': ['uTorrent 3.6', 'uTorrent Web', 'Google Chrome', 'PC Manager']})
+        pv = lambda c, **b: c.post('/api/pc-watch/block-preview', json=b, **H)
+        r = {x['word']: x for x in pv(a).get_json()['words']}
+        r2 = pv(a, words=['chrome', 'nothing-here']).get_json()['words']
+        check('BL13 켜기 전에 종료될 프로그램을 보여준다', sorted(r['uTorrent']['programs']) == ['uTorrent 3.6', 'uTorrent Web'] and r['uTorrent']['pcs'] == 1 and r['pc']['usable'] is False
+              and [(x['total'], x['pcs']) for x in r2] == [(1, 1), (0, 0)] and pv(o).status_code == 403 and pc_security.get_policy()['forbiddenPrograms'] == ['uTorrent', 'pc'], (r, r2))
+        report(1)
+        s = put(a, {**on, 'blockExempt': [ids['BL-2'], 'pc-unknown', 5]}).get_json()
+        check('BL14 켜면 예외 PC만 빼고 적용되고, 예외 PC도 알림은 계속된다', s['settings']['block'] and s['settings']['blockExempt'] == [ids['BL-2']] and s['blockPcs'] == 2 and report(0)['block'] is True
+              and (lambda c: (c['block'], c['forbidden']))(report(1)) == (False, ['uTorrent', 'pc']), s['settings'])
+        ev = lambda name, res: {'kind': 'forbidden', 'key': 'forbidden:' + name, 'data': {'process': name, 'result': res, 'path': 'D:\\' + name}}
+        report(0, [ev('a.exe', 'killed'), ev('b.exe', 'denied'), ev('c.exe', 'protected'), ev('d.exe', 'weak'), ev('e.exe', 'bogus')])
+        t = {i['key'][-5:]: (i['title'], i['detail']) for i in a.get('/api/pc-watch').get_json()['items'] if i['kind'] == 'forbidden'}
+        check('BL15 종료한 것과 못 한 것을 이유와 함께 보여준다', '종료함' in t['a.exe'][0] and '종료하지 못함' in t['b.exe'][0] and '관리자 권한' in t['b.exe'][1] and '종료하지 않음' in t['c.exe'][0] and '짧아' in t['d.exe'][1] and '실행' in t['e.exe'][0], t)
+        put(a, {**on, 'forbidden': False})
+        c1 = report(0)
+        put(a, on)
+        check('BL16 실행 감시를 끄면 자동 종료도 꺼지고, 예외 목록은 남는다', c1['block'] is False and c1['forbidden'] == [] and pc_watch.get_settings()['blockExempt'] == [ids['BL-2']])
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait(5)
+        agent.show_block_notice, pc_agents._LATEST = saved
+        pc_security.reset_alert_limiter()
+        undo()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_zero_trust_status():
@@ -7728,6 +7852,7 @@ def main():
         test_pc_watch,
         test_pc_agent_rollout,
         test_ransom_guard,
+        test_block_forbidden,
         test_ransomware_alarm_and_proposal,
         test_reset_admin_2fa_tool,
         test_password_policy_and_session_max,

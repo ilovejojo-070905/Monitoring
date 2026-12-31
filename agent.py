@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.11.0'
+AGENT_VERSION = '1.12.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -2399,6 +2399,54 @@ class RansomGuard:
             time.sleep(CANARY_SEC)
 
 
+# ---------------------------------------------------------------- 금지 프로그램 자동 종료 (1.12.0, 2026-12-31, 3단계)
+# 관리자가 켠 경우에만(cfg['block']). 먼저 창을 닫으라고 하고 10초 뒤에도 켜져 있으면 끝낸다. 일반 사용자 권한이라 관리자 권한으로
+# 실행한 프로그램은 못 끄고 그 사실을 알린다. Windows·보안 프로그램·InfraSight는 이름이 맞아도 끄지 않는다.
+BLOCK_SEC = 5
+BLOCK_GRACE_SEC = 10
+BLOCK_NOTICE_SEC = 60
+
+
+def block_word_ok(word):
+    """짧은 단어("a", "pc")는 엉뚱한 프로그램까지 맞으므로 종료에는 쓰지 않는다. 서버(collector/pc_watch.py)와 같은 기준."""
+    return len(word) >= (3 if word.isascii() else 2)
+
+
+def block_protected(name, exe):
+    """끄면 안 되는 프로그램인지: Windows 폴더, Defender, InfraSight 자신."""
+    p = os.path.normcase(os.path.realpath(exe)) + os.sep
+    roots = [os.environ.get('SystemRoot') or r'C:\Windows', _agent_install_dir()]
+    for base in (os.environ.get('ProgramFiles'), os.environ.get('ProgramFiles(x86)'), os.path.join(os.environ.get('ProgramData') or r'C:\ProgramData', 'Microsoft')):
+        if base:
+            roots += [os.path.join(base, 'Windows Defender'), os.path.join(base, 'Windows Defender Advanced Threat Protection')]
+    return name.lower().startswith('infrasight') or os.sep + 'infrasight' + os.sep in p or any(p.startswith(os.path.normcase(os.path.realpath(r)) + os.sep) for r in roots)
+
+
+def close_windows(pid):
+    """그 프로그램의 보이는 창에 닫기를 보낸다 -> 보낸 창 수. 저장할지 묻는 창이 뜰 수 있다."""
+    import ctypes
+    from ctypes import wintypes
+    u, n = ctypes.WinDLL('user32'), [0]
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(h, _):
+        owner = wintypes.DWORD()
+        u.GetWindowThreadProcessId(wintypes.HWND(h), ctypes.byref(owner))
+        if owner.value == pid and u.IsWindowVisible(wintypes.HWND(h)) and u.PostMessageW(h, 0x10, 0, 0):   # WM_CLOSE
+            n[0] += 1
+        return True
+    u.EnumWindows(each, 0)
+    return n[0]
+
+
+def show_block_notice(name):
+    """사용자에게 왜 꺼지는지 알린다. 1분 뒤 저절로 닫힌다."""
+    import ctypes
+    ctypes.windll.user32.MessageBoxTimeoutW(None, f'{name}\n\n회사에서 사용을 금지한 프로그램이라 곧 종료됩니다.\n업무에 필요하면 전산 담당자에게 문의해 주세요.',
+                                            'InfraSight 보안 안내', 0x30 | 0x10000 | 0x40000, 0, 60000)
+
+
 class SecurityWatch:
     """백그라운드 스레드 하나로 돈다. 보낼 것은 서버가 받았다고 할 때까지 watch.json에 남겨 둔다(PC를 꺼도 잃지 않게)."""
 
@@ -2418,6 +2466,7 @@ class SecurityWatch:
         self.nets, self.nets_rev = {}, None
         self.av_last, self.av_seen = None, 0
         self.running, self.products, self.reported = set(), {}, {}
+        self.blocking, self.words, self.closing, self.noticed = False, [], {}, {}     # closing: {(pid, 시작 시각): (Process, 끝낼 시각, 보낼 내용)}
         self.next_log = self.next_auto = self.next_tasks = 0
         self.urgent = False                 # 랜섬웨어 의심: 1분을 기다리지 않고 바로 보고
         self.guard = RansomGuard(self)
@@ -2503,11 +2552,16 @@ class SecurityWatch:
                     self.on_av_change()                          # 어떤 백신이 꺼졌는지는 보안 점검이 알려준다
             self.save()
 
-    def check_forbidden(self, words, now):
-        words = [str(w).lower() for w in words or [] if w]
-        if not words:
+    def check_forbidden(self, words, now, block=False):
+        words = sorted((str(w).lower() for w in words or [] if w), key=lambda w: not block_word_ok(w))
+        if (block, words) != (self.blocking, self.words):      # 켜거나 목록이 바뀌면 이미 실행 중이던 것도 다시 본다. 끄면 기다리던 종료도 취소
+            self.blocking, self.words = block, words
             self.running.clear()
+            self.closing.clear()
+        if not words:
             return
+        if self.closing:
+            self._finish_closing(now)
         alive, found = set(), False
         for p in psutil.process_iter(['pid', 'name', 'create_time']):
             i = p.info
@@ -2527,17 +2581,61 @@ class SecurityWatch:
                     self.products[exe] = file_product_name(exe)
                 product = self.products[exe]
             word = next((w for w in words if w in i['name'].lower() or w in product.lower()), None)
-            if word and self._once('run:' + i['name'].lower(), now):
-                user = None
-                try:
-                    user = p.username()
-                except Exception:
-                    pass
-                self.add({'kind': 'forbidden', 'key': 'forbidden:' + i['name'].lower(), 'ts': int((i['create_time'] or now) * 1000),
-                          'data': {'process': i['name'], 'product': product[:200], 'path': exe, 'user': user, 'word': word}})
-                found = True
+            if not word or (not block and not self._once('run:' + i['name'].lower(), now)):
+                continue
+            user = None
+            try:
+                user = p.username()
+            except Exception:
+                pass
+            data = {'process': i['name'], 'product': product[:200], 'path': exe, 'user': user, 'word': word}
+            if block:
+                self._block(p, ident, data, now)
+                continue
+            self.add({'kind': 'forbidden', 'key': 'forbidden:' + i['name'].lower(), 'ts': int((i['create_time'] or now) * 1000), 'data': data})
+            found = True
         self.running = alive
         if found:
+            self.save()
+
+    def _block(self, p, ident, data, now):
+        name, exe = data['process'], data['path']
+        if not block_word_ok(data['word']):
+            return self._blocked(data, 'weak', now)
+        if not exe:                              # 다른 사용자나 시스템이 실행한 것
+            return self._blocked(data, 'denied', now)
+        if p.pid == os.getpid() or block_protected(name, exe):
+            return self._blocked(data, 'protected', now)
+        try:
+            close_windows(p.pid)
+        except Exception:
+            pass
+        self.closing[ident] = (p, now + BLOCK_GRACE_SEC, data)      # 창이 없는 것도 기다린다: 여러 개로 나뉜 프로그램의 일부일 수 있음
+        if now - self.noticed.get(name.lower(), 0) >= BLOCK_NOTICE_SEC:
+            self.noticed[name.lower()] = now
+            threading.Thread(target=show_block_notice, args=(name,), name='block-notice', daemon=True).start()
+
+    def _finish_closing(self, now):
+        for ident, (p, deadline, data) in list(self.closing.items()):
+            result = None
+            try:
+                if not p.is_running():
+                    result = 'closed'
+                elif now >= deadline:
+                    p.terminate()
+                    p.wait(3)
+                    result = 'killed'
+            except psutil.NoSuchProcess:
+                result = 'closed'
+            except (psutil.Error, OSError):      # 권한 없음, 또는 끝내라고 했는데 3초 안에 안 끝남
+                result = 'denied'
+            if result:
+                self.closing.pop(ident, None)
+                self._blocked(data, result, now)
+
+    def _blocked(self, data, result, now):
+        if self._once(f"block:{result}:{data['process'].lower()}", now):
+            self.add({'kind': 'forbidden', 'key': 'forbidden:' + data['process'].lower(), 'ts': int(now * 1000), 'data': dict(data, result=result)})
             self.save()
 
     def check_autoruns(self, now):
@@ -2620,17 +2718,29 @@ class SecurityWatch:
             if now >= self.next_log:
                 self.next_log = now + WATCH_LOG_SEC
                 guard(self.check_defender)
-        guard(self.check_forbidden, cfg.get('forbidden'), now)
+        guard(self.check_forbidden, cfg.get('forbidden'), now, cfg.get('block') is True)
         guard(self.check_threats, cfg.get('threatRev'), now)
         if cfg.get('autorun') and now >= self.next_auto:
             self.next_auto = now + 300
             guard(self.check_autoruns, now)
 
+    def step_block(self, now=None):
+        """자동 종료를 켰을 때만 20초를 기다리지 않고 5초마다 금지 프로그램을 본다."""
+        global _LAST_ERROR
+        cfg = self.cfg or {}
+        if cfg.get('block') is True or self.blocking:
+            try:
+                self.check_forbidden(cfg.get('forbidden'), now or time.time(), cfg.get('block') is True)
+            except Exception as e:
+                _LAST_ERROR = f'watch block: {e}'[:300]
+
     def start(self):
         def loop():
             while True:
                 self.step()
-                time.sleep(WATCH_SEC)
+                for _ in range(WATCH_SEC // BLOCK_SEC):
+                    time.sleep(BLOCK_SEC)
+                    self.step_block()
         if IS_WINDOWS:
             threading.Thread(target=loop, name='watch', daemon=True).start()
             threading.Thread(target=self.guard.loop, name='ransom-guard', daemon=True).start()
