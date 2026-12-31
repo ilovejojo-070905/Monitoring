@@ -2713,7 +2713,7 @@ async function loadOverviewPc(){
 }
 // PC 보안 현황을 지정한 상태/검색어로 걸러서 연다 (다른 거르기 조건은 푼다).
 function openPcSecurity(filter, query){
-  switchView('pcsecurity');   // 화면에 들어올 때 검색어를 비우므로 먼저 연 다음 조건을 넣는다
+  switchView('pcsecurity'); showPcSecTab('status');   // 화면에 들어올 때 검색어를 비우므로 먼저 연 다음 조건을 넣는다
   pcSecFilter = filter; pcSecQuery = (query||'').toLowerCase(); pcSecIssue = null; pcSecGroup = ''; pcSecPage = 0;
   const q = $('#pcsec-q'); if(q) q.value = query||'';
   const g = $('#pcsec-group'); if(g) g.value = '';
@@ -5168,12 +5168,22 @@ async function loadPcfVersions(){
     box.innerHTML = `<b>에이전트 자동 업데이트</b>
       <label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="pcf-autoupd" ${v.autoUpdate?'checked':''}> 서버에 새 에이전트가 올라오면 PC들이 스스로 업데이트 (1분에 20대씩, 관리자 권한 불필요)</label>
       <div>서버의 최신 에이전트: <b class="mono">${escapeHtml(v.latestVersion||'알 수 없음')}</b>${v.latestVersion ? (v.signed ? ' <span class="pill good" style="font-size:13px">서명됨</span>' : ' <span class="pill warn" style="font-size:13px" title="1.9.0 이상 PC는 서명 없는 파일로 업데이트하지 않습니다">서명 없음</span>') : ''} &nbsp; PC 버전: ${vers||'-'}</div>
+      <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="pcf-pilot-on" ${v.pilotFirst?'checked':''}> 새 버전은 시험 PC에 먼저 보내고, 확인한 뒤 나머지 PC에 적용</label>
+        ${v.held ? `<div style="margin-top:6px;padding:8px 12px;border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:8px;background:var(--surface-2)"><b>새 버전 ${escapeHtml(v.held)}은 지금 시험 PC에만 나갑니다.</b> ${v.pcs.some(p=>p.pilot) ? '시험 PC에서 문제가 없으면 모든 PC에 적용하세요.' : '아래에서 시험할 PC를 1대 고르세요.'}</div>` : ''}
+        ${v.pilotFirst && v.pcs.length ? `<div style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:6px;max-height:140px;overflow:auto">시험 PC: ${v.pcs.map(p=>`<label style="display:flex;gap:5px;align-items:center"><input type="checkbox" data-pcf-pilot="${escapeHtml(p.id)}" ${p.pilot?'checked':''}> ${escapeHtml(p.hostname||p.id)} <span class="mono" style="color:var(--text-dim)">${escapeHtml(p.version||'-')}</span></label>`).join('')}</div>` : ''}
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px"><button type="button" class="btn" id="pcf-pilot-save">저장</button>${v.held ? `<button type="button" class="btn primary" id="pcf-pilot-all">모든 PC에 ${escapeHtml(v.held)} 적용</button>` : ''}<span id="pcf-pilot-msg"></span></div></div>
       ${v.outdated ? `<div style="margin-top:4px;color:var(--warn)">업데이트 대상 ${v.outdated}대${v.needsManual?` (그중 ${v.needsManual}대는 ${escapeHtml(v.minAutoVersion)} 미만이라 자동 업데이트를 못 받습니다 -- 위 설치 파일로 한 번만 다시 설치하면 그 뒤로는 자동)`:''}</div>` : '<div style="margin-top:4px;color:var(--text-dim)">모든 PC가 최신입니다.</div>'}`;
     $('#pcf-autoupd').addEventListener('change', async e=>{
       const rr = await apiFetch('/api/pc-agents/auto-update', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: e.target.checked})});
       if(!rr.ok){ alert('변경에 실패했습니다.'); }
       loadPcfVersions();
     });
+    const roll = async body=>{ try{ await ztSend('/api/pc-agents/rollout', 'PUT', body); await loadPcfVersions(); const m = $('#pcf-pilot-msg'); m.style.color = 'var(--good)'; m.textContent = '저장했습니다'; }
+      catch(e){ const m = $('#pcf-pilot-msg'); m.style.color = 'var(--crit)'; m.textContent = e.message; } };
+    const picked = ()=> ({pilotFirst: $('#pcf-pilot-on').checked, ...(v.pilotFirst ? {pilots: $$('[data-pcf-pilot]').filter(c=>c.checked).map(c=>c.dataset.pcfPilot)} : {})});
+    $('#pcf-pilot-save').addEventListener('click', ()=> roll(picked()));
+    if($('#pcf-pilot-all')) $('#pcf-pilot-all').addEventListener('click', ()=>{ if(confirm(`모든 PC에 새 에이전트 ${v.held}을 적용할까요? 켜져 있는 PC부터 1분에 20대씩 업데이트됩니다.`)) roll({approve:true}); });
   }catch(e){ box.textContent = '에이전트 버전 정보를 불러오지 못했습니다.'; }
 }
 async function pcFinderSearch(q){
@@ -7761,12 +7771,26 @@ function pcSecVersionOk(v){
 }
 function renderPcSecSkeleton(){
   $('#view-pcsecurity').innerHTML = `
-    <div class="card">
+    <div class="subtabs" id="pcsec-tabs" role="tablist" aria-label="PC 보안 현황" style="margin-bottom:0">
+      <button type="button" class="subtab" role="tab" data-tab="status">PC별 보안 상태</button>
+      <button type="button" class="subtab" role="tab" data-tab="watch">위험 감시 <span class="tab-badge" id="pcsec-tab-watch" title="확인하지 않은 위험·주의 수"></span></button>
+      <button type="button" class="subtab" role="tab" data-tab="policy">그룹 · 점검 기준</button>
+    </div>
+    <div class="card" data-pcsec-tab="status">
       <div class="card-head"><div><h3>요약</h3><span class="sub">PC 에이전트(1.4.0 이상)가 6시간마다, 그리고 "지금 점검"을 누르면 보안 상태를 보내옵니다. 위험 판정이 새로 생기면 이벤트/장애에 기록되고 알림 채널로도 나갑니다.</span></div>
-        <button type="button" class="btn" id="pcsec-refresh-btn" style="margin-left:auto">새로고침</button></div>
+        <button type="button" class="btn" id="pcsec-refresh-btn" style="margin-left:auto;white-space:nowrap;flex-shrink:0">새로고침</button></div>
       <div id="pcsec-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
     </div>
-    <div class="card" id="pcsec-list-card">
+    <div class="card" data-pcsec-tab="watch">
+      <div class="card-head"><div><h3>위험 감시</h3><span class="sub">백신이 찾은 악성코드, 백신 끔, 금지 프로그램 실행, 새로 등록된 자동 실행을 1~2분 안에 알려줍니다(자동 실행은 최대 30분). 알리기만 하고 막지는 않습니다 -- 막는 것은 PC의 백신이 합니다.</span></div></div>
+      <div id="pcw-state" style="font-size:13px"></div>
+      <div id="pcw-list"><div class="empty-note">불러오는 중…</div></div>
+    </div>
+    <div class="card" id="pcw-settings-card" data-pcsec-tab="watch">
+      <div class="card-head"><div><h3>감시할 것</h3><span class="sub">관리자만 변경할 수 있습니다. 해당하는 것만 서버로 보냅니다 (실행한 프로그램 전체나 접속한 주소 전체는 모으지 않습니다).</span></div></div>
+      <div id="pcw-settings"></div>
+    </div>
+    <div class="card" id="pcsec-list-card" data-pcsec-tab="status">
       <div class="card-head"><div><h3>PC별 보안 상태</h3><span class="sub">행을 누르면 세부 항목이 보입니다. 위험 → 주의 → 미점검 → 양호 순서.</span></div></div>
       <div id="pcsec-issues" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
@@ -7785,22 +7809,84 @@ function renderPcSecSkeleton(){
       <div id="pcsec-list"><div class="empty-note">불러오는 중…</div></div>
       <div id="pcsec-pager" style="display:flex;gap:8px;justify-content:center;align-items:center;margin-top:10px;font-size:13px"></div>
     </div>
-    <div class="card">
+    <div class="card" data-pcsec-tab="policy">
       <div class="card-head"><div><h3>PC 그룹 (부서·위치)</h3><span class="sub">IP 대역이나 PC 이름 패턴으로 자동으로 묶입니다 (PC별 직접 지정이 우선). 그룹마다 알림 받을 이메일을 정하면 그 그룹 PC의 장애가 전체 알림과 함께 담당자에게도 갑니다.</span></div>
         <button type="button" class="btn primary" id="pcgrp-new" style="margin-left:auto;display:none">그룹 추가</button></div>
       <div id="pcgrp-tray" style="font-size:13px;margin-bottom:10px"></div>
       <div id="pcgrp-form"></div>
       <div id="pcgrp-list"><div class="empty-note">불러오는 중…</div></div>
     </div>
-    <div class="card">
+    <div class="card" data-pcsec-tab="policy">
       <div class="card-head"><div><h3>점검 기준</h3><span class="sub">기준을 바꾸면 저장된 점검 결과 전체가 새 기준으로 바로 다시 판정됩니다 (관리자만 변경 가능).</span></div></div>
       <div id="pcsec-policy"></div>
     </div>`;
+  $$('#pcsec-tabs .subtab').forEach(b=>b.addEventListener('click', ()=>{ showPcSecTab(b.dataset.tab); window.scrollTo(0, 0); }));
+  showPcSecTab(pcSecTab);
   $('#pcsec-refresh-btn').addEventListener('click', ()=>{ pcSecLoadedAt = 0; renderPcSec(); });
   $('#pcsec-chips').querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click', ()=>{ pcSecFilter = b.dataset.f; clearPcSecSearch(); renderPcSecList(); }));
   $('#pcsec-q').addEventListener('input', e=>{ pcSecQuery = e.target.value.trim().toLowerCase(); pcSecPage = 0; renderPcSecList(); });
   $('#pcsec-group').addEventListener('change', e=>{ pcSecGroup = e.target.value; pcSecPage = 0; renderPcSecList(); });
   const nb = $('#pcgrp-new'); if(nb) nb.addEventListener('click', ()=>pcGroupForm(null));
+}
+let pcSecTab = 'status', PCWATCH = null;   // status(PC별 보안 상태) / watch(위험 감시) / policy(그룹·점검 기준)
+function showPcSecTab(tab){
+  if(tab) pcSecTab = tab;
+  $$('#pcsec-tabs .subtab').forEach(b=>{ const on = b.dataset.tab === pcSecTab; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
+  $$('#view-pcsecurity [data-pcsec-tab]').forEach(c=>{ c.style.display = c.dataset.pcsecTab === pcSecTab && (c.id !== 'pcw-settings-card' || CURRENT_ROLE === 'ADMIN') ? '' : 'none'; });
+  fitPageRows();
+}
+const PCW_LEVEL = {crit:['crit','위험'], warn:['warn','주의'], info:['neutral','기록']};
+let pcwFilter = 'open';
+async function loadPcWatch(){
+  const r = await apiFetch('/api/pc-watch');
+  PCWATCH = r.ok ? await r.json() : null;
+  renderPcWatch();
+  const s = $('#pcw-settings'); if(!s.dataset.rendered) renderPcWatchSettings();
+}
+function renderPcWatch(){
+  const el = $('#pcw-list'), st = $('#pcw-state'), d = PCWATCH;
+  if(!d){ el.innerHTML = '<div class="empty-note">불러오기 실패</div>'; return; }
+  const bd = $('#pcsec-tab-watch'); bd.textContent = d.open; bd.classList.toggle('show', d.open > 0); bd.style.background = d.openCrit ? 'var(--crit)' : '';
+  const note = html=> `<div style="padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:8px;background:var(--surface-2);line-height:1.6">${html}</div>`;
+  const list = {open: d.items.filter(i=> i.level!=='info' && !i.ackAt), done: d.items.filter(i=> i.level!=='info' && i.ackAt), info: d.items.filter(i=> i.level==='info')};
+  const canAck = CURRENT_ROLE==='ADMIN' || CURRENT_ROLE==='OPERATOR';
+  st.innerHTML = `<div style="margin-bottom:10px">감시 중인 PC <b>${d.supported}대</b> / 전체 ${d.pcs}대</div>`
+    + (d.supported < d.pcs ? note(`<b>${d.pcs - d.supported}대는 아직 감시하지 못합니다.</b> 에이전트 ${escapeHtml(d.minAgent)} 이상이 필요합니다. PC 찾기 → PC 에이전트 설치에서 업데이트 상태를 확인하세요.`) : '')
+    + (d.settings.forbidden && !d.forbiddenWords ? note('<b>금지 프로그램 목록이 비어 있어 실행 감시를 하지 않습니다.</b> 그룹 · 점검 기준 탭에서 이름(예: uTorrent)을 넣으면 시작합니다.') : '')
+    + `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px"><div class="chip-row">${[['open','확인 필요'],['done','확인함'],['info','기록']].map(([k,t])=>`<button type="button" class="chip-btn ${pcwFilter===k?'active':''}" data-pcw-f="${k}">${t} ${list[k].length}</button>`).join('')}</div>
+      ${canAck && pcwFilter==='open' && list.open.length > 1 ? `<button type="button" class="btn" id="pcw-all" style="margin-left:auto">모두 확인 (${list.open.length}건)</button>` : ''}<span id="pcw-msg"></span></div>`;
+  st.querySelectorAll('[data-pcw-f]').forEach(b=> b.addEventListener('click', ()=>{ pcwFilter = b.dataset.pcwF; renderPcWatch(); }));
+  const ack = async body=>{ const m = $('#pcw-msg'); try{ PCWATCH = await ztSend('/api/pc-watch/ack', 'POST', body); renderPcWatch(); }catch(e){ m.style.color = 'var(--crit)'; m.textContent = e.message; } };
+  if($('#pcw-all')) $('#pcw-all').addEventListener('click', ()=>{ if(confirm(`${list.open.length}건을 모두 확인했다고 표시할까요?`)) ack({all:true}); });
+  const rows = list[pcwFilter];
+  if(!rows.length){ el.innerHTML = `<div class="empty-note">${pcwFilter==='open' ? (d.supported ? '확인할 위험이 없습니다.' : '감시 중인 PC가 아직 없습니다.') : '기록이 없습니다.'}</div>`; return; }
+  el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>PC 이름</th><th>사용자</th><th>종류</th><th style="width:44%">내용</th><th>횟수</th><th>마지막</th>${pcwFilter==='info'?'':'<th>확인</th>'}</tr></thead><tbody>
+    ${pageSlice('pcwatch-'+pcwFilter, rows, '').map(i=>`<tr><td><span class="pill ${PCW_LEVEL[i.level][0]}"><span class="dot"></span>${PCW_LEVEL[i.level][1]}</span></td>
+      <td><b>${escapeHtml(i.hostname||'-')}</b></td><td>${escapeHtml(i.user||'-')}</td><td>${escapeHtml(i.kindLabel)}</td>
+      <td class="one-line" title="${escapeHtml(i.title + (i.detail ? '\n' + i.detail : ''))}"><b>${escapeHtml(i.title)}</b>${i.detail?` <span style="color:var(--text-dim)">${escapeHtml(i.detail)}</span>`:''}</td>
+      <td class="mono">${i.count}</td><td title="처음 ${fmtWhen(i.firstAt)}">${fmtWhenShort(i.lastAt)}</td>
+      ${pcwFilter==='info'?'':`<td>${i.ackAt ? `<span title="${fmtWhen(i.ackAt)}">${escapeHtml(i.ackBy||'-')}</span>` : canAck ? `<button type="button" class="btn" data-pcw-ack="${escapeHtml(i.key)}" data-pc="${escapeHtml(i.pcId)}">확인</button>` : '-'}</td>`}</tr>`).join('')}
+    </tbody></table></div><div class="list-pager" id="pcw-pager"></div>`;
+  renderListPager('#pcw-pager', 'pcwatch-'+pcwFilter, renderPcWatch);
+  fitPageRows();
+  el.querySelectorAll('[data-pcw-ack]').forEach(b=> b.addEventListener('click', ()=>{ b.disabled = true; ack({pcId: b.dataset.pc, key: b.dataset.pcwAck}); }));
+}
+function renderPcWatchSettings(){
+  const el = $('#pcw-settings'), d = PCWATCH;
+  if(CURRENT_ROLE !== 'ADMIN' || !d) return;
+  el.dataset.rendered = '1';
+  const row = (k, t, s)=> `<label style="display:flex;gap:8px;align-items:flex-start;margin-top:6px;font-size:13px"><input type="checkbox" data-pcw-set="${k}" ${d.settings[k]?'checked':''}><span>${t} <span style="color:var(--text-dim)">${s}</span></span></label>`;
+  el.innerHTML = row('av', '백신 기록', 'Defender가 찾은 악성코드, 치료 실패, 검사 제외 추가, 백신 끔. 알약 같은 다른 백신은 켜짐·꺼짐만 볼 수 있습니다')
+    + row('forbidden', '금지 프로그램 실행', '그룹 · 점검 기준 탭의 금지 프로그램 목록과 비교')
+    + row('autorun', '새로 등록된 자동 실행', '시작 프로그램, 서비스, 예약 작업. 만든 곳이 확인된 프로그램은 기록만 남깁니다')
+    + row('threat', '악성 IP 통신', '네트워크 보안 → 악성 IP 통신의 목록과 PC 안에서 비교. 결과도 그 화면에 나옵니다')
+    + '<div style="display:flex;gap:8px;align-items:center;margin-top:10px"><button type="button" class="btn primary" id="pcw-save">저장</button><span id="pcw-set-msg" style="font-size:13px"></span></div>';
+  $('#pcw-save').addEventListener('click', async ()=>{
+    const m = $('#pcw-set-msg'), body = {};
+    el.querySelectorAll('[data-pcw-set]').forEach(c=>{ body[c.dataset.pcwSet] = c.checked; });
+    try{ PCWATCH = await ztSend('/api/pc-watch/settings', 'PUT', body); renderPcWatch(); m.style.color = 'var(--good)'; m.textContent = '저장했습니다 (PC에는 1분 안에 적용)'; }
+    catch(e){ m.style.color = 'var(--crit)'; m.textContent = e.message; }
+  });
 }
 /* 500대 규모: 문제 항목별 묶음(눌러서 거르기) + 상태 필터 + 검색 + 20대씩 페이지 + 걸러진 PC 일괄 점검 */
 let pcSecFilter = 'all', pcSecQuery = '', pcSecIssue = null, pcSecPage = 0, pcSecGroup = '';
@@ -7852,6 +7938,8 @@ async function renderPcSec(forcePolicy){
     kpi('주의', c.warn, 'var(--warn)') + kpi('위험', c.crit, 'var(--crit)') + kpi('미점검', c.unknown, 'var(--text-dim)');
   await loadPcGroups();
   renderPcSecList();
+  showPcSecTab();
+  await loadPcWatch();
   // 기준 입력칸은 처음 한 번(또는 저장 직후)만 그린다 -- 1분마다 다시 그리면 입력 중인 내용이 지워진다.
   const pol = $('#pcsec-policy');
   if(forcePolicy || !pol.dataset.rendered){ renderPcSecPolicy(); pol.dataset.rendered = '1'; }
@@ -7911,6 +7999,7 @@ function renderPcSecList(){
           <div><span style="color:var(--text-dim)">방화벽</span> ${escapeHtml(f.firewall||'-')}</div>
           <div><span style="color:var(--text-dim)">마지막 Windows 업데이트</span> ${escapeHtml(f.lastUpdate||'-')}</div>
           <div><span style="color:var(--text-dim)">BitLocker</span> ${escapeHtml(f.bitlocker||'-')}</div>
+          ${f.protect?`<div><span style="color:var(--text-dim)">추가 보호</span> ${escapeHtml(f.protect)}</div>`:''}
           <div><span style="color:var(--text-dim)">설치 프로그램</span> ${f.programCount!=null?f.programCount+'개':'-'}</div>
         </div>
         ${(p.findings||[]).length ? (p.findings||[]).map(x=>`<div style="font-size:13px;margin:3px 0"><span class="pill ${x.level==='info'?'neutral':x.level}" style="font-size:13px;padding:1px 7px">${x.level==='crit'?'위험':x.level==='warn'?'주의':'참고'}</span> <b>${escapeHtml(x.title)}</b>${x.detail?` <span style="color:var(--text-dim)">— ${escapeHtml(x.detail)}</span>`:''}</div>`).join('') : '<div style="font-size:13px;color:var(--text-dim)">발견된 문제가 없습니다.</div>'}
@@ -8443,8 +8532,8 @@ function renderThreats(){
   const bd = $('#netsec-tab-threat'); bd.textContent = d.recent; bd.classList.toggle('show', d.recent > 0); bd.style.background = d.recentCrit ? 'var(--crit)' : '';
   const box = (color, html)=> `<div style="padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-left:3px solid ${color};border-radius:8px;background:var(--surface-2);line-height:1.6">${html}</div>`;
   st.innerHTML = !d.total ? box('var(--warn)', '<b>아직 비교할 목록이 없습니다.</b> ' + (CURRENT_ROLE==='ADMIN' ? '아래에서 공개 목록 사용을 켜거나, 받은 IP 목록을 직접 넣으세요.' : '관리자가 목록을 켜야 확인을 시작합니다.'))
-    : `<div style="margin-bottom:10px">목록 <b>${fmt0(d.total)}개</b>와 비교 중 · Flow를 보내는 장비 <b>${d.exporters}대</b> · 이 서버 PC의 외부 연결 ${d.server.at ? `<b>${d.server.connections}개</b> 확인 (${fmtWhen(d.server.at)})` : '확인 대기 중'}</div>`
-      + (d.exporters ? '' : box('var(--warn)', '<b>지금은 이 서버 PC의 통신만 확인하고 있습니다.</b> 사용자 PC까지 보려면 인터넷으로 나가는 길목의 스위치나 라우터에서 Flow(NetFlow/sFlow)를 이 서버로 보내야 합니다. 보내기 시작하면 자동으로 함께 비교합니다.'));
+    : `<div style="margin-bottom:10px">목록 <b>${fmt0(d.total)}개</b>와 비교 중 · Flow를 보내는 장비 <b>${d.exporters}대</b> · PC 안에서 비교 중인 PC <b>${d.agents}대</b> · 이 서버 PC의 외부 연결 ${d.server.at ? `<b>${d.server.connections}개</b> 확인 (${fmtWhen(d.server.at)})` : '확인 대기 중'}</div>`
+      + (d.exporters || d.agents ? '' : box('var(--warn)', '<b>지금은 이 서버 PC의 통신만 확인하고 있습니다.</b> 사용자 PC까지 보려면 PC 에이전트를 1.10.0 이상으로 올리거나, 인터넷으로 나가는 길목의 스위치나 라우터에서 Flow(NetFlow/sFlow)를 이 서버로 보내세요. 그때부터 자동으로 함께 비교합니다.'));
   if(!d.hits.length){ el.innerHTML = d.total ? '<div class="empty-note">악성으로 알려진 IP와의 통신이 없습니다.</div>' : ''; $('#threat-list').dataset.n = 0; return; }
   const admin = CURRENT_ROLE === 'ADMIN';
   el.innerHTML = `<div class="table-wrap fit20"><table class="data dev-list"><thead><tr><th>상태</th><th>내부 기기</th><th>악성 IP</th><th>목록</th><th>프로그램 / 본 장비</th><th>전송량</th><th>처음</th><th>마지막</th>${admin?'<th></th>':''}</tr></thead><tbody>
@@ -11771,7 +11860,7 @@ async function ztSend(path, method, data){
 async function renderZtOverview(){
   const body = $('#zt-body'), d = await ztGet('/api/security/zero-trust', body);
   if(!d) return;
-  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln', serverpc:'zt-server'}, tab = {threat:'threat', devcfg:'config', snmp:'snmp', nac:'devices'},
+  const c = d.counts, go = {siem:'zt-siem', vuln:'zt-vuln', serverpc:'zt-server'}, tab = {pcwatch:'watch', threat:'threat', devcfg:'config', snmp:'snmp', nac:'devices'},
     sec = {admin2fa:'policy', op2fa:'policy', adminip:'policy', risklogin:'policy', sessionip:'policy', trusted:'policy', agenttls:'agenttls', audit:'audit-log'};
   body.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px"><b>${d.total}개 항목 중 ${c.good}개 적용됨</b>
@@ -11785,7 +11874,7 @@ async function renderZtOverview(){
   $$('#zt-body [data-zt-go]').forEach(b=> b.addEventListener('click', ()=>{
     if(b.dataset.ztCard){ if(ztTabs) ztTabs.show(b.dataset.ztCard); } else switchView(b.dataset.ztGo);
     if(b.dataset.ztSec) openSecCard(b.dataset.ztSec, true);
-    if(b.dataset.ztTab){ const t = $(`#netsec-tabs [data-tab="${b.dataset.ztTab}"]`); if(t) t.click(); }
+    if(b.dataset.ztTab){ const t = $(`#${b.dataset.ztGo==='pcsecurity'?'pcsec':'netsec'}-tabs [data-tab="${b.dataset.ztTab}"]`); if(t) t.click(); }
   }));
 }
 async function renderServerCheck(given){
@@ -12028,6 +12117,8 @@ const MENU_KEYWORDS = {
 const MENU_TABS = [
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="list"]', t:'설치된 PC 목록', k:'에이전트 버전 agent 온라인 오프라인'},
   {v:'pcfinder', sel:'#pcf-tabs [data-tab="setup"]', t:'PC 에이전트 설치', k:'agent 배포 다운로드 설치 파일', r:2},
+  {v:'pcsecurity', sel:'#pcsec-tabs [data-tab="watch"]', t:'위험 감시 (PC)', k:'악성코드 바이러스 랜섬웨어 백신 토렌트 금지 프로그램 실행 자동 실행 시작 프로그램 malware'},
+  {v:'pcsecurity', sel:'#pcsec-tabs [data-tab="policy"]', t:'그룹 · 점검 기준 (PC)', k:'금지 프로그램 목록 부서 위치 기준 설정'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="devices"]', t:'네트워크에 연결된 기기', k:'미등록 허용 격리 mac 맥 nac'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="snmp"]', t:'장비 SNMP 보안', k:'community 커뮤니티 v3 점검'},
   {v:'netsec', sel:'#netsec-tabs [data-tab="threat"]', t:'악성 IP 통신', k:'위협 해킹 악성코드 c2 봇넷 차단 목록 threat flow'},

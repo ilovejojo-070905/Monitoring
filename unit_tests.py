@@ -6743,6 +6743,185 @@ def test_threat_ip():
         undo()
 
 
+def test_pc_watch():
+    import agent
+    import tempfile
+    from collector import pc_agents, pc_security, pc_watch, threat_ip as ti, zt_status
+    undo = _ac_env()
+    now = int(time.time() * 1000)
+    H = {'headers': {'X-CSRF-Token': 'unittest-csrf'}}
+    saved = (agent.autorun_items, agent.file_signatures, agent.antivirus_health, agent._http_post_json, agent.psutil.net_connections)
+    ev_xml = ("<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>{i}</EventID><TimeCreated SystemTime='2026-12-31T04:34:15.0201518Z'/>"
+              "<EventRecordID>{r}</EventRecordID></System><EventData>{d}</EventData></Event>")
+
+    def xml(i, r, **d):
+        return ev_xml.format(i=i, r=r, d=''.join(f"<Data Name='{k.replace('_', ' ')}'>{v}</Data>" for k, v in d.items()))
+    try:
+        pc_security.reset_alert_limiter()
+        # ---- 에이전트
+        mal = dict(Threat_Name='Trojan:Win32/Test', Path='file:_C:\\tmp\\a.exe', Detection_ID='{D1}', Category_Name='트로이 목마')
+        evs = agent.parse_defender_events(xml(1117, 12, Action_Name='격리', Error_Code='0x00000000', **mal) + xml(1116, 11, **mal) + '<Event broken</Event>'
+                                          + xml(5007, 13, New_Value='HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\UX Configuration\\X = 0x0')
+                                          + xml(5007, 14, New_Value='HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\Temp = 0x0'))
+        out = [agent.defender_watch_event(e) for e in evs]
+        check('PW1 Defender 기록 읽기: 순서대로, 탐지와 치료는 같은 이름표, 평소 설정 변경은 보내지 않는다', [e['rec'] for e in evs] == [11, 12, 13, 14] and out[0]['key'] == out[1]['key'] and out[2] is None
+              and out[3]['data']['what'] == 'Paths\\C:\\Temp', out)
+        k = agent.autorun_key
+        check('PW2 업데이트로 버전·GUID만 바뀐 자동 실행은 같은 항목이다', k('run', 'A', r'C:\App\1.2.3\a.exe') == k('run', 'A', r'C:\App\1.10.0\a.exe') and k('run', 'A', r'C:\a.exe') != k('run', 'A', r'C:\b.exe')
+              and k('task', r'\U{11111111-2222-3333-4444-555555555555}', 'x') == k('task', r'\U{99999999-2222-3333-4444-555555555555}', 'x') and k('service', 'CDPUserSvc_5f3a1', 'x') == k('service', 'CDPUserSvc_77aa2', 'x'))
+        check('PW3 명령에서 파일 경로만 꺼낸다', [agent.autorun_exe(c) for c in (r'"C:\Program Files\A\a.exe" -x', r'C:\Program Files\A B\a.exe /s', r'C:\x\y.vbs')] == [r'C:\Program Files\A\a.exe', r'C:\Program Files\A B\a.exe', r'C:\x\y.vbs'])
+
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, 'watch.json')
+        changed = []
+        w = agent.SecurityWatch('http://x', 'tok', on_av_change=lambda: changed.append(1), path=path)
+        w.step()
+        check('PW4 서버가 감시를 켜 주기 전에는 아무것도 하지 않는다', not w.queue and not os.path.exists(path))
+        items = [('run', 'A', r'C:\a.exe'), ('task', r'\T', r'C:\t.exe')]
+        agent.autorun_items = lambda tasks=True: list(items) if tasks else items[:1]
+        agent.file_signatures = lambda p: {x: {'path': x, 'target': x, 'exists': True, 'sig': 'NotSigned'} for x in p}
+        w.check_autoruns(1000)
+        items.append(('startup', 'evil.vbs', r'C:\Users\u\evil.vbs'))
+        w.check_autoruns(1000 + agent.WATCH_AUTORUN_SEC)
+        w.check_autoruns(1000 + 2 * agent.WATCH_AUTORUN_SEC)
+        check('PW5 자동 실행: 처음에는 기준만 잡고, 새 항목은 한 번만 보낸다', [e['kind'] for e in w.queue] == ['baseline', 'autorun'] and w.queue[1]['data']['name'] == 'evil.vbs', w.queue)
+        w2 = agent.SecurityWatch('http://x', 'tok', path=path)
+        n = len(w2.pending())
+        w2.sent(1)
+        check('PW6 보내지 못한 것은 PC를 껐다 켜도 남아 있고, 받았다고 한 것만 지운다', n == 2 and len(agent.SecurityWatch('http://x', 'tok', path=path).pending()) == 1)
+        w.queue.clear()
+        for h in ('good', 'good', 'good', 'poor', 'good', 'good', 'good', 'poor', 'poor', 'poor', 'poor'):
+            agent.antivirus_health = lambda h=h: h
+            w.check_av(time.time())
+        check('PW7 백신 상태: 잠깐 바뀐 것은 넘기고, 계속 꺼져 있으면 한 번 알리고 보안 점검을 다시 한다', [e['data']['health'] for e in w.queue] == ['poor'] and changed == [1], (w.queue, changed))
+        w.queue.clear()
+        me = agent.psutil.Process().name().lower().rsplit('.', 1)[0]
+        w.check_forbidden([me], 5000)
+        w.check_forbidden([me], 5020)
+        check('PW8 금지 프로그램 실행: 켜져 있는 동안 한 번만, 목록이 비면 확인하지 않는다', len(w.queue) >= 1 and len({e['key'] for e in w.queue}) == len(w.queue) and w.queue[0]['data']['word'] == me, w.queue)
+        w.queue.clear()
+
+        class C:
+            def __init__(s, st, l, r=None):
+                s.status, s.laddr, s.raddr, s.pid = st, type('A', (), {'ip': l[0], 'port': l[1]}), r and type('A', (), {'ip': r[0], 'port': r[1]}), os.getpid()
+        agent.psutil.net_connections = lambda kind: [C('LISTEN', ('0.0.0.0', 80)), C('ESTABLISHED', ('10.4.0.5', 5000), ('45.0.1.9', 443)), C('ESTABLISHED', ('10.4.0.5', 5001), ('8.8.8.8', 443)), C('ESTABLISHED', ('10.4.0.5', 80), ('46.1.1.1', 999))]
+        agent._http_post_json = lambda s, p, b, timeout=0: {'rev': 'r1', 'nets': ['45.0.1.0/24', '46.1.1.1']}
+        w.check_threats('r1', 6000)
+        w.check_threats('r1', 6020)
+        check('PW9 악성 IP는 PC 안에서 비교해 걸린 것만 보낸다', [(e['data']['remote'], e['data']['inbound']) for e in w.queue] == [('45.0.1.9', False), ('46.1.1.1', True)], w.queue)
+
+        # ---- 서버
+        for u, r in (('pw_a', 'ADMIN'), ('pw_o', 'OPERATOR'), ('pw_v', 'VIEWER')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, o, v = [_zt_client(u, r, '10.4.0.1') for u, r in (('pw_a', 'ADMIN'), ('pw_o', 'OPERATOR'), ('pw_v', 'VIEWER'))]
+        import server
+        pc = storage.enroll_pc_agent('pw-mid', 'SALES-PC', 'aa:bb:cc:00:00:09', 'Windows 11', 'pw-token')
+        pc_id = storage.find_pc_by_token('pw-token')['id']
+        storage.set_setting('pc_agent_auto_update', '0')
+        pc_security.set_policy(dict(pc_security.get_policy(), forbiddenPrograms=['uTorrent']))
+        storage.threat_list_save('manual', ['45.0.1.0/24', '46.1.1.1/32'], '', now)
+        ti._PENDING.clear()
+        ti.reload()
+        cl = server.app.test_client()
+
+        def report(events=None, ver='1.10.0'):
+            report_ts = int(time.time() * 1000) + report.n
+            report.n += 1
+            return cl.post('/api/pc-agent/report', json={'token': 'pw-token', 'ts': report_ts, 'agentVersion': ver, 'hostname': 'SALES-PC', 'net': {'ip': '10.4.0.5'}, **({'watchEvents': events} if events else {})}).get_json()
+        report.n = 0
+        r0, r1 = report(ver='1.9.2'), report()
+        tl = cl.post('/api/pc-agent/threat-list', json={'token': 'pw-token'}).get_json()
+        check('PW10 새 에이전트에만 감시 설정을 주고, 목록은 등록된 PC만 받는다', 'watch' not in r0 and r1['watch']['forbidden'] == ['uTorrent'] and r1['watch']['threatRev'] == tl['rev'] and tl['nets'] == ['45.0.1.0/24', '46.1.1.1']
+              and cl.post('/api/pc-agent/threat-list', json={'token': 'no'}).status_code == 404, (r0, r1, tl))
+
+        def ev(kind, key, ts=None, **data):
+            return {'kind': kind, 'key': key, 'ts': ts or now, 'data': data}
+        inc = lambda: {i['message'].split('감시: ')[-1][:18]: i['severity'] for i in storage.load_open_incidents() if str(i['event_type']).startswith(pc_watch.EVENT_PREFIX)}
+        ok = report([ev('malware', 'malware:D1', now - 5000, eventId=1116, threat='Trojan:X', path='C:\\a.exe'), ev('autorun', 'autorun:ok', where='run', name='Chat', command='C:\\c.exe', file='C:\\c.exe', sig='Valid', signer='Good Inc', exists=True),
+                     ev('autorun', 'autorun:ps', where='run', name='Upd', command='powershell -enc AAAA', file='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', sig='Valid', signer='Microsoft Windows', exists=True),
+                     ev('autorun', 'autorun:un', where='task', name='X', command='C:\\Temp\\x.exe', file='C:\\Temp\\x.exe', sig='NotSigned', exists=True), ev('forbidden', 'forbidden:u', process='uTorrent.exe'),
+                     ev('av', 'av:health', health='poor'), {'kind': ['x']}, 'x', ev('zzz', 'z')])
+        st = v.get('/api/pc-watch').get_json()
+        lv = {i['key']: i['level'] for i in st['items']}
+        check('PW11 판정: 발견=위험, 서명된 자동 실행=기록만, 스크립트·서명 없음·금지 프로그램=주의', ok['ok'] and lv == {'malware:D1': 'crit', 'autorun:ok': 'info', 'autorun:ps': 'warn', 'autorun:un': 'warn', 'forbidden:u': 'warn', 'av:health': 'info'}
+              and st['open'] == 4 and st['openCrit'] == 1 and st['supported'] == 1, st)
+        check('PW12 위험·주의만 이벤트/장애에 한 건씩 남는다', len(inc()) == 4 and list(inc().values()).count('crit') == 1, inc())
+        report([ev('malware', 'malware:D1', now - 4000, eventId=1117, threat='Trojan:X', action='격리', error='0x00000000'), ev('malware', 'malware:D1', now - 4500, eventId=1116, threat='Trojan:X')])
+        m = next(i for i in v.get('/api/pc-watch').get_json()['items'] if i['key'] == 'malware:D1')
+        check('PW13 백신이 치료하면 주의로 내려가고, 늦게 온 예전 기록이 되돌리지 않는다', m['level'] == 'warn' and '조치함' in m['title'] and m['count'] == 3, m)
+        check('PW14 치료 실패는 위험', pc_watch.judge(ev('malware', 'x', eventId=1117, threat='T', error='0x80508023'))[0] == 'crit' and pc_watch.judge(ev('malware', 'x', eventId=1119, threat='T'))[0] == 'crit')
+        rc = [c.post('/api/pc-watch/ack', json={'pcId': pc_id, 'key': 'malware:D1'}, **H).status_code for c in (v, o)]
+        m = next(i for i in v.get('/api/pc-watch').get_json()['items'] if i['key'] == 'malware:D1')
+        check('PW15 운영자부터 확인 처리할 수 있고, 확인하면 장애가 닫힌다', rc == [403, 200] and m['ackBy'] == 'pw_o' and len(inc()) == 3, (rc, m, inc()))
+        report([ev('malware', 'malware:D1', now - 3000, eventId=1116, threat='Trojan:X')])
+        old = len(inc())
+        report([ev('malware', 'malware:D1', int(time.time() * 1000) + 60000, eventId=1116, threat='Trojan:X')])
+        check('PW16 확인한 뒤 늦게 온 예전 기록은 다시 알리지 않고, 새로 생기면 다시 알린다', old == 3 and len(inc()) == 4, (old, inc()))
+        o.post('/api/pc-watch/ack', json={'all': True}, **H)
+        check('PW17 모두 확인', not inc() and v.get('/api/pc-watch').get_json()['open'] == 0, inc())
+        # 알약을 쓰는 PC
+        check('PW18 다른 백신을 쓰는 PC에서 Defender가 꺼진 것은 위험이 아니다', pc_watch.judge(ev('avoff', 'a', eventId=5001), False)[0] == 'crit' and pc_watch.judge(ev('avoff', 'a', eventId=5001), True)[0] == 'info')
+        report([ev('threat', 't', remote='45.0.1.9', local='10.4.0.5', process='bad.exe'), ev('threat', 't2', remote='8.8.8.8', local='10.4.0.5', process='a.exe'), ev('threat', 't3', remote='46.1.1.1', local='10.4.0.5', process='s.exe', inbound=True)])
+        ti.flush(now)
+        hits = {h['remote']: h for h in ti.status(now)['hits']}
+        check('PW19 PC가 찾은 악성 IP는 악성 IP 통신 화면에 프로그램 이름과 함께 나오고, 목록에 없는 것은 버린다', set(hits) == {'45.0.1.9', '46.1.1.1'} and hits['45.0.1.9']['detail'] == 'bad.exe' and hits['45.0.1.9']['name'] == 'SALES-PC'
+              and hits['45.0.1.9']['status'] == 'crit' and hits['46.1.1.1']['status'] == 'in' and ti.status(now)['agents'] == 1, hits)
+        rc = [c.put('/api/pc-watch/settings', json={'av': True, 'forbidden': False, 'autorun': False, 'threat': False}, **H).status_code for c in (o, a)]
+        r2 = report([ev('forbidden', 'forbidden:q', process='q.exe')])
+        check('PW20 끈 감시는 PC에도 알려주고, 와도 저장하지 않는다', rc == [403, 200] and r2['watch'] == {'av': True, 'autorun': False, 'forbidden': [], 'threatRev': None}
+              and 'forbidden:q' not in [i['key'] for i in v.get('/api/pc-watch').get_json()['items']], r2)
+        z = {i['key']: i for i in zt_status.overview()['items']}
+        check('PW21 제로 트러스트 현황 항목', z['pcwatch']['status'] == 'good' and z['pcwatch']['view'] == 'pcsecurity', z.get('pcwatch'))
+        f = pc_security.assess({'av': [{'name': 'Windows Defender', 'enabled': True, 'upToDate': True}], 'defender': {'rtp': True, 'sigAgeDays': 0}, 'protect': {'folder': 0, 'pua': 1, 'network': 2}})
+        check('PW22 Defender 추가 보호 상태를 보여주되 점수는 깎지 않는다', '랜섬웨어 보호 꺼짐' in f['facts']['protect'] and '원치 않는 앱 차단 켜짐' in f['facts']['protect'] and not [x for x in f['findings'] if x['key'] == 'protect'], f)
+        storage.delete_pc_agent(pc_id)
+        check('PW23 PC를 지우면 감시 기록도 지운다', not storage.pc_watch_list(0))
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        agent.autorun_items, agent.file_signatures, agent.antivirus_health, agent._http_post_json, agent.psutil.net_connections = saved
+        ti._PENDING.clear()
+        ti._INDEX, ti._AGENT_LIST = None, None
+        ti._match.cache_clear()
+        pc_security.reset_alert_limiter()
+        undo()
+
+
+def test_pc_agent_rollout():
+    from collector import pc_agents
+    undo = _ac_env()
+    saved = pc_agents.latest_build
+    H = {'headers': {'X-CSRF-Token': 'unittest-csrf'}}
+    try:
+        build = {'version': '1.9.2', 'sha256': 'x', 'size': 1, 'sig': 's'}
+        pc_agents.latest_build = lambda p: build
+        for i in (1, 2, 3):
+            storage.enroll_pc_agent(f'ro-{i}', f'PC{i}', f'aa:bb:cc:00:01:0{i}', 'Windows 11', f'ro-t{i}')
+        ids = {p['hostname']: p['id'] for p in storage.list_pc_agents()}
+        conn = storage.get_db()
+        conn.execute("UPDATE pc_agents SET agent_version='1.9.2'")
+        conn.commit()
+        conn.close()
+        build['version'] = '1.10.0'                 # 서버와 새 에이전트가 한꺼번에 올라온 경우
+        offers = lambda now, ver='1.9.2': [h for h, i in sorted(ids.items()) if pc_agents.update_offer(i, ver, 'x', now)]
+        check('RO1 새 버전은 시험 PC를 고르기 전에는 아무 PC에도 나가지 않는다', pc_agents.rollout('x')['approved'] == '1.9.2' and pc_agents.held_version('x') == '1.10.0' and offers(1000) == [], pc_agents.rollout('x'))
+        for u, r in (('ro_a', 'ADMIN'), ('ro_o', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, o = _zt_client('ro_a', 'ADMIN', '10.5.0.1'), _zt_client('ro_o', 'OPERATOR', '10.5.0.1')
+        rc = [c.put('/api/pc-agents/rollout', json={'pilotFirst': True, 'pilots': [ids['PC2'], 'nope']}, **H) for c in (o, a)]
+        j = rc[1].get_json()
+        check('RO2 시험 PC는 관리자가 고르고, 그 PC에만 나간다', [r.status_code for r in rc] == [403, 200] and j['held'] == '1.10.0' and [p['hostname'] for p in j['pcs'] if p['pilot']] == ['PC2'] and offers(3000) == ['PC2'], j)
+        j = a.put('/api/pc-agents/rollout', json={'approve': True}, **H).get_json()
+        check('RO3 모든 PC에 적용하면 나머지에도 나가고, 시험 PC 선택은 남는다', j['held'] is None and offers(5000) == ['PC1', 'PC2', 'PC3'] and [p['hostname'] for p in j['pcs'] if p['pilot']] == ['PC2'], j)
+        build['version'] = '1.11.0'
+        check('RO4 다음 새 버전도 다시 시험 PC부터', pc_agents.held_version('x') == '1.11.0' and offers(9000, '1.10.0') == ['PC2'])
+        a.put('/api/pc-agents/rollout', json={'pilotFirst': False}, **H)
+        check('RO5 끄면 예전처럼 모두에게 바로 나간다', pc_agents.held_version('x') is None and offers(12000, '1.10.0') == ['PC1', 'PC2', 'PC3'])
+    finally:
+        pc_agents.latest_build = saved
+        pc_agents.reset_update_offers()
+        undo()
+
+
 def test_zero_trust_status():
     from collector import zt_status
     undo = _ac_env()
@@ -7378,6 +7557,8 @@ def main():
         test_config_audit,
         test_server_check,
         test_threat_ip,
+        test_pc_watch,
+        test_pc_agent_rollout,
         test_reset_admin_2fa_tool,
         test_password_policy_and_session_max,
     ):

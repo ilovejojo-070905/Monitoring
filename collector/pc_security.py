@@ -252,6 +252,14 @@ def assess(posture, policy=None, collected_at=None, now_ms=None):
     if policy['requireBitlocker'] and bl not in BITLOCKER_ON:
         add('bitlocker', 'warn', '시스템 드라이브가 암호화(BitLocker)되어 있지 않음', f'현재: {facts["bitlocker"]}')
 
+    # --- Defender 추가 보호 (에이전트 1.10.0+, 점수에는 넣지 않고 보여주기만) ---
+    prot = posture.get('protect') if isinstance(posture.get('protect'), dict) else None
+    if prot:
+        onoff = lambda v: {0: '꺼짐', 1: '켜짐', 2: '기록만'}.get(v, '알 수 없음')
+        facts['protect'] = f"랜섬웨어 보호 {onoff(prot.get('folder'))} · 원치 않는 앱 차단 {onoff(prot.get('pua'))} · 네트워크 보호 {onoff(prot.get('network'))}"
+    elif posture.get('protect') is None and enabled_av and not defender_on:
+        facts['protect'] = f"{facts['antivirus']}에서 확인"
+
     # --- 금지 프로그램 ---
     programs = [p for p in (posture.get('programs') or []) if isinstance(p, str)]
     facts['programCount'] = len(programs)

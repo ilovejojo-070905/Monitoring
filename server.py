@@ -62,6 +62,7 @@ from collector import vuln_check
 from collector import config_audit
 from collector import server_check
 from collector import threat_ip
+from collector import pc_watch
 from collector import zt_status
 from collector import pc_groups
 from collector import pc_correlate
@@ -4221,7 +4222,17 @@ def api_pc_agent_report():
     body.pop('token', None)
     tls_state = body.pop('tls', None)
     body['_clockSkewMs'] = skew
+    watch_events = body.pop('watchEvents', None)
     resp = pc_agents.ingest_report(pc_row, body, request.remote_addr)
+    # 위험 감시 (1.10.0~): 저장에 실패하면 ok를 주지 않아 에이전트가 다음 보고 때 다시 보낸다
+    if pc_watch.supported(body.get('agentVersion')):
+        try:
+            if watch_events:
+                pc_watch.ingest(dict(pc_row, hostname=body.get('hostname') or pc_row.get('hostname')), watch_events, request.remote_addr, skew or 0)
+            resp['watch'] = pc_watch.agent_config()
+        except Exception as e:
+            app_logger.warning('PC 위험 감시 처리 실패 (%s): %s', pc_row.get('id'), e)
+            resp['ok'] = not watch_events
     # 상태 아이콘 (1.8.0~): 이 PC에 아이콘을 띄울지(그룹별 설정) + 보안 점검 요약. 실패해도 보고 자체는 정상 처리
     try:
         resp['tray'] = pc_groups.tray_for(pc_row.get('group_id'), (body.get('net') or {}).get('ip') or request.remote_addr,
@@ -4236,6 +4247,53 @@ def api_pc_agent_report():
         app_logger.info('PC 에이전트 업데이트 안내: %s(%s) %s -> %s', pc_row.get('hostname'), request.remote_addr,
                         body.get('agentVersion'), offer['version'])
     return jsonify(resp)
+
+
+@app.post('/api/pc-agent/threat-list')
+def api_pc_agent_threat_list():
+    """PC 안에서 비교할 악성 IP 목록 (등록된 PC만)."""
+    if not storage.find_pc_by_token((request.get_json(silent=True) or {}).get('token')):
+        return jsonify({'error': 'unknown token'}), 404
+    return jsonify(threat_ip.agent_list() if pc_watch.get_settings()['threat'] else {'rev': None, 'nets': []})
+
+
+@app.get('/api/pc-watch')
+@require_role('VIEWER')
+def api_pc_watch():
+    return jsonify(pc_watch.status())
+
+
+@app.post('/api/pc-watch/ack')
+@require_role('OPERATOR')
+def api_pc_watch_ack():
+    body = request.get_json(force=True) or {}
+    items = None if body.get('all') is True else [(str(body.get('pcId') or ''), str(body.get('key') or ''))]
+    n = pc_watch.acknowledge(items, _current_username())
+    audit('PC_WATCH_ACK', target=None if items is None else items[0][0], details=f'{n}건' if items is None else items[0][1][:200])
+    return jsonify(pc_watch.status())
+
+
+@app.put('/api/pc-watch/settings')
+@require_role('ADMIN')
+@require_step_up
+def api_pc_watch_settings():
+    before = pc_watch.get_settings()
+    after = pc_watch.set_settings(request.get_json(force=True) or {})
+    audit('PC_WATCH_SETTINGS', details=_diff_str(before, after, tuple(after)) or '변경 없음')
+    return jsonify(pc_watch.status())
+
+
+@app.put('/api/pc-agents/rollout')
+@require_role('ADMIN')
+@require_step_up
+def api_pc_agents_rollout():
+    body = request.get_json(force=True) or {}
+    pilots = body.get('pilots')
+    if pilots is not None and not isinstance(pilots, list):
+        return jsonify({'error': '시험 PC 목록 형식이 올바르지 않습니다'}), 400
+    r = pc_agents.set_rollout(_agent_exe_path(), body.get('pilotFirst'), pilots, body.get('approve') is True)
+    audit('PC_AGENT_ROLLOUT', details=f"시험 먼저 {'켬' if r['pilotFirst'] else '끔'} · 시험 PC {len(r['pilots'])}대 · 전체 적용 {r['approved']}")
+    return jsonify(pc_agents.version_summary(_agent_exe_path()))
 
 
 @app.post('/api/pc-agent/update')
@@ -5775,6 +5833,7 @@ def main():
         app_logger.info('절전 방지 설정됨 (InfraSight 실행 중에는 유휴 절전으로 들어가지 않음)')
     storage.init_db()
     scheduler.start()
+    pc_agents.rollout(_agent_exe_path())   # 지금 쓰는 에이전트 버전을 기록해 둔다(다음 새 버전부터 시험 PC 먼저)
     flow_listener.start()
     syslog_listener.start()
     loadstats.start(app_logger, snmp_collector.poll_gap_sec, snmp_collector.active_poll_devices)

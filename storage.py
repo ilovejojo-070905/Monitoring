@@ -747,6 +747,11 @@ def init_db():
     # 꽂힌 쪽일 가능성이 큰) 포트로 갱신한다.
     # 악성 IP 대조(collector/threat_ip.py, 2026-12-30): 목록은 한 줄에 하나씩 이어 붙여 저장하고, 찾은 통신은
     # (내부 IP, 악성 IP)마다 한 행만 둔다. last_sent = 우리 쪽에서 보낸 마지막 시각(들어오기만 했으면 NULL).
+    # PC 위험 감시(collector/pc_watch.py, 2026-12-31): 같은 일은 (PC, key)마다 한 줄
+    conn.execute('''CREATE TABLE IF NOT EXISTS pc_watch(
+        pc_id TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, level TEXT NOT NULL, title TEXT NOT NULL, detail TEXT,
+        count INTEGER NOT NULL DEFAULT 1, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL, ack_at INTEGER, ack_by TEXT,
+        PRIMARY KEY (pc_id, key))''')
     conn.execute('''CREATE TABLE IF NOT EXISTS threat_lists(
         source TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, count INTEGER NOT NULL, nets TEXT NOT NULL, note TEXT)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS threat_hits(
@@ -1251,7 +1256,7 @@ def update_agent_info(device_id, version, os_info, started_at, reported_ip, last
 # can flag a device whose agentVersion (reported live, see above) doesn't
 # match -- the version-comparison groundwork an eventual auto-update feature
 # would need, without this pass implementing any actual update mechanism.
-AGENT_VERSION = '1.9.2'
+AGENT_VERSION = '1.10.0'
 
 
 # Mirrors agent_collector.ONLINE_WINDOW_SEC / WARN_WINDOW_SEC. Duplicated
@@ -3010,6 +3015,46 @@ def record_flow_parse_errors(rows):
     conn.close()
 
 
+def pc_watch_save(pc_id, key, kind, level, title, detail, ts):
+    """저장 -> 아직 확인하지 않은 상태인지. 확인한 뒤의 일이면 다시 "확인 안 함"으로 돌아간다. 늦게 온 예전 기록은 횟수만 더한다."""
+    conn = get_db()
+    try:
+        r = conn.execute('SELECT last_ts, ack_at FROM pc_watch WHERE pc_id=? AND key=?', (pc_id, key)).fetchone()
+        if not r:
+            conn.execute('INSERT INTO pc_watch(pc_id,key,kind,level,title,detail,first_ts,last_ts) VALUES (?,?,?,?,?,?,?,?)', (pc_id, key, kind, level, title, detail, ts, ts))
+            ack = None
+        else:
+            ack = r['ack_at'] if r['ack_at'] and ts <= r['ack_at'] else None
+            if ts >= r['last_ts']:
+                conn.execute('UPDATE pc_watch SET level=?, title=?, detail=?, last_ts=?, count=count+1, ack_at=?, ack_by=CASE WHEN ? IS NULL THEN NULL ELSE ack_by END '
+                             'WHERE pc_id=? AND key=?', (level, title, detail, ts, ack, ack, pc_id, key))
+            else:
+                conn.execute('UPDATE pc_watch SET count=count+1, first_ts=MIN(first_ts,?) WHERE pc_id=? AND key=?', (ts, pc_id, key))
+                ack = 1                     # 더 새로운 판정이 이미 있다 -- 예전 기록으로 다시 알리지 않는다
+        conn.commit()
+        return ack is None
+    finally:
+        conn.close()
+
+
+def pc_watch_list(since_ms, limit=5000):
+    conn = get_db()
+    try:
+        return [dict(r) for r in conn.execute('SELECT * FROM pc_watch WHERE last_ts>=? ORDER BY last_ts DESC LIMIT ?', (since_ms, limit))]
+    finally:
+        conn.close()
+
+
+def pc_watch_ack(pc_id, key, by, ts):
+    conn = get_db()
+    try:
+        n = conn.execute('UPDATE pc_watch SET ack_at=?, ack_by=? WHERE pc_id=? AND key=? AND ack_at IS NULL', (ts, by, pc_id, key)).rowcount
+        conn.commit()
+        return n > 0
+    finally:
+        conn.close()
+
+
 def threat_list_save(source, nets, note, fetched_at):
     conn = get_db()
     try:
@@ -4451,7 +4496,7 @@ def load_pc_agent(pc_id):
 def delete_pc_agent(pc_id):
     conn = get_db()
     for sql in ('DELETE FROM pc_history WHERE pc_id=?', 'DELETE FROM pc_events WHERE pc_id=?',
-                'DELETE FROM pc_security WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
+                'DELETE FROM pc_security WHERE pc_id=?', 'DELETE FROM pc_watch WHERE pc_id=?', 'DELETE FROM pc_agents WHERE id=?'):
         conn.execute(sql, (pc_id,))
     conn.execute('DELETE FROM agent_report_clock WHERE key=?', ('pc:' + pc_id,))
     conn.commit()
@@ -4579,6 +4624,7 @@ def prune_pc_data(now_ms=None):
         conn.execute('DELETE FROM pc_history WHERE ts<?', (now_ms - PC_HISTORY_KEEP_DAYS * 86400000,))
         conn.execute('DELETE FROM port_history WHERE ts<?', (now_ms - PORT_HISTORY_KEEP_DAYS * 86400000,))
         conn.execute('DELETE FROM pc_events WHERE ts<?', (now_ms - PC_EVENTS_KEEP_DAYS * 86400000,))
+        conn.execute('DELETE FROM pc_watch WHERE last_ts<?', (now_ms - 90 * 86400000,))
         conn.execute('DELETE FROM pc_events WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER '
                      '(PARTITION BY pc_id ORDER BY ts DESC) AS rn FROM pc_events) WHERE rn>?)', (PC_EVENTS_MAX_PER_PC,))
         conn.commit()

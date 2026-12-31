@@ -119,10 +119,15 @@ def _network(now_ms):
     if a['total']:
         yield _item('devcfg', '네트워크', '네트워크 장비 설정', 'crit' if a['crit'] else 'warn' if a['warn'] else 'unknown' if a['unknown'] else 'good',
                     f"전체 {a['total']}대 · 양호 {a['good']} · 주의 {a['warn']} · 위험 {a['crit']} · 확인 안 됨 {a['unknown']}", 'netsec')
+    from collector import pc_watch
+    w = pc_watch.status(now_ms)
+    if w['pcs']:
+        yield _item('pcwatch', '기기', 'PC 위험 감시', 'crit' if w['openCrit'] else 'warn' if w['open'] or w['supported'] < w['pcs'] else 'good',
+                    f"확인하지 않은 위험 {w['open']}건" if w['open'] else f"{w['pcs']}대 중 {w['supported']}대 감시 중" + (f" (에이전트 {w['minAgent']} 이상 필요)" if w['supported'] < w['pcs'] else ''), 'pcsecurity')
     t = threat_ip.status(now_ms)
-    yield _item('threat', '네트워크', '악성 IP 통신 확인', 'crit' if t['recentCrit'] else 'warn' if t['recent'] or not t['total'] or t['stale'] or not t['exporters'] else 'good',
+    yield _item('threat', '네트워크', '악성 IP 통신 확인', 'crit' if t['recentCrit'] else 'warn' if t['recent'] or not t['total'] or t['stale'] or not (t['exporters'] or t['agents']) else 'good',
                 f"최근 하루 동안 악성으로 알려진 IP와의 통신 {t['recent']}건" if t['recent'] else '꺼짐 -- 비교할 목록이 없음' if not t['total']
-                else '목록을 일주일 넘게 새로 받지 못함' if t['stale'] else 'Flow를 보내는 장비가 없어 이 서버 PC의 통신만 확인 중' if not t['exporters']
+                else '목록을 일주일 넘게 새로 받지 못함' if t['stale'] else '이 서버 PC의 통신만 확인 중 (Flow를 보내는 장비와 감시 중인 PC가 없음)' if not (t['exporters'] or t['agents'])
                 else f"목록 {t['total']:,}개와 비교 중 · 찾은 것 없음", 'netsec')
     q, n = quarantine_proposals.get_settings(), quarantine_proposals.open_count()
     yield _item('isolate', '네트워크', '위험 PC 격리', 'warn' if not q['enabled'] or n else 'good',

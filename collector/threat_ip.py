@@ -1,11 +1,12 @@
 """악성 IP 대조 (제로 트러스트 위협 인텔리전스, 2026-12-30).
 
 외부와 주고받은 통신의 상대 IP를 악성으로 알려진 IP 목록과 비교한다.
-- 보는 곳: 스위치/라우터가 보내는 Flow(NetFlow/sFlow), 그리고 이 서버 PC가 직접 맺은 연결(1분마다).
+- 보는 곳: 스위치/라우터가 보내는 Flow(NetFlow/sFlow), 이 서버 PC가 직접 맺은 연결(1분마다), PC 에이전트 1.10.0+(PC 안에서 비교해 찾은 것만 보냄).
 - 목록: 공개 목록(관리자가 켰을 때만 하루 한 번 내려받는다. 이 서버가 본 IP는 밖으로 보내지 않는다)과 직접 입력한 목록.
 - 우리 쪽에서 보낸 통신이 있을 때만 알린다. 밖에서 들어오기만 한 것(인터넷에 열린 포트에 흔한 스캔)은 기록만 한다.
 - 막지는 않는다. 차단은 방화벽에서 한다. IPv4만 본다.
 """
+import hashlib
 import ipaddress
 import json
 import threading
@@ -40,6 +41,7 @@ _JOB = {'running': False}
 _RETRY_AT = 0
 _INDEX = None               # {접두사 길이: {네트워크 정수: 목록 이름}}
 _IGNORED = frozenset()
+_AGENT_LIST = None          # PC 에이전트에 줄 목록 {'rev', 'nets'}
 _PENDING = {}
 _SERVER = {'at': None, 'connections': 0}
 
@@ -200,7 +202,8 @@ def set_ignored(ip, by, reason):
 
 # ------------------------------------------------------------- 대조
 def reload():
-    global _INDEX, _IGNORED
+    global _INDEX, _IGNORED, _AGENT_LIST
+    _AGENT_LIST = None
     index = {}
     lists = storage.threat_lists()
     for s in reversed(list(SOURCES)):
@@ -244,8 +247,39 @@ def observe(src, dst, nbytes, ts, detail, via='flow'):
         p['sent'] = p['sent'] or sent
         p['bytes'] += nbytes or 0
         p['last'] = max(p['last'], ts)
-        if via == 'server':         # 프로그램 이름을 아는 쪽이 더 쓸모 있다
+        if via != 'flow':         # 프로그램 이름을 아는 쪽이 더 쓸모 있다
             p['via'], p['detail'] = via, detail
+
+
+def agent_list():
+    """PC 에이전트가 PC 안에서 비교할 목록 {'rev', 'nets'}. 비어 있으면 rev=None. 예외로 둔 IP는 여기로 돌아와도 observe_pc에서 버려진다."""
+    global _AGENT_LIST
+    if _INDEX is None:
+        reload()
+    if _AGENT_LIST is None:
+        nets = sorted({n for ns in storage.threat_lists().values() for n in ns})
+        nets = [n[:-3] if n.endswith('/32') else n for n in nets]
+        _AGENT_LIST = {'rev': hashlib.sha256('\n'.join(nets).encode()).hexdigest()[:16] if nets else None, 'nets': nets}
+    return _AGENT_LIST
+
+
+def _agents():
+    """PC 안에서 악성 IP를 비교하고 있는 PC 수"""
+    from collector import pc_watch
+    return sum(1 for p in storage.list_pc_agents() if pc_watch.supported(p.get('agent_version'))) if pc_watch.get_settings()['threat'] else 0
+
+
+def observe_pc(data, remote_ip, ts):
+    """PC 에이전트가 찾은 통신. 서버의 목록으로 다시 맞춰 본다."""
+    if not isinstance(data, dict):
+        return
+    local, remote = str(data.get('local') or remote_ip)[:45], str(data.get('remote') or '')[:45]
+    try:
+        ipaddress.IPv4Address(local)
+    except ValueError:
+        return
+    a, b = (remote, local) if data.get('inbound') else (local, remote)
+    observe(a, b, 0, ts, str(data.get('process') or '')[:100] or None, 'pc')
 
 
 def check_server(now_ms):
@@ -306,7 +340,7 @@ def flush(now_ms):
         minor, remote, v = min(items, key=lambda x: x[:2])
         who = f'{names[local]} ({local})' if local in names else local
         storage.add_incident('warn' if minor else 'crit', 'InfraSight 보안', 'SECURITY',
-                             f"[보안] 악성 IP 통신: {who} → {remote} [{SOURCES[v['source']]['name']}]" + (f" 프로그램 {v['detail']}" if v['via'] == 'server' and v['detail'] else '')
+                             f"[보안] 악성 IP 통신: {who} → {remote} [{SOURCES[v['source']]['name']}]" + (f" 프로그램 {v['detail']}" if v['via'] != 'flow' and v['detail'] else '')
                              + (f' 외 {len(items) - 1}곳' if len(items) > 1 else '') + ' -- 네트워크 보안 → 악성 IP 통신에서 확인하세요',
                              device_id='threat:' + local, event_type=EVENT_TYPE)
 
@@ -349,7 +383,7 @@ def status(now_ms=None, admin=False):
         ig = s['ignored'].get(h['remote_ip'])
         src = SOURCES.get(h['source']) or {'name': h['source'], 'level': 'warn'}
         hits.append({'local': h['local_ip'], 'name': names.get(h['local_ip']), 'remote': h['remote_ip'], 'list': src['name'], 'via': h['via'],
-                     'detail': h['detail'] if h['via'] == 'server' else devs.get(h['detail'], str(h['detail'] or '').replace('unknown:', '')),
+                     'detail': h['detail'] if h['via'] != 'flow' else devs.get(h['detail'], str(h['detail'] or '').replace('unknown:', '')),
                      'sent': bool(h['last_sent']), 'bytes': h['bytes'], 'firstSeen': h['first_seen'], 'lastSeen': h['last_seen'], 'lastSent': h['last_sent'], 'ignored': ig,
                      'status': 'ignored' if ig else src['level'] if h['last_sent'] else 'in'})
     rank = {'crit': 0, 'warn': 1, 'in': 2, 'ignored': 3}
@@ -359,7 +393,7 @@ def status(now_ms=None, admin=False):
     lists = [{'key': k, 'name': v['name'], 'desc': v.get('desc'), 'home': v.get('home'), 'count': (heads.get(k) or {}).get('count', 0),
               'fetchedAt': (heads.get(k) or {}).get('fetched_at'), 'error': s['errors'].get(k)} for k, v in SOURCES.items()]
     out = {'public': s['public'], 'alert': s['alert'], 'running': _JOB['running'], 'lists': lists, 'total': sum(x['count'] for x in lists), 'hits': hits[:1000],
-           'recent': len(recent), 'recentCrit': sum(h['status'] == 'crit' for h in recent), 'exporters': len(flows), 'server': dict(_SERVER),
+           'recent': len(recent), 'recentCrit': sum(h['status'] == 'crit' for h in recent), 'exporters': len(flows), 'agents': _agents(), 'server': dict(_SERVER),
            'stale': bool(s['public'] and any(now_ms - (x['fetchedAt'] or 0) > STALE_MS for x in lists if x['key'] in PUBLIC))}
     if admin:
         out['manual'] = storage.threat_list_text('manual')

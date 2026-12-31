@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.9.2'
+AGENT_VERSION = '1.10.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -1673,7 +1673,9 @@ foreach ($p in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName Anti
 }
 $r.av = $av
 $m = Get-MpComputerStatus
-if ($m) { $r.defender = [ordered]@{ rtp = [bool]$m.RealTimeProtectionEnabled; enabled = [bool]$m.AntivirusEnabled; sigAgeDays = [int]$m.AntivirusSignatureAge } }
+if ($m) { $r.defender = [ordered]@{ tamper = [bool]$m.IsTamperProtected; rtp = [bool]$m.RealTimeProtectionEnabled; enabled = [bool]$m.AntivirusEnabled; sigAgeDays = [int]$m.AntivirusSignatureAge } }
+$mp = Get-MpPreference
+if ($m -and $m.AntivirusEnabled -and $mp) { $r.protect = [ordered]@{ folder = [int]$mp.EnableControlledFolderAccess; pua = [int]$mp.PUAProtection; network = [int]$mp.EnableNetworkProtection } }
 $fw = @()
 try { foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) { $fw += [ordered]@{ name = [string]$p.Name; enabled = ([string]$p.Enabled -eq 'True') } } } catch {}
 if ($fw.Count -eq 0) {
@@ -1886,6 +1888,430 @@ def _logged_in_user():
     except Exception:
         pass
     return os.environ.get('USERNAME') or os.environ.get('USER')
+
+
+# ---------------------------------------------------------------- PC 위험 감시 (1.10.0, 2026-12-31)
+# 사용자 요청: "에이전트로 PC에 악성코드나 악성 프로그램, 랜섬웨어 ... 감시" 1단계 = 보기만.
+# 에이전트는 일반 사용자 권한이라 백신을 대신하지 않는다: 백신(Defender)이 남긴 기록, 백신이 켜져 있는지, 금지
+# 프로그램 실행, 새로 등록된 자동 실행, 악성 IP와의 통신을 보고 "사실"만 보낸다. 위험한지는 서버(collector/pc_watch.py)가 정한다.
+# 직원 PC라서 해당하는 것만 보낸다 -- 실행한 프로그램 전체나 접속한 주소 전체는 서버로 보내지 않는다.
+# 서버가 보고 응답에 watch를 실어 줄 때만 동작한다(옛 서버에서는 아무것도 하지 않음).
+WATCH_SEC = 20
+WATCH_LOG_SEC = 60
+WATCH_AUTORUN_SEC = 1800
+WATCH_REPEAT_SEC = 3600
+WATCH_MAX_QUEUE = 200
+WATCH_DEFENDER_LOG = 'Microsoft-Windows-Windows Defender/Operational'
+# 탐지 1006/1116, 치료 1007/1117, 치료 실패 1008/1118/1119, 의심 행동 1015, 실시간 보호 등 끔 5001/5010/5012,
+# 설정 변경 5007(제외 항목 추가만 보냄), 랜섬웨어 보호(제어된 폴더 액세스)가 막음 1123
+WATCH_DEFENDER_IDS = (1006, 1007, 1008, 1015, 1116, 1117, 1118, 1119, 1123, 5001, 5007, 5010, 5012)
+_WATCH_SIGN_PS = r'''
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$out = @()
+foreach ($p in ($env:INFRASIGHT_WATCH_PATHS -split '\|')) {
+  if (-not $p) { continue }
+  $t = $p
+  if ($p -like '*.lnk') { $t = [string](New-Object -ComObject WScript.Shell).CreateShortcut($p).TargetPath }
+  $o = [ordered]@{ path = $p; target = $t; exists = [bool]($t -and (Test-Path -LiteralPath $t)) }
+  if ($o.exists) { $s = Get-AuthenticodeSignature -LiteralPath $t; $o.sig = [string]$s.Status; if ($s.SignerCertificate) { $o.signer = $s.SignerCertificate.GetNameInfo('SimpleName', $false) } }
+  $out += $o
+}
+ConvertTo-Json -InputObject @($out) -Compress
+'''
+
+
+def antivirus_health():
+    """Windows 보안 센터가 보는 백신 상태 -> 'good' / 'poor'(꺼짐·오래됨) / 'snooze' / None(알 수 없음). 알약 같은 다른 백신도 포함."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        h = ctypes.c_int(-1)
+        if ctypes.windll.wscapi.WscGetSecurityProviderHealth(4, ctypes.byref(h)) != 0:
+            return None
+        return {0: 'good', 2: 'poor', 3: 'snooze'}.get(h.value)
+    except Exception:
+        return None
+
+
+def parse_defender_events(xml):
+    """wevtutil XML(이벤트가 이어 붙은 것) -> [{'id','rec','ts','data'}], 오래된 것부터."""
+    import re
+    import xml.etree.ElementTree as ET
+    from datetime import datetime, timezone
+    out = []
+    for block in re.findall(r'<Event [\s\S]*?</Event>', xml or ''):
+        try:
+            root = ET.fromstring(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', block))
+            ns = {'e': root.tag[1:].split('}')[0]}
+            sysn = root.find('e:System', ns)
+            when = sysn.find('e:TimeCreated', ns).get('SystemTime')
+            ts = datetime.strptime(when[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc).timestamp()
+            data = {d.get('Name'): (d.text or '').strip()[:400] for d in root.findall('e:EventData/e:Data', ns) if d.get('Name')}
+            out.append({'id': int(sysn.find('e:EventID', ns).text), 'rec': int(sysn.find('e:EventRecordID', ns).text), 'ts': int(ts * 1000), 'data': data})
+        except Exception:
+            continue
+    return sorted(out, key=lambda e: e['rec'])
+
+
+def defender_watch_event(ev):
+    """Defender 기록 1건 -> 보낼 이벤트 또는 None(보낼 필요 없는 설정 변경)."""
+    d, i = ev['data'], ev['id']
+    if i in (5001, 5010, 5012):
+        return {'kind': 'avoff', 'key': 'avoff:defender', 'ts': ev['ts'], 'data': {'eventId': i}}
+    if i == 5007:
+        new = d.get('New Value') or ''
+        if '\\Exclusions\\' not in new:
+            return None
+        what = new.split('\\Exclusions\\', 1)[1].rsplit(' = ', 1)[0]
+        return {'kind': 'exclusion', 'key': 'exclusion:' + what.lower(), 'ts': ev['ts'], 'data': {'what': what}}
+    if i == 1123:
+        return {'kind': 'ransom', 'key': 'ransom:' + (d.get('Process Name') or '?').lower(), 'ts': ev['ts'],
+                'data': {'path': d.get('Path'), 'process': d.get('Process Name'), 'user': d.get('User')}}
+    data = {'eventId': i, 'threat': d.get('Threat Name'), 'severity': d.get('Severity Name'), 'category': d.get('Category Name'), 'path': d.get('Path'),
+            'process': d.get('Process Name'), 'user': d.get('Detection User') or d.get('User'), 'action': d.get('Action Name'), 'error': d.get('Error Code')}
+    key = d.get('Detection ID') or f"{d.get('Threat Name')}|{d.get('Path')}"
+    return {'kind': 'malware', 'key': 'malware:' + key, 'ts': ev['ts'], 'data': {k: v for k, v in data.items() if v}}
+
+
+def autorun_key(where, name, command):
+    """같은 항목인지 비교하는 이름표. 프로그램이 업데이트되며 바뀌는 버전·GUID·계정 번호는 지워서 매번 "새 항목"이 되지 않게 한다."""
+    import re
+    s = f'{where}|{name}|{command}'.lower()
+    s = re.sub(r'\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?', '#', s)
+    s = re.sub(r's-1-5-21(-\d+)+', '#', s)
+    s = re.sub(r'\d+(\.\d+)+', '#', s)
+    return re.sub(r'_[0-9a-f]{4,8}(?=\||$)', '_#', s)
+
+
+def autorun_exe(command):
+    """자동 실행 명령에서 파일 경로만."""
+    import re
+    c = os.path.expandvars(str(command or '').strip())
+    if c.lower().startswith('\\systemroot\\'):
+        c = os.path.expandvars('%SystemRoot%') + c[11:]
+    elif c.lower().startswith('system32\\'):
+        c = os.path.join(os.path.expandvars('%SystemRoot%'), c)
+    if c.startswith('"'):
+        return c[1:].split('"')[0]
+    m = re.match(r'(.+?\.(?:exe|com|scr|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|dll|lnk|msc))(?=[\s,"]|$)', c, re.I)
+    return m.group(1) if m else c.split(' ')[0]
+
+
+def autorun_items(tasks=True):
+    """이 PC에서 자동으로 실행되게 등록된 것 -> [(where, name, command)]. 이 에이전트 자신은 뺀다. 읽지 못한 종류는 None 대신 빠진다."""
+    if not IS_WINDOWS:
+        return []
+    out = []
+    run = r'Software\Microsoft\Windows\CurrentVersion\Run'
+    wow = r'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    for hive, base in ((winreg.HKEY_CURRENT_USER, run), (winreg.HKEY_LOCAL_MACHINE, run), (winreg.HKEY_LOCAL_MACHINE, wow)):
+        for path in (base, base + 'Once'):
+            try:
+                with winreg.OpenKey(hive, path) as k:
+                    for i in range(winreg.QueryInfoKey(k)[1]):
+                        n, v, _ = winreg.EnumValue(k, i)
+                        out.append(('run', n, str(v)))
+            except OSError:
+                pass
+    for var in ('APPDATA', 'ProgramData'):
+        d = os.path.join(os.environ.get(var) or '', r'Microsoft\Windows\Start Menu\Programs\Startup')
+        try:
+            out += [('startup', f, os.path.join(d, f)) for f in os.listdir(d) if f.lower() != 'desktop.ini']
+        except OSError:
+            pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Services') as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    name = winreg.EnumKey(root, i)
+                    with winreg.OpenKey(root, name) as k:
+                        # 자동 시작(2)하는 프로그램 서비스만 -- 드라이버(1, 2)와 수동 시작은 제외
+                        if winreg.QueryValueEx(k, 'Start')[0] == 2 and winreg.QueryValueEx(k, 'Type')[0] & 0x30:
+                            out.append(('service', name, str(winreg.QueryValueEx(k, 'ImagePath')[0])))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if tasks:
+        import csv
+        for r in csv.reader(_run_text(['schtasks', '/query', '/fo', 'csv', '/v', '/nh'], timeout=60).splitlines()):
+            if len(r) > 8 and r[1].startswith('\\') and '\\' in r[8]:
+                out.append(('task', r[1], r[8]))
+    mine = _agent_install_dir().lower()
+    return [x for x in dict.fromkeys(out) if mine not in x[2].lower() and 'infrasight' not in x[1].lower()]
+
+
+def file_signatures(paths):
+    """파일 서명 확인 -> {경로: {'target','exists','sig','signer'}}. 새 항목이 생겼을 때만 부른다."""
+    paths = [p for p in dict.fromkeys(paths) if p and '|' not in p][:30]
+    if not paths:
+        return {}
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', _WATCH_SIGN_PS], capture_output=True, timeout=90,
+                           env=dict(os.environ, INFRASIGHT_WATCH_PATHS='|'.join(paths)), creationflags=subprocess.CREATE_NO_WINDOW)
+        return {x['path']: x for x in json.loads(r.stdout.decode('utf-8', 'replace').strip().lstrip('\ufeff') or '[]')}
+    except Exception:
+        return {}
+
+
+def file_product_name(path):
+    """exe 속성의 제품 이름과 설명 -- 파일 이름을 바꿔 실행해도 알아보려고. 없으면 ''."""
+    try:
+        import ctypes
+        v = ctypes.windll.version
+        n = v.GetFileVersionInfoSizeW(ctypes.c_wchar_p(path), None)
+        if not n:
+            return ''
+        buf = ctypes.create_string_buffer(n)
+        if not v.GetFileVersionInfoW(ctypes.c_wchar_p(path), 0, n, buf):
+            return ''
+        p, size = ctypes.c_void_p(), ctypes.c_uint()
+        if not v.VerQueryValueW(buf, ctypes.c_wchar_p('\\VarFileInfo\\Translation'), ctypes.byref(p), ctypes.byref(size)) or size.value < 4:
+            return ''
+        lang, code = ctypes.cast(p, ctypes.POINTER(ctypes.c_ushort * 2)).contents
+        out = []
+        for f in ('ProductName', 'FileDescription'):
+            if v.VerQueryValueW(buf, ctypes.c_wchar_p(f'\\StringFileInfo\\{lang:04x}{code:04x}\\{f}'), ctypes.byref(p), ctypes.byref(size)) and size.value:
+                out.append(ctypes.wstring_at(p, size.value).rstrip('\0').strip())
+        return ' / '.join(dict.fromkeys(x for x in out if x))
+    except Exception:
+        return ''
+
+
+class SecurityWatch:
+    """백그라운드 스레드 하나로 돈다. 보낼 것은 서버가 받았다고 할 때까지 watch.json에 남겨 둔다(PC를 꺼도 잃지 않게)."""
+
+    def __init__(self, server, token, on_av_change=None, path=None):
+        self.server, self.token, self.on_av_change = server, token, on_av_change
+        self.path = path or os.path.join(_agent_install_dir(), 'watch.json')
+        self.lock = threading.Lock()
+        self.cfg = None
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                self.state = json.load(f)
+            if not isinstance(self.state, dict):
+                raise ValueError
+        except Exception:
+            self.state = {}
+        self.queue = [e for e in self.state.get('queue') or [] if isinstance(e, dict)]
+        self.nets, self.nets_rev = {}, None
+        self.av_last, self.av_seen = None, 0
+        self.running, self.products, self.reported = set(), {}, {}
+        self.next_log = self.next_auto = self.next_tasks = 0
+
+    # -- 서버와 주고받기
+    def configure(self, cfg):
+        self.cfg = cfg if isinstance(cfg, dict) else None
+
+    def pending(self):
+        with self.lock:
+            return [dict(e) for e in self.queue[:50]]
+
+    def sent(self, n):
+        if n:
+            with self.lock:
+                del self.queue[:n]
+            self.save()
+
+    def add(self, ev):
+        with self.lock:
+            if len(self.queue) < WATCH_MAX_QUEUE:
+                self.queue.append(ev)
+
+    def save(self):
+        try:
+            with self.lock:
+                text = json.dumps(dict(self.state, queue=self.queue), ensure_ascii=False)
+            tmp = self.path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(text)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def _once(self, key, now):
+        """같은 내용은 한 시간에 한 번만."""
+        if now - self.reported.get(key, 0) < WATCH_REPEAT_SEC:
+            return False
+        if len(self.reported) > 2000:
+            self.reported.clear()
+        self.reported[key] = now
+        return True
+
+    # -- 확인하는 것들
+    def _log(self, query, count):
+        r = subprocess.run(['wevtutil', 'qe', WATCH_DEFENDER_LOG, f'/q:{query}', '/f:XML', '/uni:true', '/rd:true', f'/c:{count}'],
+                           capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        return parse_defender_events(r.stdout.decode('utf-16', 'replace')) if r.returncode == 0 else []
+
+    def check_defender(self):
+        newest = self._log('*', 1)
+        if not newest:
+            return
+        newest, last = newest[0]['rec'], self.state.get('defenderRec')
+        if last == newest:
+            return
+        ids = ' or '.join(f'EventID={i}' for i in WATCH_DEFENDER_IDS)
+        if last is None or newest < last:       # 처음이거나 로그가 새로 만들어짐: 최근 7일의 탐지만
+            ids = ' or '.join(f'EventID={i}' for i in WATCH_DEFENDER_IDS if i < 1100 or 1116 <= i <= 1119)
+            q = f'*[System[({ids}) and TimeCreated[timediff(@SystemTime) <= 604800000]]]'
+        else:
+            q = f'*[System[({ids}) and (EventRecordID>{int(last)})]]'
+        for ev in self._log(q, 100):
+            out = defender_watch_event(ev)
+            if out:
+                self.add(out)
+                if out['kind'] == 'avoff' and self.on_av_change:
+                    self.on_av_change()
+        self.state['defenderRec'] = newest
+        self.save()
+
+    def check_av(self, now):
+        h = antivirus_health()
+        if h is None:
+            return
+        self.av_seen = self.av_seen + 1 if h == self.av_last else 1
+        self.av_last = h
+        if self.av_seen == 3 and h != self.state.get('av'):     # 백신이 업데이트되며 잠깐 바뀌는 것은 넘긴다(20초 x 3)
+            before, self.state['av'] = self.state.get('av'), h
+            if before is not None or h != 'good':
+                self.add({'kind': 'av', 'key': 'av:health', 'ts': int(now * 1000), 'data': {'health': h}})
+                if self.on_av_change:
+                    self.on_av_change()                          # 어떤 백신이 꺼졌는지는 보안 점검이 알려준다
+            self.save()
+
+    def check_forbidden(self, words, now):
+        words = [str(w).lower() for w in words or [] if w]
+        if not words:
+            self.running.clear()
+            return
+        alive, found = set(), False
+        for p in psutil.process_iter(['pid', 'name', 'create_time']):
+            i = p.info
+            ident = (i['pid'], i['create_time'])
+            alive.add(ident)
+            if ident in self.running or not i['name']:
+                continue
+            exe = product = ''
+            try:
+                exe = p.exe()
+            except Exception:
+                pass
+            if exe:
+                if len(self.products) > 3000:
+                    self.products.clear()
+                if exe not in self.products:
+                    self.products[exe] = file_product_name(exe)
+                product = self.products[exe]
+            word = next((w for w in words if w in i['name'].lower() or w in product.lower()), None)
+            if word and self._once('run:' + i['name'].lower(), now):
+                user = None
+                try:
+                    user = p.username()
+                except Exception:
+                    pass
+                self.add({'kind': 'forbidden', 'key': 'forbidden:' + i['name'].lower(), 'ts': int((i['create_time'] or now) * 1000),
+                          'data': {'process': i['name'], 'product': product[:200], 'path': exe, 'user': user, 'word': word}})
+                found = True
+        self.running = alive
+        if found:
+            self.save()
+
+    def check_autoruns(self, now):
+        tasks = now >= self.next_tasks
+        if tasks:
+            self.next_tasks = now + WATCH_AUTORUN_SEC
+        items = autorun_items(tasks)
+        known = self.state.get('autoruns')
+        keys = {autorun_key(*x): x for x in items}
+        if known is None:
+            if tasks and any(x[0] == 'task' for x in items):     # 처음에는 지금 있는 것을 기준으로 삼는다
+                self.state['autoruns'] = sorted(keys)
+                self.add({'kind': 'baseline', 'key': 'baseline', 'ts': int(now * 1000), 'data': {'count': len(keys)}})
+                self.save()
+            return
+        have = set(known)
+        fresh = [(k, x) for k, x in keys.items() if k not in have][:30]
+        if not fresh:
+            return                                               # 없어진 항목은 그대로 기억한다(다시 생겨도 같은 항목)
+        files = {k: autorun_exe(x[2]) for k, x in fresh}
+        sigs = file_signatures(files.values())
+        for k, (where, name, command) in fresh:
+            s = sigs.get(files[k]) or {}
+            self.add({'kind': 'autorun', 'key': 'autorun:' + k[:300], 'ts': int(now * 1000),
+                      'data': {'where': where, 'name': name[:200], 'command': command[:400], 'file': s.get('target') or files[k],
+                               'exists': s.get('exists'), 'sig': s.get('sig'), 'signer': s.get('signer')}})
+        self.state['autoruns'] = sorted(have | {k for k, _ in fresh})
+        self.save()
+
+    def load_threats(self, rev):
+        r = _http_post_json(self.server, '/api/pc-agent/threat-list', {'token': self.token}, timeout=20)
+        nets = {}
+        for n in r.get('nets') or []:
+            addr, _, plen = str(n).partition('/')
+            a, b, c, d = (int(x) for x in addr.split('.'))
+            nets.setdefault(int(plen or 32), set()).add(a << 24 | b << 16 | c << 8 | d)
+        self.nets, self.nets_rev = nets, r.get('rev') or rev
+
+    def is_threat(self, ip):
+        try:
+            a, b, c, d = (int(x) for x in ip.split('.'))
+        except ValueError:
+            return False
+        v = a << 24 | b << 16 | c << 8 | d
+        return any(v >> (32 - p) << (32 - p) in nets for p, nets in self.nets.items())
+
+    def check_threats(self, rev, now):
+        if not rev:
+            self.nets, self.nets_rev = {}, None
+            return
+        if rev != self.nets_rev:
+            self.load_threats(rev)
+        conns = psutil.net_connections('tcp4')
+        listening = {c.laddr.port for c in conns if c.status == 'LISTEN'}
+        for c in conns:
+            if not c.raddr or c.status not in ('ESTABLISHED', 'SYN_SENT') or not self.is_threat(c.raddr.ip):
+                continue
+            try:
+                name = psutil.Process(c.pid).name() if c.pid else None
+            except psutil.Error:
+                name = None
+            if self._once(f'threat:{c.raddr.ip}:{name}', now):
+                self.add({'kind': 'threat', 'key': f'threat:{c.raddr.ip}', 'ts': int(now * 1000),
+                          'data': {'remote': c.raddr.ip, 'local': c.laddr.ip, 'process': name, 'inbound': c.laddr.port in listening}})
+
+    def step(self, now=None):
+        cfg = self.cfg
+        if not cfg or not IS_WINDOWS:
+            return
+        now = now or time.time()
+
+        def guard(fn, *a):
+            global _LAST_ERROR
+            try:
+                fn(*a)
+            except Exception as e:          # 하나가 실패해도 나머지는 계속
+                _LAST_ERROR = f'watch {fn.__name__}: {e}'[:300]
+        if cfg.get('av'):
+            guard(self.check_av, now)
+            if now >= self.next_log:
+                self.next_log = now + WATCH_LOG_SEC
+                guard(self.check_defender)
+        guard(self.check_forbidden, cfg.get('forbidden'), now)
+        guard(self.check_threats, cfg.get('threatRev'), now)
+        if cfg.get('autorun') and now >= self.next_auto:
+            self.next_auto = now + 300
+            guard(self.check_autoruns, now)
+
+    def start(self):
+        def loop():
+            while True:
+                self.step()
+                time.sleep(WATCH_SEC)
+        if IS_WINDOWS:
+            threading.Thread(target=loop, name='watch', daemon=True).start()
 
 
 class PcMonitor:
@@ -2338,6 +2764,8 @@ def run_pc(server, token):
     print(f'InfraSight PC agent -> {server} (1분마다 요약 보고)')
     cleanup_update_leftovers()
     mon = PcMonitor(server, token)
+    watch = SecurityWatch(server, token, on_av_change=lambda: mon.maybe_start_posture(force=True))
+    watch.start()
     psutil.cpu_percent(None)
     mon._disk_busy()
     next_report = time.time() + 5   # 시작 직후 첫 보고(서버에 바로 나타나게)
@@ -2359,7 +2787,13 @@ def run_pc(server, token):
             next_report = time.time() + PC_REPORT_INTERVAL
             try:
                 rep = mon.build_report()
+                wev = watch.pending()
+                if wev:
+                    rep['watchEvents'] = wev
                 resp = mon.send(rep)
+                if resp.get('ok'):
+                    watch.sent(len(wev))
+                    watch.configure(resp.get('watch'))
                 try:
                     pc_status_from_report(status, rep)
                     status['lastOkAt'] = time.time()

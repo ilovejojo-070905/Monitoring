@@ -34,6 +34,7 @@ _CHECK_REQ = {}       # pc_id -> ms (요청 시각)
 # 8MB씩 받지 않게 1분에 UPDATE_OFFERS_PER_MIN대까지만 안내하고, 안내한 PC는
 # UPDATE_REOFFER_SEC 동안 다시 안내하지 않는다(그 사이 교체·재시작이 끝남).
 AUTO_UPDATE_KEY = 'pc_agent_auto_update'
+ROLLOUT_KEY = 'pc_agent_rollout'
 UPDATE_OFFERS_PER_MIN = 20
 UPDATE_REOFFER_SEC = 600
 # 이 버전부터 에이전트가 자동 업데이트를 실제로 해낸다. 1.5.0/1.5.1은 교체 도우미가 예약 작업
@@ -112,6 +113,51 @@ def set_auto_update(enabled):
     storage.set_setting(AUTO_UPDATE_KEY, '1' if enabled else '0')
 
 
+# 시험 PC 먼저 (2026-12-31): 새 에이전트가 서버에 올라오면 고른 PC에만 먼저 보내고, 관리자가 "모든 PC에 적용"을 눌러야
+# 나머지에 나간다.
+def rollout(exe_path=None):
+    """{'pilotFirst': bool, 'pilots': [pc_id], 'approved': '1.9.2' 또는 None}"""
+    try:
+        r = json.loads(storage.get_setting(ROLLOUT_KEY) or 'null')
+    except ValueError:
+        r = None
+    if isinstance(r, dict):
+        return {'pilotFirst': bool(r.get('pilotFirst', True)), 'pilots': [str(p) for p in r.get('pilots') or []], 'approved': r.get('approved')}
+    build = latest_build(exe_path) if exe_path else None
+    # 서버와 새 에이전트가 한꺼번에 설치됐을 수도 있으니, PC들이 이미 쓰고 있는 가장 높은 버전까지만 적용된 것으로 본다
+    used = max((v for v in (parse_version(p.get('agent_version')) for p in storage.list_pc_agents()) if v), default=None)
+    approved = build['version'] if build else None
+    if build and used and used < parse_version(build['version']):
+        approved = '.'.join(map(str, used))
+    r = {'pilotFirst': True, 'pilots': [], 'approved': approved}
+    if build:
+        storage.set_setting(ROLLOUT_KEY, json.dumps(r))
+    return r
+
+
+def set_rollout(exe_path, pilot_first=None, pilots=None, approve=False):
+    r = rollout(exe_path)
+    if pilot_first is not None:
+        r['pilotFirst'] = bool(pilot_first)
+    if pilots is not None:
+        known = {p['id'] for p in storage.list_pc_agents()}
+        r['pilots'] = [p for p in dict.fromkeys(map(str, pilots)) if p in known]
+    if approve:
+        build = latest_build(exe_path)
+        r['approved'] = build['version'] if build else r['approved']
+    storage.set_setting(ROLLOUT_KEY, json.dumps(r))
+    reset_update_offers()
+    return r
+
+
+def held_version(exe_path):
+    """시험 PC에만 보내고 있는 새 버전 또는 None."""
+    build, r = latest_build(exe_path), rollout(exe_path)
+    if not build or not r['pilotFirst'] or parse_version(build['version']) <= (parse_version(r['approved']) or (0,)):
+        return None
+    return build['version']
+
+
 def update_offer(pc_id, agent_version, exe_path, now=None):
     """이 PC에게 지금 업데이트를 안내할지 -> {version, sha256, size} 또는 None."""
     if not auto_update_enabled():
@@ -123,6 +169,8 @@ def update_offer(pc_id, agent_version, exe_path, now=None):
     if not build or parse_version(build['version']) <= mine:
         return None
     if mine >= SIGNED_UPDATE_MIN_AGENT and not build.get('sig'):
+        return None
+    if held_version(exe_path) and pc_id not in rollout(exe_path)['pilots']:
         return None
     now = now or time.time()
     with _LOCK:
@@ -157,8 +205,11 @@ def version_summary(exe_path):
             outdated += 1
             if pv < AUTO_UPDATE_MIN_AGENT:
                 manual += 1
+    ro = rollout(exe_path)
     return {'latestVersion': build['version'] if build else None, 'autoUpdate': auto_update_enabled(),
-            'signed': bool(build and build.get('sig')),
+            'signed': bool(build and build.get('sig')), 'held': held_version(exe_path), 'pilotFirst': ro['pilotFirst'],
+            'pcs': [{'id': p['id'], 'hostname': p.get('hostname'), 'version': ((_LATEST.get(p['id']) or {}).get('report') or {}).get('agentVersion') or p.get('agent_version'),
+                     'pilot': p['id'] in ro['pilots']} for p in storage.list_pc_agents()],
             'versions': dict(sorted(counts.items(), key=lambda kv: parse_version(kv[0]) or (0,), reverse=True)),
             'outdated': outdated, 'needsManual': manual,
             'minAutoVersion': '.'.join(map(str, AUTO_UPDATE_MIN_AGENT))}
