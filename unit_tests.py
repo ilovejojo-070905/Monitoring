@@ -1100,6 +1100,46 @@ def test_config_backup_diff():
         storage.delete_config_backups_for_device(dev)
 
 
+def test_config_backup_content_admin_only():
+    """설정 원문(Community·비밀번호 해시 포함)은 관리자만, 백업 기록 목록은 조회자도 본다"""
+    print('\n[test_config_backup_content_admin_only]')
+    undo = _ac_env()
+    try:
+        conn = storage.get_db()
+        conn.execute('INSERT INTO devices(id,category,name,mode,ip,token,fields,created_at) VALUES (?,?,?,?,?,?,?,?)',
+                     ('cb1', 'net', 'SW-1', 'ping', '192.0.2.1', None, '{}', 0))
+        conn.commit()
+        conn.close()
+        storage.save_config_backup('cb1', True, True, 'snmp-server community s3cret-old\n', 'h1', None)
+        time.sleep(0.01)
+        storage.save_config_backup('cb1', True, True, 'snmp-server community s3cret-new\n', 'h2', None)
+        bid = storage.load_config_backups('cb1')[0]['id']
+        base = '/api/devices/cb1/config-backups'
+        urls = [f'{base}/{bid}', f'{base}/{bid}/raw', f'{base}/{bid}/raw?download=1', f'{base}/diff?to={bid}',
+                '/api/config-backups/export.zip', '/api/config-backups/export.zip?device=cb1']
+        hdr = {}
+        for i, role in enumerate(('VIEWER', 'OPERATOR', 'ADMIN')):
+            name = f'unittest_cb_{role.lower()}'
+            storage.create_user(name, 'Unittest-Pass-123!', role)
+            c = _zt_client(name, role, f'127.0.0.{i + 10}')
+            res = [c.get(u) for u in urls]
+            if role == 'ADMIN':
+                check('CB1 관리자는 원문·비교·zip을 모두 받음', all(r.status_code == 200 for r in res), str([r.status_code for r in res]))
+            else:
+                check(f'CB2 {role}는 원문이 나가는 주소가 모두 403', all(r.status_code == 403 for r in res), str([r.status_code for r in res]))
+                check(f'CB3 {role}의 거부 응답에 원문이 없음', not any(b's3cret' in r.data for r in res))
+            lst = c.get(base)
+            check(f'CB4 {role}는 백업 기록 목록을 보고, 목록에는 원문이 없음',
+                  lst.status_code == 200 and len(lst.get_json()['backups']) == 2 and b's3cret' not in lst.data, str(lst.status_code))
+            token = storage.create_api_token(storage.get_user_by_username(name)['id'], 'cb', role, int(time.time() * 1000) + 3600000)[1]
+            hdr[role] = {'Authorization': f'Bearer {token}'}
+        anon = server.app.test_client()
+        check('CB5 조회자·운영자 API 토큰으로도 원문을 못 받음',
+              all(anon.get(u, headers=hdr[r]).status_code == 403 for u in urls for r in ('VIEWER', 'OPERATOR')))
+    finally:
+        undo()
+
+
 def test_config_backup_check_history():
     """H1~H3: "변경 없음/실패" 확인 기록을 기기당 CONFIG_BACKUP_CHECK_HISTORY개까지
     남기고(예전엔 1개만 남아 매시간 돈 게 안 보였음), 변경(내용) 행은 안 지운다."""
@@ -7769,7 +7809,7 @@ def main():
         test_hp_icfsensor_env, test_h3c_entity_env, test_entity_sensor_env, test_cisco_fru_env, test_foundry_chassis_env,
         test_vendor_profile_resolution, test_mib_standard_vs_vendor_separation, test_server_category_module_filter,
         test_compute_counter_delta, test_hc_counter_fallback_full_coverage, test_hc_counter_fallback_partial_coverage,
-        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3, test_report_clock,
+        test_sample_snmp_flags_low_confidence_traffic, test_poe_port_mapping, test_error_recent_increase, test_config_backup_diff, test_config_backup_content_admin_only, test_config_backup_files, test_prevent_idle_sleep, test_config_backup_check_history, test_prune_backups, test_agent_startup_task_check, test_pc_locator, test_arp_storage, test_pc_agents, test_pc_stage3, test_report_clock,
         test_related_network_failure_correlation,
         test_ack_then_recovery, test_ack_then_escalate_reopens, test_agent_mode_escalation,
         test_maintenance_suppresses_and_renotifies, test_escalation_tier_order_stable_across_enable_disable,

@@ -3604,8 +3604,10 @@ def api_list_config_backups(device_id):
     return jsonify({'backups': out, 'fileDir': config_backup.backup_file_dir(device_row['name'])})
 
 
+# 설정 원문에는 SNMP Community와 비밀번호 해시가 그대로 들어 있어, 내용이 나가는 네 곳(단건·비교·
+# 보기/다운로드·zip)은 ADMIN 전용이다. 백업 시각/성공 여부만 주는 위 목록은 VIEWER도 본다.
 @app.get('/api/devices/<device_id>/config-backups/<int:backup_id>')
-@require_role('VIEWER')
+@require_role('ADMIN')
 def api_get_config_backup(device_id, backup_id):
     row = storage.get_config_backup(backup_id)
     if not row or row['device_id'] != device_id:
@@ -3614,7 +3616,7 @@ def api_get_config_backup(device_id, backup_id):
 
 
 @app.get('/api/devices/<device_id>/config-backups/diff')
-@require_role('VIEWER')
+@require_role('ADMIN')
 def api_diff_config_backups(device_id):
     """두 백업 버전 비교(?to=<id>[&from=<id>][&full=1]). from을 안 주면 to
     바로 이전 버전과 비교. 같은 장비의 백업끼리만 비교할 수 있다(다른
@@ -3641,7 +3643,7 @@ def api_diff_config_backups(device_id):
 
 
 @app.get('/api/devices/<device_id>/config-backups/<int:backup_id>/raw')
-@require_role('VIEWER')
+@require_role('ADMIN')
 def api_get_config_backup_raw(device_id, backup_id):
     # 새 탭으로 열면 평문 설정 파일 그대로 보이게(JSON으로 안 감쌈) --
     # 프론트에서 별도 모달을 만들지 않고 window.open()만으로 "보기/저장"이
@@ -3667,11 +3669,10 @@ def api_get_config_backup_raw(device_id, backup_id):
 
 
 @app.get('/api/config-backups/export.zip')
-@require_role('VIEWER')
+@require_role('ADMIN')
 def api_export_config_backups_zip():
-    """전체(또는 ?device=<id> 한 장비) config 백업을 zip 하나로. 각 버전은
-    이미 /raw로 VIEWER가 하나씩 받을 수 있는 것과 같은 범위라 권한도 같게
-    두되, 한 번에 전부 가져가는 동작이라 감사 로그는 남긴다."""
+    """전체(또는 ?device=<id> 한 장비) config 백업을 zip 하나로. 권한은 /raw와
+    같은 ADMIN이고, 한 번에 전부 가져가는 동작이라 감사 로그도 남긴다."""
     device_id = request.args.get('device') or None
     if device_id is not None and not storage.load_device(device_id):
         return jsonify({'error': 'device not found'}), 404

@@ -1622,6 +1622,8 @@ function applyRoleUI(){
   // permanently hide the option even for a real admin.
   const adminOpt = $('#u-role-admin-opt');
   if(adminOpt) adminOpt.style.display = isAdmin ? '' : 'none';
+  const cfgZip = $('#cfgbk-zip-all');
+  if(cfgZip) cfgZip.style.display = isAdmin ? 'inline-flex' : 'none';
   // 등록된 네트워크 장비를 엑셀로 내보내는 기능은 SNMP Community(사실상
   // 비밀번호)가 평문으로 담긴 파일을 만들어내므로 일괄 등록보다 더 민감하다
   // -- ADMIN만 보이게 한다 (서버 쪽도 @require_role('ADMIN')으로 동일하게
@@ -3606,6 +3608,8 @@ function configBackupCardHtml(e){
   // 내용이 저장된 버전(최초 백업 + 실제 변경분)만 비교 대상 -- "변경없음"/실패 행엔 내용이 없다.
   const contentBackups = backups.filter(b=>b.success && b.changed);
   const settings = CONFIG_BACKUP_SETTINGS;
+  // 설정 원문(보기/다운로드/비교/zip)은 SNMP Community 등이 들어 있어 관리자만 -- 서버도 ADMIN만 허용한다.
+  const canRead = CURRENT_ROLE === 'ADMIN';
   const subText = settings
     ? (settings.enabled ? `전역 설정: ${settings.intervalHours}시간마다 자동 백업, 변경 시 알림` : '전역 설정에서 꺼져 있습니다 -- 등록 화면에서 켤 수 있습니다')
     : '등록된 SSH/Telnet 계정으로 설정을 가져옵니다';
@@ -3631,12 +3635,13 @@ function configBackupCardHtml(e){
       <div class="card-head" style="align-items:center;flex-wrap:wrap;gap:10px">
         <div><h3>설정(config) 자동 백업</h3><span class="sub">${subText}</span></div>
         <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
-          ${contentBackups.length ? `<a class="btn" href="/api/config-backups/export.zip?device=${encodeURIComponent(e.id)}" download data-cfgbk-zip title="이 장비의 모든 백업 버전(${contentBackups.length}개)을 zip 하나로 내려받기" style="font-size:13px;padding:6px 12px;text-decoration:none;display:inline-flex;align-items:center;gap:5px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>전체 버전 zip</a>` : ''}
+          ${canRead && contentBackups.length ? `<a class="btn" href="/api/config-backups/export.zip?device=${encodeURIComponent(e.id)}" download data-cfgbk-zip title="이 장비의 모든 백업 버전(${contentBackups.length}개)을 zip 하나로 내려받기" style="font-size:13px;padding:6px 12px;text-decoration:none;display:inline-flex;align-items:center;gap:5px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>전체 버전 zip</a>` : ''}
           ${CURRENT_ROLE_RANK >= 1 ? `<button type="button" class="btn" data-cfgbk-run="${e.id}" ${CONFIG_BACKUP_INFLIGHT.has(e.id)?'disabled':''} style="font-size:13px;padding:6px 12px">${CONFIG_BACKUP_INFLIGHT.has(e.id)?'백업 중...':'지금 백업'}</button>` : ''}
         </span>
       </div>
       ${CONFIG_BACKUP_FILEDIR[e.id] ? `<div style="font-size:13px;color:var(--text-dim);display:flex;gap:6px;align-items:baseline;min-width:0" title="설정이 바뀔 때마다 이 폴더에 장비명_날짜-시각.cfg 파일로도 저장됩니다 (InfraSight 서버 PC 기준 경로)"><span style="flex:none">파일 저장 위치</span><span class="mono" style="overflow-x:auto;white-space:nowrap;color:var(--text)">${escapeHtml(CONFIG_BACKUP_FILEDIR[e.id])}</span></div>` : ''}
       ${checkLine}
+      ${!canRead && contentBackups.length ? '<div style="font-size:13px;color:var(--text-dim);margin-top:2px">설정 내용은 관리자만 볼 수 있습니다</div>' : ''}
       <span id="cfgbk-run-error-${e.id}" style="color:var(--crit);font-size:13px"></span>
       <div data-scroll-key="cfgbk-list-${e.id}" style="max-height:160px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;margin-top:8px">
         ${backups.length ? backups.map(b=>`
@@ -3644,9 +3649,9 @@ function configBackupCardHtml(e){
             <span class="mono">${fmtWhen(b.captured_at)}</span>
             <span style="display:flex;align-items:center;gap:8px;min-width:0">
               ${configBackupStatusPill(b)}
-              ${(b.success && b.changed) ? `<a href="/api/devices/${encodeURIComponent(e.id)}/config-backups/${b.id}/raw" target="_blank" rel="noopener" style="color:var(--info);text-decoration:none">보기</a>
+              ${(canRead && b.success && b.changed) ? `<a href="/api/devices/${encodeURIComponent(e.id)}/config-backups/${b.id}/raw" target="_blank" rel="noopener" style="color:var(--info);text-decoration:none">보기</a>
                 <a href="/api/devices/${encodeURIComponent(e.id)}/config-backups/${b.id}/raw?download=1" download title="이 버전을 .cfg 파일로 내려받기" style="color:var(--info);text-decoration:none;display:inline-flex;align-items:center;gap:3px"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>다운로드</a>` : ''}
-              ${(b.success && b.changed && contentBackups.some(x=>x.captured_at<b.captured_at)) ? `<a href="#" data-cfgdiff-dev="${escapeHtml(e.id)}" data-cfgdiff-to="${b.id}" style="color:var(--accent-2);text-decoration:none;font-weight:600">이전과 비교</a>` : ''}
+              ${(canRead && b.success && b.changed && contentBackups.some(x=>x.captured_at<b.captured_at)) ? `<a href="#" data-cfgdiff-dev="${escapeHtml(e.id)}" data-cfgdiff-to="${b.id}" style="color:var(--accent-2);text-decoration:none;font-weight:600">이전과 비교</a>` : ''}
               ${(!b.success && b.error) ? `<span style="color:var(--crit);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(b.error)}">${escapeHtml(b.error)}</span>` : ''}
             </span>
           </div>`).join('') : '<span style="font-size:13px;color:var(--text-faint)">아직 백업 기록이 없습니다 ("지금 백업"을 눌러보세요)</span>'}
@@ -6298,7 +6303,7 @@ function renderRegisterSkeleton(){
           <span id="cfgbk-settings-error" style="color:var(--crit);font-size:13px"></span>
           <span id="cfgbk-settings-saved" style="color:var(--good);font-size:13px"></span>
           <span style="flex:1"></span>
-          <a class="btn" href="/api/config-backups/export.zip" download data-cfgbk-zip title="모든 네트워크 장비의 config 백업 전체 버전을 장비별 폴더로 묶어 zip 하나로 내려받습니다" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>전체 장비 백업 zip 다운로드</a>
+          <a class="btn" id="cfgbk-zip-all" href="/api/config-backups/export.zip" download data-cfgbk-zip title="모든 네트워크 장비의 config 백업 전체 버전을 장비별 폴더로 묶어 zip 하나로 내려받습니다" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>전체 장비 백업 zip 다운로드</a>
         </div>
       </form>
       </div></div>
