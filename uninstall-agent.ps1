@@ -113,6 +113,23 @@ if (Test-Path $shortcut) {
 }
 
 Write-Step '[3/3] 설치 폴더 삭제'
+# 랜섬웨어 의심 감지(1.11.0)용 미끼 파일: 에이전트가 만든 그대로인 것만 지운다(내용이 다르면 남긴다).
+$decoyHash = '2DAB4935869C5B0CB5D40807CD24C703A24A8417476DA5A32C748EC3CC1A4B07'
+$decoyDirs = @([Environment]::GetFolderPath('MyDocuments'), [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyPictures'))
+$dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+$decoyDirs += $(if ($dl) { [Environment]::ExpandEnvironmentVariables($dl) } else { Join-Path $env:USERPROFILE 'Downloads' })
+$decoys = 0
+foreach ($d in ($decoyDirs | Where-Object { $_ } | Select-Object -Unique)) {
+    foreach ($n in @('!InfraSight-보안확인.doc', 'zz-InfraSight-보안확인.doc')) {
+        $f = Join-Path $d $n
+        if ((Test-Path -LiteralPath $f) -and (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -eq $decoyHash) {
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            $decoys++
+        }
+    }
+}
+if ($decoys) { Write-Ok "보안 확인용 숨김 파일 $($decoys)개 삭제됨" }
+
 $hadDir = Test-Path $installDir
 if ($hadDir) {
     # 방금 끈 프로그램의 파일 잠금이 풀리는 데 잠깐 걸릴 수 있어 몇 번 다시 시도한다.

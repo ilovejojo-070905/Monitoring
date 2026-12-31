@@ -63,7 +63,7 @@ else:
 # foundation an eventual auto-update feature would compare against; nothing
 # here downloads or applies updates yet, by design (see the directive this
 # was built from).
-AGENT_VERSION = '1.10.0'
+AGENT_VERSION = '1.11.0'
 
 _START_TIME = time.time()
 SILENT = False
@@ -1049,6 +1049,7 @@ def uninstall_agent():
     uninstall_startup()
     install_dir = _agent_install_dir()
     _stop_other_running_instances()
+    remove_canaries()       # 1.11.0: 문서 폴더 등에 만든 미끼 파일
     if IS_WINDOWS and getattr(sys, 'frozen', False):
         my_path = os.path.abspath(sys.executable)
         target = os.path.join(install_dir, 'InfraSightAgent.exe')
@@ -2080,6 +2081,324 @@ def file_product_name(path):
         return ''
 
 
+# ---------------------------------------------------------------- 랜섬웨어 의심 감지 (1.11.0, 2026-12-31, 2단계)
+# 1) 미끼 파일: 문서·바탕 화면·사진·다운로드 폴더에 숨김 파일을 두고 5초마다 크기와 시각만 본다. 사람이 건드릴 일이 없는
+#    파일이라 내용이나 확장자가 바뀌면 랜섬웨어를 의심한다. 2) 그 폴더들에서 문서 파일의 확장자가 짧은 시간에 여러 개
+#    똑같이 바뀌는지 본다. 파일 이름과 내용은 서버로 보내지 않고 개수와 새 확장자만 보낸다. 여기서 막지는 않는다.
+CANARY_SEC = 5
+CANARY_FIRST, CANARY_LAST = '!InfraSight-보안확인.doc', 'zz-InfraSight-보안확인.doc'
+RENAME_COUNT = 20
+RENAME_WINDOW_SEC = 60
+_KNOWN_FOLDERS = {'documents': '{FDD39AD0-238F-46AF-ADB4-6C85480369C7}', 'desktop': '{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}',
+                  'pictures': '{33E28130-4E1E-4676-835A-98395C3BC3BB}', 'downloads': '{374DE290-123F-4565-9164-39C4925E467B}'}
+_DOC_EXT = frozenset('doc docx docm xls xlsx xlsm ppt pptx hwp hwpx pdf txt rtf csv jpg jpeg png gif bmp heic tif tiff mp4 mov avi mp3 zip 7z rar dwg dxf psd ai eml msg pst mdb accdb sql odt ods'.split())
+# 사람이나 정상 프로그램이 바꾸는 확장자(백업, 압축, 내려받는 중, 임시 파일)
+_USUAL_EXT = _DOC_EXT | frozenset('bak old orig tmp temp part partial crdownload download gz bz2 xz tar zst webp avif svg jfif json xml html htm md log lnk url ini dat db'.split())
+
+
+def canary_content():
+    """모든 PC에서 똑같은 내용(OneDrive로 같은 폴더를 쓰는 PC끼리 서로 바뀐 것으로 보지 않게). 열면 Word에서 안내문이 보인다."""
+    text = ('InfraSight 보안 확인용 파일입니다. 랜섬웨어가 파일을 바꾸는지 알아보려고 회사 PC 관리 프로그램이 만들었습니다. '
+            '지우거나 고치지 말아 주세요. 개인 정보는 들어 있지 않습니다.')
+    body = ''.join(c if ord(c) < 128 else '\\u%d?' % (ord(c) if ord(c) < 32768 else ord(c) - 65536) for c in text)
+    head = ('{\\rtf1\\ansi\\ansicpg949\\deff0{\\fonttbl{\\f0 Malgun Gothic;}}\\f0\\fs22 ' + body + '\\par}').encode('ascii')
+    return head + b'\r\n' * ((20480 - len(head)) // 2)     # 너무 작은 파일은 건너뛰는 랜섬웨어가 있어 20KB로
+
+
+def known_folders():
+    """이 사용자의 문서·바탕 화면·사진·다운로드 폴더(OneDrive로 옮겨졌으면 옮겨진 곳)."""
+    if not IS_WINDOWS:
+        return {}
+    import ctypes
+    import uuid
+    out = {}
+    for name, guid in _KNOWN_FOLDERS.items():
+        p = ctypes.c_void_p()
+        try:
+            raw = (ctypes.c_ubyte * 16)(*uuid.UUID(guid).bytes_le)
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(raw), 0, None, ctypes.byref(p)) == 0 and p.value:
+                path = ctypes.wstring_at(p.value)
+                if os.path.isdir(path) and path not in out.values():
+                    out[name] = path
+        except Exception:
+            pass
+        finally:
+            if p.value:
+                ctypes.windll.ole32.CoTaskMemFree(p)
+    return out
+
+
+def canary_paths(folders):
+    out = [os.path.join(d, CANARY_FIRST) for d in folders.values()]
+    if folders.get('documents'):
+        out.append(os.path.join(folders['documents'], CANARY_LAST))
+    return out
+
+
+def _is_canary(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read(65536) == canary_content()
+    except OSError:
+        return False
+
+
+def remove_canaries(folders=None):
+    """우리가 만든 그대로인 미끼 파일만 지운다."""
+    n = 0
+    for p in canary_paths(known_folders() if folders is None else folders):
+        if os.path.exists(p) and _is_canary(p):
+            try:
+                os.remove(p)
+                n += 1
+            except OSError:
+                pass
+    return n
+
+
+def top_writers(seconds=1.0):
+    """지금 디스크에 가장 많이 쓰고 있는 프로그램 3개(추정용). 권한이 없어 못 읽는 프로그램은 빠진다."""
+    def snap():
+        out = {}
+        for p in psutil.process_iter(['pid', 'name']):
+            try:
+                out[p.pid] = (p.info['name'], p.io_counters().write_bytes, p)
+            except Exception:
+                continue
+        return out
+    a = snap()
+    time.sleep(seconds)
+    rows = []
+    for pid, (name, n, p) in snap().items():
+        d = n - a[pid][1] if pid in a else n
+        if d > 0 and pid != os.getpid():
+            rows.append((d, name, p))
+    out = []
+    for d, name, p in sorted(rows, key=lambda x: -x[0])[:3]:
+        try:
+            exe = p.exe()
+        except Exception:
+            exe = None
+        out.append({'name': name, 'path': exe, 'kb': round(d / 1024)})
+    return out
+
+
+class RenameCounter:
+    """문서 파일의 확장자가 똑같은 낯선 확장자로 바뀐 개수를 1분 창으로 센다."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hits, self.added, self.removed = {}, {}, {}
+
+    @staticmethod
+    def _ext(path):
+        return os.path.splitext(path)[1][1:].lower()
+
+    def _hit(self, old, new, now):
+        ext = self._ext(new)
+        if ext and ext not in _USUAL_EXT and self._ext(old) in _DOC_EXT and len(ext) <= 40:
+            q = self.hits.setdefault(ext, {})
+            q[old.lower()] = now
+
+    def feed(self, action, path, new=None, now=None):
+        now = now or time.time()
+        with self.lock:
+            if action == 'renamed':
+                self._hit(path, new, now)
+            elif action == 'added':          # "보고서.docx.잠김"을 새로 쓰고 "보고서.docx"를 지우는 방식
+                orig = os.path.splitext(path)[0].lower()
+                if self._ext(orig) in _DOC_EXT:
+                    if now - self.removed.get(orig, 0) < RENAME_WINDOW_SEC:
+                        self._hit(orig, path, now)
+                    else:
+                        self.added[orig] = (path, now)
+            elif action == 'removed':
+                k = path.lower()
+                if k in self.added and now - self.added[k][1] < RENAME_WINDOW_SEC:
+                    self._hit(path, self.added.pop(k)[0], now)
+                else:
+                    self.removed[k] = now
+            if len(self.added) > 5000 or len(self.removed) > 5000:
+                self.added = {k: v for k, v in self.added.items() if now - v[1] < RENAME_WINDOW_SEC}
+                self.removed = {k: v for k, v in self.removed.items() if now - v < RENAME_WINDOW_SEC}
+
+    def triggered(self, now=None):
+        """-> (확장자, 개수) 또는 None"""
+        now = now or time.time()
+        with self.lock:
+            for ext, q in list(self.hits.items()):
+                q = self.hits[ext] = {k: t for k, t in q.items() if now - t < RENAME_WINDOW_SEC}
+                if not q:
+                    del self.hits[ext]
+                elif len(q) >= RENAME_COUNT:
+                    n = len(q)
+                    del self.hits[ext]
+                    return ext, n
+        return None
+
+
+def watch_folder(path, feed, stop=None):
+    """폴더(하위 포함)의 파일 이름 변화를 feed(action, path, new)로. 끝날 때까지 돌아오지 않는다(전용 스레드)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.ReadDirectoryChangesW.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.CreateFileW(path, 1, 7, None, 3, 0x02000000, None)       # LIST_DIRECTORY, 공유 전부, OPEN_EXISTING, BACKUP_SEMANTICS
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise OSError(ctypes.get_last_error(), path)
+    buf, got = ctypes.create_string_buffer(65536), wintypes.DWORD()
+    try:
+        while not (stop and stop.is_set()):
+            if not k.ReadDirectoryChangesW(h, buf, len(buf), True, 0x1, ctypes.byref(got), None, None):   # FILE_NAME
+                raise OSError(ctypes.get_last_error(), path)
+            pos, old = 0, None
+            while got.value:
+                nxt, act, size = (int.from_bytes(buf.raw[pos + i:pos + i + 4], 'little') for i in (0, 4, 8))
+                name = os.path.join(path, buf.raw[pos + 12:pos + 12 + size].decode('utf-16-le', 'replace'))
+                if act == 4:
+                    old = name
+                elif act == 5 and old:
+                    feed('renamed', old, name)
+                    old = None
+                elif act in (1, 2):
+                    feed('added' if act == 1 else 'removed', name)
+                if not nxt:
+                    break
+                pos += nxt
+    finally:
+        k.CloseHandle(h)
+
+
+class RansomGuard:
+    """SecurityWatch가 갖고 있는다. state['canaries'] = {경로: [크기, 수정 시각]}, state['canaryRetry'] = {경로: 다시 만들 시각}"""
+
+    def __init__(self, watch, folders=None):
+        self.watch, self._folders = watch, folders
+        self.renames = RenameCounter()
+        self.watched = set()
+
+    def folders(self):
+        return known_folders() if self._folders is None else self._folders
+
+    def place(self, folders, now):
+        st = self.watch.state
+        have, retry = st.setdefault('canaries', {}), st.setdefault('canaryRetry', {})
+        first, blocked, changed = 'canaryPlaced' not in st, 0, False
+        for p in canary_paths(folders):
+            if p in have or now < retry.get(p, 0):
+                continue
+            try:
+                if not _is_canary(p):
+                    if os.path.exists(p):
+                        if p not in retry:
+                            continue             # 우리가 만든 적 없는 같은 이름의 파일은 건드리지 않는다
+                        os.remove(p)
+                    with open(p, 'xb') as f:
+                        f.write(canary_content())
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(ctypes.c_wchar_p(p), 0x2)      # 숨김
+                s = os.stat(p)
+                have[p] = [s.st_size, s.st_mtime_ns]
+                retry.pop(p, None)
+                changed = True
+            except OSError:
+                blocked += 1
+                retry[p] = now + 3600
+        if first or changed:
+            if first:
+                st['canaryPlaced'] = int(now)
+                self.watch.add({'kind': 'decoy', 'key': 'decoy', 'ts': int(now * 1000), 'data': {'count': len(have), 'blocked': blocked}})
+            self.watch.save()
+
+    def check(self, now):
+        """미끼 파일 확인 -> [(경로, 'changed'/'renamed'/'deleted', 새 확장자)]"""
+        have, out = self.watch.state.get('canaries') or {}, []
+        for p, (size, mtime) in list(have.items()):
+            d, name = os.path.split(p)
+            try:
+                s = os.stat(p)
+                if [s.st_size, s.st_mtime_ns] == [size, mtime]:
+                    continue
+                with open(p, 'rb') as f:
+                    same = f.read(65536) == canary_content()
+                if same:
+                    have[p] = [s.st_size, s.st_mtime_ns]
+                    continue
+                out.append((p, 'changed', None))
+            except FileNotFoundError:
+                try:
+                    near = [f for f in os.listdir(d) if f != name and f.lower().startswith(os.path.splitext(name)[0].lower())]
+                except OSError:
+                    continue                     # 폴더 자체가 안 보임(네트워크 폴더 끊김 등) -- 지워진 것이 아니다
+                out.append((p, 'renamed', os.path.splitext(near[0])[1][:40]) if near else (p, 'deleted', None))
+            except OSError:
+                continue                         # 다른 프로그램이 잠깐 잡고 있음 -- 다음에 다시
+            del have[p]
+            self.watch.state.setdefault('canaryRetry', {})[p] = now + (3600 if out[-1][1] == 'deleted' else 86400)
+        return out
+
+    def alarm(self, key, data, now):
+        try:
+            data['writers'] = top_writers()
+        except Exception:
+            pass
+        self.watch.add({'kind': 'ransomware', 'key': 'ransomware:' + key, 'ts': int(now * 1000), 'data': data})
+        self.watch.urgent = True
+
+    def step(self, now=None):
+        now = now or time.time()
+        st = self.watch.state
+        if not (self.watch.cfg or {}).get('canary'):
+            if self.watch.cfg is not None and st.get('canaries'):   # 관리자가 껐다: 만든 것을 치운다
+                remove_canaries(self.folders())
+                for k in ('canaries', 'canaryRetry', 'canaryPlaced'):
+                    st.pop(k, None)
+                self.watch.save()
+            return
+        hit = self.check(now)
+        bad = [h for h in hit if h[1] != 'deleted']
+        if bad:
+            self.alarm('canary', {'count': len(bad), 'how': bad[0][1], 'ext': next((h[2] for h in bad if h[2]), None),
+                                  'folders': sorted({os.path.basename(os.path.dirname(h[0])) for h in bad})}, now)
+        elif hit:
+            self.watch.add({'kind': 'decoygone', 'key': 'decoygone', 'ts': int(now * 1000), 'data': {'count': len(hit), 'folders': len({os.path.dirname(h[0]) for h in hit})}})
+        if hit:
+            self.watch.save()
+        r = self.renames.triggered(now)
+        if r and self.watch._once('ransom:' + r[0], now):
+            self.alarm('rename', {'ext': '.' + r[0], 'count': r[1]}, now)
+            self.watch.save()
+        folders = self.folders()
+        self.place(folders, now)
+        for d in folders.values():
+            if d not in self.watched:
+                self.watched.add(d)
+                threading.Thread(target=self._watch, args=(d,), name='watch-dir', daemon=True).start()
+
+    def _watch(self, d):
+        try:
+            watch_folder(d, self._feed)
+        except Exception:
+            time.sleep(300)                      # 폴더가 없어졌거나 끊김 -- 5분 뒤 다시 시작할 수 있게
+        self.watched.discard(d)
+
+    def _feed(self, action, path, new=None):
+        if (self.watch.cfg or {}).get('canary'):
+            self.renames.feed(action, path, new)
+
+    def loop(self):
+        global _LAST_ERROR
+        while True:
+            try:
+                self.step()
+            except Exception as e:
+                _LAST_ERROR = f'ransom guard: {e}'[:300]
+            time.sleep(CANARY_SEC)
+
+
 class SecurityWatch:
     """백그라운드 스레드 하나로 돈다. 보낼 것은 서버가 받았다고 할 때까지 watch.json에 남겨 둔다(PC를 꺼도 잃지 않게)."""
 
@@ -2100,6 +2419,8 @@ class SecurityWatch:
         self.av_last, self.av_seen = None, 0
         self.running, self.products, self.reported = set(), {}, {}
         self.next_log = self.next_auto = self.next_tasks = 0
+        self.urgent = False                 # 랜섬웨어 의심: 1분을 기다리지 않고 바로 보고
+        self.guard = RansomGuard(self)
 
     # -- 서버와 주고받기
     def configure(self, cfg):
@@ -2122,13 +2443,13 @@ class SecurityWatch:
 
     def save(self):
         try:
-            with self.lock:
+            with self.lock:                  # 감시 스레드가 둘이라 파일 쓰기까지 한 번에 하나씩
                 text = json.dumps(dict(self.state, queue=self.queue), ensure_ascii=False)
-            tmp = self.path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                f.write(text)
-            os.replace(tmp, self.path)
-        except OSError:
+                tmp = self.path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(text)
+                os.replace(tmp, self.path)
+        except (OSError, RuntimeError):      # RuntimeError: 쓰는 순간 다른 스레드가 값을 바꿈 -- 다음 저장 때 남는다
             pass
 
     def _once(self, key, now):
@@ -2312,6 +2633,7 @@ class SecurityWatch:
                 time.sleep(WATCH_SEC)
         if IS_WINDOWS:
             threading.Thread(target=loop, name='watch', daemon=True).start()
+            threading.Thread(target=self.guard.loop, name='ransom-guard', daemon=True).start()
 
 
 class PcMonitor:
@@ -2783,8 +3105,9 @@ def run_pc(server, token):
         except Exception as e:
             _LAST_ERROR = str(e)[:300]
         mon.maybe_start_posture()
-        if time.time() >= next_report:
+        if time.time() >= next_report or watch.urgent:
             next_report = time.time() + PC_REPORT_INTERVAL
+            watch.urgent = False
             try:
                 rep = mon.build_report()
                 wev = watch.pending()

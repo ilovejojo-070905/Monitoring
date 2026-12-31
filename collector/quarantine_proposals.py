@@ -7,6 +7,7 @@ PC 보안 점검이 "위험"인 채로 정한 시간이 지나도 해결되지 �
 - 제안하기 직전에 그 PC에 "지금 점검"을 요청해 새 결과로 한 번 더 확인한다(점검은 6시간마다라 이미 고쳤을 수 있다).
 - 꺼져 있는 PC는 제안하지 않는다. 지금 위험하지도 않고, 어느 포트에 있는지도 알 수 없다.
 - 격리를 푼 뒤에는 차단 전의 옛 결과로 다시 제안하지 않고 새로 점검한 결과를 기다린다.
+- 랜섬웨어 의심(PC 위험 감시, 2026-12-31)은 기다리거나 다시 점검하지 않고 바로 제안한다. 위험 감시 화면에서 "확인"하면 사라진다.
 - 보류하면 같은 이유로는 정한 기간 동안 다시 제안하지 않는다. 다른 위험이 새로 생기면 다시 제안한다.
 """
 import json
@@ -14,10 +15,10 @@ import threading
 import time
 
 import storage
-from collector import netsec, pc_agents, pc_security
+from collector import netsec, pc_agents, pc_security, pc_watch
 
 SETTING_KEY = 'quarantine_proposals'
-KINDS = {'av': '백신 꺼짐', 'fw': '방화벽 전체 꺼짐', 'forbidden': '금지 프로그램'}
+KINDS = {'ransom': '랜섬웨어 의심(바로 제안)', 'av': '백신 꺼짐', 'fw': '방화벽 전체 꺼짐', 'forbidden': '금지 프로그램'}
 GRACE_CHOICES = (0, 1, 4, 24)
 DEFAULTS = {'enabled': True, 'graceHours': 1, 'kinds': list(KINDS)}
 SNOOZE_DAYS = {'1d': 1, '7d': 7, 'forever': None}
@@ -38,7 +39,12 @@ def get_settings():
         saved = json.loads(storage.get_setting(SETTING_KEY) or '{}')
     except Exception:
         saved = {}
-    return {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}} if isinstance(saved, dict) else dict(DEFAULTS)
+    if not isinstance(saved, dict):
+        return dict(DEFAULTS)
+    s = {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    if 'kinds' in saved and saved.get('v', 1) < 2:          # 랜섬웨어 항목이 없던 때 저장한 설정
+        s['kinds'] = ['ransom', *s['kinds']]
+    return s
 
 
 def normalize_settings(body):
@@ -62,7 +68,7 @@ def normalize_settings(body):
 
 
 def set_settings(s):
-    storage.set_setting(SETTING_KEY, json.dumps(s))
+    storage.set_setting(SETTING_KEY, json.dumps({**s, 'v': 2}))
 
 
 # ------------------------------------------------------------- DB
@@ -106,8 +112,12 @@ def _dangers(sec_row, kinds, policy, now_ms):
 
 
 def current_dangers(pc_id, now_ms=None):
-    row = storage.load_pc_security(pc_id)
-    return _dangers(row, get_settings()['kinds'], pc_security.get_policy(), now_ms or int(time.time() * 1000)) if row else []
+    row, kinds = storage.load_pc_security(pc_id), get_settings()['kinds']
+    return _ransom(pc_watch.ransom_alarms().get(pc_id), kinds) + (_dangers(row, kinds, pc_security.get_policy(), now_ms or int(time.time() * 1000)) if row else [])
+
+
+def _ransom(alarm, kinds):
+    return [('ransom', t) for t in dict.fromkeys(alarm['titles'])] if alarm and 'ransom' in kinds else []
 
 
 def _close_incident(p, why):
@@ -142,19 +152,22 @@ def _tick(now_ms):
                 _finish(p, 'resolved', None, now_ms, '격리 제안을 사용하지 않음')
         return 0
     released = {r['mac']: r['at'] for r in _query("SELECT mac, MAX(released_at) at FROM quarantine WHERE status='released' GROUP BY mac")}
-    snoozed = {}
+    snoozed, snoozed_at = {}, {}
     for p in _query("SELECT * FROM quarantine_proposals WHERE status='dismissed' AND (snooze_until IS NULL OR snooze_until>?)", (now_ms,)):
         snoozed.setdefault(p['pc_id'], set()).update(json.loads(p['keys']))
+        snoozed_at[p['pc_id']] = max(snoozed_at.get(p['pc_id'], 0), p['decided_at'] or 0)
+    alarms = pc_watch.ransom_alarms()
     policy = pc_security.get_policy()
     sec = {r['pc_id']: r for r in storage.list_pc_security()}
     pcs = {pc['id']: pc for pc in storage.list_pc_agents()}
     server_macs = netsec.server_macs()
     opened = []
     for pc_id, pc in pcs.items():
-        cur, row = active.get(pc_id), sec.get(pc_id)
-        if not row or (cur and cur['status'] == 'approving') or netsec._norm(pc.get('mac')) in server_macs:
+        cur, row, alarm = active.get(pc_id), sec.get(pc_id), alarms.get(pc_id)
+        if not (row or alarm or cur) or (cur and cur['status'] == 'approving') or netsec._norm(pc.get('mac')) in server_macs:
             continue
-        dangers = _dangers(row, s['kinds'], policy, now_ms)
+        urgent = _ransom(alarm, s['kinds'])
+        dangers = urgent + (_dangers(row, s['kinds'], policy, now_ms) if row else [])
         if not dangers:
             if cur:
                 _drop(cur, now_ms, '위험이 해결됨')
@@ -163,13 +176,14 @@ def _tick(now_ms):
             if cur:
                 _drop(cur, now_ms, '이미 격리됨')
             continue
-        if not cur and row['ts'] <= (released.get(netsec._norm(pc.get('mac'))) or 0):
+        freed = released.get(netsec._norm(pc.get('mac'))) or 0
+        if not cur and (row['ts'] if row else 0) <= freed and not (urgent and alarm['ts'] > freed):
             # 격리를 풀어준 직후: 차단 전의 옛 결과로 다시 제안하지 않고 새로 점검한다
             if not pc_agents.check_pending(pc_id, now_ms):
                 pc_agents.request_check(pc_id, now_ms)
             continue
         keys = {k for k, _ in dangers}
-        if keys <= snoozed.get(pc_id, set()):
+        if keys <= snoozed.get(pc_id, set()) and not (urgent and alarm['ts'] > snoozed_at.get(pc_id, 0)):   # 랜섬웨어 의심이 또 생기면 보류 중이라도 제안
             if cur:
                 _drop(cur, now_ms, '보류한 위험만 남음')
             continue
@@ -178,15 +192,15 @@ def _tick(now_ms):
         label = (rep or {}).get('hostname') or pc.get('hostname') or pc_id
         values = (pc.get('mac'), label, json.dumps(sorted(keys)), json.dumps([t for _, t in dangers], ensure_ascii=False))
         if not cur:
-            if not online or now_ms - row['ts'] > STALE_MS:
+            if not online or now_ms - (alarm['ts'] if urgent else row['ts']) > STALE_MS:
                 continue
             _run("INSERT INTO quarantine_proposals(pc_id,mac,label,keys,reasons,status,since) VALUES (?,?,?,?,?,'watching',?)", (pc_id, *values, now_ms))
             cur = _query("SELECT * FROM quarantine_proposals WHERE pc_id=? AND status='watching'", (pc_id,))[0]
         else:
             _run('UPDATE quarantine_proposals SET mac=?, label=?, keys=?, reasons=? WHERE id=?', (*values, cur['id']))
-        if cur['status'] != 'watching' or not online or now_ms - cur['since'] < s['graceHours'] * 3600 * 1000:
+        if cur['status'] != 'watching' or not online or (not urgent and now_ms - cur['since'] < s['graceHours'] * 3600 * 1000):
             continue
-        if now_ms - row['ts'] > CONFIRM_MS:
+        if not urgent and now_ms - row['ts'] > CONFIRM_MS:
             if not pc_agents.check_pending(pc_id, now_ms):
                 pc_agents.request_check(pc_id, now_ms)
             continue

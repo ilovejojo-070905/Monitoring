@@ -15,11 +15,12 @@ import storage
 from collector import pc_security
 
 SETTING_KEY = 'pc_watch'
-DEFAULTS = {'av': True, 'forbidden': True, 'autorun': True, 'threat': True}
+DEFAULTS = {'canary': True, 'av': True, 'forbidden': True, 'autorun': True, 'threat': True}
 MIN_AGENT = (1, 10, 0)
+MIN_AGENT_CANARY = (1, 11, 0)       # 2단계: 랜섬웨어 의심 감지(미끼 파일)
 EVENT_PREFIX = 'PC_WATCH:'
 KEEP_DAYS = 90
-KIND_LABEL = {'malware': '악성코드 탐지', 'avoff': '백신 꺼짐', 'av': '백신 상태', 'exclusion': '백신 제외 추가', 'ransom': '랜섬웨어 보호',
+KIND_LABEL = {'ransomware': '랜섬웨어 의심', 'decoy': '미끼 파일', 'decoygone': '미끼 파일', 'malware': '악성코드 탐지', 'avoff': '백신 꺼짐', 'av': '백신 상태', 'exclusion': '백신 제외 추가', 'ransom': '랜섬웨어 보호',
               'forbidden': '금지 프로그램 실행', 'autorun': '자동 실행 등록', 'baseline': '감시 시작'}
 WHERE_LABEL = {'run': '시작 프로그램(레지스트리)', 'startup': '시작 프로그램 폴더', 'service': 'Windows 서비스', 'task': '예약 작업'}
 # 정상 프로그램(서명됨)이지만 악성코드가 스크립트를 숨겨 실행할 때 쓰는 것들
@@ -46,7 +47,7 @@ def agent_config():
     """보고 응답에 실어 보내는 감시 설정."""
     from collector import threat_ip
     s = get_settings()
-    return {'av': s['av'], 'autorun': s['autorun'], 'forbidden': pc_security.get_policy()['forbiddenPrograms'] if s['forbidden'] else [],
+    return {'canary': s['canary'], 'av': s['av'], 'autorun': s['autorun'], 'forbidden': pc_security.get_policy()['forbiddenPrograms'] if s['forbidden'] else [],
             'threatRev': threat_ip.agent_list()['rev'] if s['threat'] else None}
 
 
@@ -57,6 +58,22 @@ def _s(v, n=300):
 def judge(ev, other_av=False):
     """이벤트 -> (level, title, detail). level: crit / warn / info(기록만)."""
     kind, d = ev.get('kind'), ev.get('data') if isinstance(ev.get('data'), dict) else {}
+    if kind == 'ransomware':
+        n, ext = int(d.get('count') or 0), _s(d.get('ext'), 40)
+        if d.get('how'):
+            title = f"랜섬웨어 의심: 미끼 파일 {n}개가 {'바뀜' if d['how'] == 'changed' else '다른 확장자로 바뀜'}" + (f' ({ext})' if ext else '')
+        else:
+            title = f'랜섬웨어 의심: 문서 파일 {n}개 이상의 확장자가 한꺼번에 {ext}(으)로 바뀜'
+        who = [f"{_s(w.get('name'), 60)} ({_s(w.get('path'), 200) or '위치 모름'})" for w in d.get('writers') or [] if isinstance(w, dict)][:3]
+        where = ', '.join(_s(x, 60) for x in (d.get('folders') or [])[:4])
+        return 'crit', title, ' · '.join(x for x in ('지금 바로 이 PC의 랜선을 뽑고 확인하세요', f'폴더: {where}' if where else '',
+                                                      '그때 디스크에 많이 쓰던 프로그램(추정): ' + ', '.join(who) if who else '') if x)
+    if kind == 'decoy':
+        n, b = int(d.get('count') or 0), int(d.get('blocked') or 0)
+        return 'info', f'미끼 파일 {n}개를 두었음', f'{b}개는 만들지 못했습니다 (Defender의 랜섬웨어 보호가 막았을 수 있습니다)' if b else ''
+    if kind == 'decoygone':
+        many = int(d.get('folders') or 0) > 1
+        return 'warn' if many else 'info', f"미끼 파일 {int(d.get('count') or 0)}개가 지워짐", '여러 폴더에서 한꺼번에 지워졌습니다. 사용자가 지운 것인지 확인하세요' if many else '사용자가 지웠을 수 있습니다. 1시간 뒤 다시 만듭니다'
     if kind == 'malware':
         what, i = _s(d.get('threat'), 120) or '이름 모를 위협', d.get('eventId')
         path = _s(d.get('path')).replace('containerfile:_', '').replace('file:_', '')
@@ -106,7 +123,7 @@ def ingest(pc_row, events, remote_ip, skew=0, now_ms=None):
     if not isinstance(events, list):
         return 0
     settings, name, n = get_settings(), pc_security._pc_name(pc_row), 0
-    allow = {'forbidden': 'forbidden', 'autorun': 'autorun', 'baseline': 'autorun', 'threat': 'threat'}
+    allow = {'ransomware': 'canary', 'decoy': 'canary', 'decoygone': 'canary', 'forbidden': 'forbidden', 'autorun': 'autorun', 'baseline': 'autorun', 'threat': 'threat'}
     other_av = None
     for ev in events[:50]:
         if not isinstance(ev, dict) or not isinstance(ev.get('kind'), str) or not settings[allow.get(ev.get('kind'), 'av')]:
@@ -131,13 +148,39 @@ def ingest(pc_row, events, remote_ip, skew=0, now_ms=None):
             is_open = storage.pc_watch_save(pc_row['id'], key, ev['kind'], level, title[:200], detail[:900], ts)
         n += 1
         if level != 'info' and is_open:
-            allowed, notice = pc_security._alert_slot()
+            # 랜섬웨어 의심은 다른 알림이 많아도 묶지 않고 항상 알린다
+            allowed, notice = (True, False) if ev['kind'] == 'ransomware' else pc_security._alert_slot()
             storage.add_incident(level, name, 'PC', f'{name} PC 위험 감시: {title}' + (f' ({detail[:200]})' if detail else ''),
                                  device_id='pc:' + pc_row['id'], event_type=_event_type(key), _no_alert=not allowed)
+            if ev['kind'] == 'ransomware':
+                _propose_now()
             if notice:
                 storage.add_incident('warn', 'PC 보안', 'PC', 'PC 위험 감시 알림이 짧은 시간에 많이 생겨 묶습니다 -- 10분 동안은 이벤트/장애에만 기록됩니다. '
                                                               'PC 보안 현황 → 위험 감시에서 확인하세요')
     return n
+
+
+def _propose_now():
+    """격리 제안을 5분마다 도는 차례까지 기다리지 않는다. 보고 응답이 늦어지지 않게 따로 돌린다."""
+    def work():
+        try:
+            from collector import quarantine_proposals
+            quarantine_proposals.tick()
+        except Exception:
+            from applog import app_logger
+            app_logger.exception('ransomware proposal')
+    threading.Thread(target=work, name='ransom-proposal', daemon=True).start()
+
+
+def ransom_alarms():
+    """확인하지 않은 랜섬웨어 의심 -> {pc_id: {'ts': 마지막 시각, 'titles': [..]}} (격리 제안에서 씀)"""
+    out = {}
+    for r in storage.pc_watch_list(0):
+        if r['kind'] == 'ransomware' and r['level'] == 'crit' and not r['ack_at']:
+            o = out.setdefault(r['pc_id'], {'ts': 0, 'titles': []})
+            o['ts'] = max(o['ts'], r['last_ts'])
+            o['titles'].append(r['title'])
+    return out
 
 
 def _other_antivirus(pc_id):
@@ -159,13 +202,21 @@ def acknowledge(items, by, now_ms=None):
     for pc_id, key in done:
         if storage.has_open_incident('pc:' + pc_id, _event_type(key)):
             storage.add_incident('info', 'PC 보안', 'PC', f'PC 위험 감시: {by}님이 확인함', device_id='pc:' + pc_id, event_type=_event_type(key), _no_alert=True)
+    if any(k.startswith('ransomware:') for _, k in done):
+        _propose_now()          # 격리 제안도 바로 거둔다
     return len(done)
 
 
-def supported(version):
+def supported(version, need=MIN_AGENT):
     from collector import pc_agents
     v = pc_agents.parse_version(version)
-    return bool(v and v >= MIN_AGENT)
+    return bool(v and v >= need)
+
+
+def _proposals_on():
+    from collector import quarantine_proposals
+    s = quarantine_proposals.get_settings()
+    return s['enabled'] and 'ransom' in s['kinds']
 
 
 def status(now_ms=None):
@@ -183,4 +234,5 @@ def status(now_ms=None):
     items.sort(key=lambda i: (i['level'] == 'info' or bool(i['ackAt']), i['level'] != 'crit' if not i['ackAt'] else 0, -i['lastAt']))
     return {'items': items, 'open': len(todo), 'openCrit': sum(1 for i in todo if i['level'] == 'crit'), 'settings': get_settings(),
             'pcs': len(pcs), 'supported': sum(1 for p in pcs.values() if supported(p.get('agentVersion'))),
-            'minAgent': '.'.join(map(str, MIN_AGENT)), 'forbiddenWords': len(pc_security.get_policy()['forbiddenPrograms'])}
+            'canaryPcs': sum(1 for p in pcs.values() if supported(p.get('agentVersion'), MIN_AGENT_CANARY)), 'minAgentCanary': '.'.join(map(str, MIN_AGENT_CANARY)),
+            'proposals': _proposals_on(), 'minAgent': '.'.join(map(str, MIN_AGENT)), 'forbiddenWords': len(pc_security.get_policy()['forbiddenPrograms'])}

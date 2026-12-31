@@ -6868,7 +6868,7 @@ def test_pc_watch():
               and hits['45.0.1.9']['status'] == 'crit' and hits['46.1.1.1']['status'] == 'in' and ti.status(now)['agents'] == 1, hits)
         rc = [c.put('/api/pc-watch/settings', json={'av': True, 'forbidden': False, 'autorun': False, 'threat': False}, **H).status_code for c in (o, a)]
         r2 = report([ev('forbidden', 'forbidden:q', process='q.exe')])
-        check('PW20 끈 감시는 PC에도 알려주고, 와도 저장하지 않는다', rc == [403, 200] and r2['watch'] == {'av': True, 'autorun': False, 'forbidden': [], 'threatRev': None}
+        check('PW20 끈 감시는 PC에도 알려주고, 와도 저장하지 않는다', rc == [403, 200] and r2['watch'] == {'canary': False, 'av': True, 'autorun': False, 'forbidden': [], 'threatRev': None}
               and 'forbidden:q' not in [i['key'] for i in v.get('/api/pc-watch').get_json()['items']], r2)
         z = {i['key']: i for i in zt_status.overview()['items']}
         check('PW21 제로 트러스트 현황 항목', z['pcwatch']['status'] == 'good' and z['pcwatch']['view'] == 'pcsecurity', z.get('pcwatch'))
@@ -6919,6 +6919,174 @@ def test_pc_agent_rollout():
     finally:
         pc_agents.latest_build = saved
         pc_agents.reset_update_offers()
+        undo()
+
+
+def test_ransom_guard():
+    import hashlib
+    import threading
+    import agent
+    undo_dirs = tempfile.mkdtemp(prefix='infrasight_rg_')
+    try:
+        ps = open('uninstall-agent.ps1', encoding='utf-8-sig').read()
+        check('RG1 제거 프로그램이 에이전트가 만드는 미끼 파일과 같은 이름·내용을 지운다', hashlib.sha256(agent.canary_content()).hexdigest().upper() in ps and agent.CANARY_FIRST in ps and agent.CANARY_LAST in ps)
+        c = agent.RenameCounter()
+        for i in range(30):
+            c.feed('renamed', rf'C:\d\사진{i}.jpeg', rf'C:\d\사진{i}.jpg', now=100)
+            c.feed('renamed', rf'C:\d\a{i}.docx', rf'C:\d\b{i}.docx', now=100)
+            c.feed('renamed', rf'C:\d\a{i}.zip.crdownload', rf'C:\d\a{i}.zip', now=100)
+            c.feed('removed', rf'C:\d\app{i}.js', now=100)
+            c.feed('added', rf'C:\d\app{i}.js.map', now=100)
+            c.feed('added', rf'C:\d\a{i}.docx.bak', now=100)
+            c.feed('removed', rf'C:\d\a{i}.docx', now=100)
+        check('RG2 이름 바꾸기, 사진 확장자 정리, 내려받기, 백업 파일은 의심하지 않는다', c.triggered(101) is None, c.hits)
+        for i in range(19):
+            c.feed('renamed', rf'C:\d\a{i}.hwp', rf'C:\d\a{i}.hwp.Locked', now=200)
+        c.feed('renamed', r'C:\d\a0.hwp', r'C:\d\a0.hwp.Locked', now=200)
+        few = c.triggered(201)
+        c.feed('renamed', r'C:\d\z.xlsx', r'C:\d\z.xlsx.locked', now=202)
+        check('RG3 1분 안에 문서 20개가 같은 낯선 확장자로 바뀌면 의심한다', few is None and c.triggered(203) == ('locked', 20))
+        for i in range(40):
+            c.feed('renamed', rf'C:\d\s{i}.pdf', rf'C:\d\s{i}.pdf.enc', now=1000 + i * 10)
+        check('RG4 천천히 하나씩 바뀐 것은 세지 않는다', c.triggered(1400) is None)
+        for i in range(20):
+            c.feed('added', rf'C:\d\n{i}.pptx.wcry', now=2000)
+            c.feed('removed', rf'C:\d\n{i}.pptx', now=2001)
+        check('RG5 새 파일을 쓰고 원본을 지우는 방식도 잡는다', c.triggered(2002) == ('wcry', 20))
+
+        dirs = {n: os.path.join(undo_dirs, n) for n in ('documents', 'desktop', 'pictures')}
+        for d in dirs.values():
+            os.makedirs(d)
+        w = agent.SecurityWatch('http://x', 't', path=os.path.join(undo_dirs, 'watch.json'))
+        g = w.guard = agent.RansomGuard(w, folders=dirs)
+        writers, agent.top_writers = agent.top_writers, lambda s=1: [{'name': 'evil.exe', 'path': 'C:\\evil.exe', 'kb': 9}]
+        g._watch = lambda d: None
+        try:
+            g.step(1000)
+            check('RG6 서버가 켜 주기 전에는 파일을 만들지 않는다', not any(os.listdir(d) for d in dirs.values()))
+            other = os.path.join(dirs['desktop'], agent.CANARY_FIRST)
+            with open(other, 'w') as f:
+                f.write('user file')
+            w.configure({'canary': True})
+            g.step(1000)
+            files = [p for p in agent.canary_paths(dirs) if p != other]
+            hidden = os.name != 'nt' or all(os.stat(p).st_file_attributes & 2 for p in files)
+            check('RG7 숨김 미끼 파일을 만들고, 이미 있던 사용자 파일은 건드리지 않는다', len(files) == 3 and all(agent._is_canary(p) for p in files) and hidden and open(other).read() == 'user file'
+                  and [e['kind'] for e in w.queue] == ['decoy'] and w.queue[0]['data']['count'] == 3, w.queue)
+            os.utime(files[0], (1, 1))
+            g.step(1005)
+            check('RG8 시각만 바뀌고 내용이 같으면(동기화 등) 넘긴다', len(w.queue) == 1 and not w.urgent)
+            with open(files[0], 'r+b') as f:
+                f.write(os.urandom(4096))
+            os.rename(files[1], files[1] + '.LOCKED')
+            g.step(1010)
+            e = w.queue[-1]
+            check('RG9 내용이 바뀌거나 확장자가 붙으면 바로 보고하고, 많이 쓰던 프로그램을 함께 적는다', w.urgent and e['kind'] == 'ransomware' and e['data']['count'] == 2 and e['data']['ext'] == '.LOCKED'
+                  and e['data']['writers'][0]['name'] == 'evil.exe' and len(w.queue) == 2, w.queue)
+            g.step(1015)
+            check('RG10 같은 일을 5초마다 다시 보내지 않는다', len(w.queue) == 2)
+            os.remove(files[2])
+            g.step(1020)
+            check('RG11 지워진 것은 랜섬웨어로 보지 않고, 1시간 뒤 다시 만든다', w.queue[-1]['kind'] == 'decoygone' and not os.path.exists(files[2]) and (g.step(1020 + 3700), os.path.exists(files[2]))[1], w.queue[-1])
+            gone = dirs['pictures'] + '_x'
+            g.step(1020 + 90000)
+            n = len(w.queue)
+            os.rename(dirs['pictures'], gone)
+            g.step(1020 + 90005)
+            check('RG12 폴더 자체가 안 보이면(네트워크 끊김) 알리지 않는다', len(w.queue) == n, w.queue[n:])
+            os.rename(gone, dirs['pictures'])
+            w.configure({'canary': False})
+            g.step(1020 + 90010)
+            left = [os.path.join(d, f) for d in dirs.values() for f in os.listdir(d)]
+            check('RG13 끄면 만든 미끼 파일만 지운다', sorted(map(os.path.basename, left)) == sorted([agent.CANARY_FIRST, os.path.basename(files[1]) + '.LOCKED']) and other in left and not w.state.get('canaries'), left)
+        finally:
+            agent.top_writers = writers
+
+        if os.name == 'nt':        # 진짜 Windows 알림으로 끝까지
+            d = os.path.join(undo_dirs, 'real')
+            os.makedirs(os.path.join(d, '하위'))
+            for i in range(25):
+                open(os.path.join(d, '하위', f'문서{i}.docx'), 'w').close()
+            rc, stop = agent.RenameCounter(), threading.Event()
+            th = threading.Thread(target=agent.watch_folder, args=(d, rc.feed, stop), daemon=True)
+            th.start()
+            time.sleep(0.5)
+            for i in range(25):
+                p = os.path.join(d, '하위', f'문서{i}.docx')
+                os.rename(p, p + '.encrypted')
+            hit = None
+            for _ in range(50):
+                hit = rc.triggered()
+                if hit:
+                    break
+                time.sleep(0.1)
+            stop.set()
+            open(os.path.join(d, 'end.tmp'), 'w').close()
+            th.join(3)
+            check('RG14 실제 폴더에서 문서 확장자가 한꺼번에 바뀌는 것을 잡는다', hit and hit[0] == 'encrypted' and hit[1] >= 20 and not th.is_alive(), hit)
+    finally:
+        shutil.rmtree(undo_dirs, ignore_errors=True)
+
+
+def test_ransomware_alarm_and_proposal():
+    from collector import netsec, pc_agents, pc_locator, pc_security, pc_watch, quarantine_proposals as qp
+    undo = _ac_env()
+    H = {'headers': {'X-CSRF-Token': 'unittest-csrf'}}
+    saved = (netsec.server_macs, netsec.quarantine_plan, storage._dispatch_alert, pc_watch._propose_now, pc_agents._LATEST)
+    sent = []
+    try:
+        pc_security.reset_alert_limiter()
+        netsec.server_macs = lambda: set()
+        netsec.quarantine_plan = lambda mac, ip=None: {'deviceId': 'sw', 'deviceName': 'SW', 'ifName': '1/1/1', 'vlan': 1, 'otherMacs': []}
+        storage._dispatch_alert = lambda sev, src, msg, force=False: sent.append((sev, msg))
+        ticks = []
+        pc_watch._propose_now = lambda: ticks.append(qp.tick())
+        pc_agents._LATEST = {}
+        storage.set_setting('pc_agent_auto_update', '0')
+        storage.set_setting(qp.SETTING_KEY, json.dumps({'enabled': False, 'graceHours': 4, 'kinds': ['av']}))
+        check('RA1 예전에 저장한 격리 제안 설정: 꺼짐은 그대로, 랜섬웨어 항목은 추가된다', qp.get_settings() == {'enabled': False, 'graceHours': 4, 'kinds': ['ransom', 'av']})
+        qp.set_settings(qp.normalize_settings({'kinds': ['av']}))
+        check('RA2 관리자가 랜섬웨어 항목을 빼면 빠진 채로 남는다', qp.get_settings()['kinds'] == ['av'])
+        for u, r in (('ra_a', 'ADMIN'), ('ra_o', 'OPERATOR')):
+            storage.create_user(u, 'Unittest-Pass-123!', r)
+        a, o = _zt_client('ra_a', 'ADMIN', '10.6.0.1'), _zt_client('ra_o', 'OPERATOR', '10.6.0.1')
+        storage.enroll_pc_agent('ra-1', 'SALES-9', 'aa:bb:cc:00:06:01', 'Windows 11', 'ra-token')
+        pc_id = storage.find_pc_by_token('ra-token')['id']
+        cl, seq = server.app.test_client(), [0]
+
+        def report(*events):
+            seq[0] += 1
+            now = int(time.time() * 1000)
+            return cl.post('/api/pc-agent/report', json={'token': 'ra-token', 'ts': now + seq[0], 'agentVersion': '1.11.0', 'hostname': 'SALES-9', 'net': {'ip': '10.6.0.9', 'mac': 'aa:bb:cc:00:06:01'},
+                                                       'watchEvents': [dict(e, ts=now) for e in events]}).get_json()
+        alarm = {'kind': 'ransomware', 'key': 'ransomware:canary', 'data': {'count': 2, 'how': 'renamed', 'ext': '.locked', 'folders': ['Documents'], 'writers': [{'name': 'evil.exe', 'path': 'C:\\evil.exe', 'kb': 9}, 'x']}}
+        r = report(alarm)
+        st = a.get('/api/pc-watch').get_json()
+        i = st['items'][0]
+        check('RA3 랜섬웨어 의심은 위험으로 바로 알린다', r['ok'] and r['watch']['canary'] is True and i['level'] == 'crit' and '미끼 파일 2개' in i['title'] and '랜선' in i['detail'] and 'evil.exe' in i['detail']
+              and [s for s, m in sent if '랜섬웨어 의심' in m] == ['crit'] and st['canaryPcs'] == 1, (i, sent))
+        check('RA4 격리 제안을 꺼 두었으면 제안하지 않고, 화면에 꺼져 있다고 알린다', not qp.overview()['items'] and st['proposals'] is False)
+        qp.set_settings({'enabled': True, 'graceHours': 4, 'kinds': ['ransom', 'av']})
+        report({**alarm, 'key': 'ransomware:rename', 'data': {'count': 25, 'ext': '.locked'}})
+        items = qp.overview()['items']
+        check('RA5 켜 두었으면 기다리지 않고 바로 제안한다(포트는 끄지 않음)', len(items) == 1 and len(items[0]['reasons']) == 2 and '확장자가 한꺼번에' in ' '.join(items[0]['reasons']) and items[0]['plan']['ifName'] == '1/1/1'
+              and not storage.quarantine_active_for(mac='aa:bb:cc:00:06:01'), items)
+        check('RA6 다른 알림이 많아 묶는 중이어도 랜섬웨어 의심은 따로 알린다', (lambda: ([pc_security._alert_slot() for _ in range(9)], sent.clear(), storage.pc_watch_ack(pc_id, 'x', 'x', 1),
+              report({**alarm, 'key': 'ransomware:other'}), any('랜섬웨어 의심' in m for _, m in sent))[-1])(), sent)
+        a.post(f"/api/netsec/proposals/{items[0]['id']}/dismiss", json={'period': '7d'}, **H)
+        qp.tick()
+        quiet = not qp.overview()['items']
+        time.sleep(0.02)
+        report(alarm)
+        check('RA7 보류한 뒤에는 조용하지만, 의심이 또 생기면 다시 제안한다', quiet and len(qp.overview()['items']) == 1, qp.overview()['items'])
+        o.post('/api/pc-watch/ack', json={'all': True}, **H)
+        check('RA8 위험 감시에서 확인하면 제안도 바로 사라진다', not qp.overview()['items'] and not pc_watch.ransom_alarms() and not qp.current_dangers(pc_id), qp.overview()['items'])
+        j = pc_watch.judge
+        check('RA9 미끼 파일이 지워진 것: 한 폴더면 기록, 여러 폴더면 주의', j({'kind': 'decoygone', 'data': {'count': 1, 'folders': 1}})[0] == 'info' and j({'kind': 'decoygone', 'data': {'count': 3, 'folders': 3}})[0] == 'warn'
+              and '막았을' in j({'kind': 'decoy', 'data': {'count': 1, 'blocked': 4}})[2])
+    finally:
+        netsec.server_macs, netsec.quarantine_plan, storage._dispatch_alert, pc_watch._propose_now, pc_agents._LATEST = saved
+        pc_security.reset_alert_limiter()
         undo()
 
 
@@ -7559,6 +7727,8 @@ def main():
         test_threat_ip,
         test_pc_watch,
         test_pc_agent_rollout,
+        test_ransom_guard,
+        test_ransomware_alarm_and_proposal,
         test_reset_admin_2fa_tool,
         test_password_policy_and_session_max,
     ):
